@@ -39,6 +39,7 @@ fn run(options: &Options) -> Result<(), String> {
             (sample.name.clone(), sample.tree.clone(), at, list.clone())
         }
         false => {
+            crate::texts::started(dir)?;
             let (sample, at, list) =
                 crate::samples::first_file(&dir.join("samples.toml"), options.value("--sample"))?;
             (sample.name, sample.tree, at, list)

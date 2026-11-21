@@ -446,10 +446,66 @@ fn every_command_reads_its_options_one_way_and_refuses_wrong_use_with_2() {
     let (code, said) = rvr(&bare, &["press"]);
     assert!(
         code == 1
-            && said.contains("has no samples.toml: write one")
-            && !said.contains("has a samples.lock"),
+            && said.contains("has no samples.toml or samples.lock: write samples.toml, saying what the study reads (rvr new DIR makes an example), then run rvr samples resolve samples.toml there.")
+            && said.lines().count() == 1,
         "{said}"
     );
+}
+
+#[test]
+fn a_folder_that_is_no_study_is_told_so_once() {
+    // With none of a study's files: two lines, the folder named once, from every command that takes one.
+    let bare = common::Study::new("no-study");
+    let at = bare.canonicalize().unwrap();
+    for command in [
+        &["press"][..],
+        &["press", "--fill"],
+        &["status"],
+        &["try", "nJet"],
+        &["branches"],
+    ] {
+        let (code, said) = rvr(&bare, command);
+        assert_eq!(
+            (code, said.trim_end()),
+            (1, format!("rvr {}: {} is not a study folder: it has no recipe.toml, samples.toml or samples.lock.\nRun this in a study's folder (or name the folder), or make a study with rvr new DIR.", command[0], at.display()).as_str()),
+        );
+    }
+    // Not there, or no folder: said to be that, not a folder short of files.
+    std::fs::write(bare.join("afile"), "").unwrap();
+    for command in ["press", "status", "try", "branches"] {
+        for (dir, why) in [
+            ("nosuch", "nosuch is not there"),
+            ("afile", "afile is not a folder: give the folder of a study"),
+        ] {
+            let args = match command {
+                "try" => vec!["try", "nJet", dir],
+                _ => vec![command, dir],
+            };
+            let (code, said) = rvr(&bare, &args);
+            assert_eq!(
+                (code, said.trim_end()),
+                (1, format!("rvr {command}: {why}").as_str())
+            );
+        }
+    }
+    // A folder that may not be read is not called empty (root reads it, and misses its ROOT file instead).
+    let shut = bare.join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::write(shut.join("samples.toml"), FLAT).unwrap();
+    /// The folder opened again however the test ends, so that it can be removed.
+    struct Opened(std::path::PathBuf);
+    impl Drop for Opened {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(
+                &self.0,
+                std::os::unix::fs::PermissionsExt::from_mode(0o755),
+            );
+        }
+    }
+    let _opened = Opened(shut.clone());
+    std::fs::set_permissions(&shut, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let (code, said) = rvr(&bare, &["branches", "shut"]);
+    assert!(code == 1 && !said.contains("not a study folder"), "{said}");
 }
 
 // SPEC 5.1.6

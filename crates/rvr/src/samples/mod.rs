@@ -324,11 +324,11 @@ fn recipe_beside(path: &Path) -> Result<(String, rvr_recipe::Recipe), String> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let text = crate::texts::study_file(dir, "recipe.toml")?;
+    let text = crate::texts::recipe_file(dir)?;
     match crate::texts::read_recipe(&text) {
         Ok(recipe) => Ok((text, recipe)),
         Err(_) if crate::tables::offer(dir, &text, "resolve", "go on resolving")? => {
-            let text = crate::texts::study_file(dir, "recipe.toml")?;
+            let text = crate::texts::recipe_file(dir)?;
             crate::texts::read_recipe(&text).map(|recipe| (text, recipe))
         }
         Err(said) => Err(said),

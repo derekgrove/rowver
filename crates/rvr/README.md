@@ -1120,7 +1120,8 @@ valid proxy, local files and public storage still resolve.
 | `1 file differs from the lock: …` (from `check`) | the file changed since the lock: resolve again if that is intended, and review the new lock |
 | `samples.toml has changed since samples.lock was written` | resolve again, and review the new lock |
 | `… It has changed since samples.lock was written: …` (a `changed` hole, from `press`) | as for `check`: resolve again if the change is wanted, review the new lock, and `rvr press --fill` |
-| `… has a samples.lock but no samples.toml` (from `press`) | put samples.toml back: the file carries both |
+| `… is not a study folder: it has no recipe.toml, samples.toml or samples.lock` (from `press`, `status`, `try`, `branches`) | run the command in a study's folder, or give the study's folder as DIR; `rvr new DIR` makes a study to start from |
+| `… has a samples.lock but no samples.toml` (from `press`, `status`, `try`) | put samples.toml back: the file carries both |
 | `rvr press would press every column, as it was made by another build of rvr (…)` (from `status`) | a full press, by design: columns made by another build are not copied |
 | `This file is rowver 14; this reader reads rowver 15 only.` | press its study again with `rvr press` |
 | `The file was made by rvr …, newer than this one (…), and may use what only a newer version reads` | update rvr and rowver to that version or later |

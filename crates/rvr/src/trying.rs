@@ -39,7 +39,7 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
         [] => return Err("try takes the expression to try".into()),
     };
     let only_kept = options.has("--kept");
-    let dir = Path::new(dir);
+    let dir = &crate::texts::folder(Path::new(dir))?;
     let mut texts = crate::texts::read(dir)?;
     if crate::tables::offer(dir, &texts.recipe, "try", "go on with the try")? {
         texts = crate::texts::read(dir)?;
