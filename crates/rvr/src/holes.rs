@@ -124,6 +124,9 @@ pub fn fault_of(error: &hep_root::Error, seen: Option<&Seen>) -> Fault {
         E::Format { .. } | E::Compression { .. } | E::NoBasket { .. } => Fault::Damaged,
         E::Unsupported(_) | E::KeyNotFound(_) => Fault::Damaged,
         E::EntryOutOfRange { .. } | E::BranchNotFound(_) => Fault::Bug,
+        // An error of a kind rvr asks for nothing that gives it (an efficiency's interval), or one
+        // hep-root names later: not known to be the file's, so no hole is made of it.
+        _ => Fault::Bug,
     }
 }
 
@@ -152,6 +155,10 @@ mod tests {
         );
         assert_eq!(
             fault_of(&hep_root::Error::BranchNotFound("x".into()), None),
+            Fault::Bug
+        );
+        assert_eq!(
+            fault_of(&hep_root::Error::Interval("x".into()), None),
             Fault::Bug
         );
         seen.note(Fault::Gone);
