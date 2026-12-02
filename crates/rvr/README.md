@@ -153,13 +153,13 @@ The headers show no difference in rows, samples, labels, columns, derived column
 | `rvr header FILE` | the header as the file holds it | [9](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#9-inspecting-files) |
 | `rvr diff A B [--rows] [--key COLUMN,…] [--sample NAME]` | where two files differ: from their headers, or (`--rows`) event by event | [9](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#9-inspecting-files) |
 | `rvr reproduce FILE [DIR] [--study FOLDER] [--workers N] [--texts]` | presses a file's own study again and compares, or (`--texts`) writes its three texts | [9](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#9-inspecting-files) |
-| `rvr empty FILE… [--study FOLDER] [--anyway] [--force \| -f]` | lets a file's arrays go, keeping its header | [8](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#8-building-on-a-file) |
+| `rvr empty FILE… [--study FOLDER] [--anyway] [--force \| -f]` | strips a file's column arrays, keeping its header | [8](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#8-building-on-a-file) |
 | `rvr refill FILE [--study FOLDER] [--workers N]` | presses an empty file's arrays again | [8](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#8-building-on-a-file) |
 | `rvr tool FILE [KEY --set DATA.json \| KEY --get [OUT.json] \| KEY... --drop] [--force \| -f]` | lists a file's tool keys, or sets or writes out one, or drops some, in the file itself | [8](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#8-building-on-a-file) |
 | `rvr key new [NAME]`, `rvr key show`, `rvr key trust KEY NAME…` | the key that signs your files, and the keys you trust | [10](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#10-keys-and-proxies) |
 | `rvr proxy`, `rvr proxy init [--hours H]` | the grid proxy, shown or made | [10](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#10-keys-and-proxies) |
 | `rvr --version` | `rvr VERSION (reads and writes rowver 15; commit COMMIT)` | [12](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#12-builds-and-releases) |
-| `rvr`, `rvr help`, `rvr --help` | the usage, every command and flag | |
+| `rvr`, `rvr help`, `rvr -h`, `rvr --help`, `rvr CMD --help` | usage, commands and flags | |
 
 A command line is `rvr COMMAND` with its words and flags in any order (`rvr --holes status` is
 `rvr status --holes`). A flag's value is the argument after it (`--events 10`; `--events=10` is not
@@ -344,7 +344,7 @@ columns new to the recipe, or whose definition changed (their expression, their 
 defined name they use), are read, for the events the file kept. When columns were only added, none
 dropped or changed, they are added to the file itself: their arrays are written after its own,
 which are neither copied nor read, and its header after them, under the file's lock and a journal
-beside it, so that a press cut short is put back by the next rvr command
+beside it, so that an interrupted press is rolled back by the next rvr command
 ([SPEC §8.12](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#8-building-on-a-file)). Otherwise, or when the file may not be written or
 its filesystem has no locks (rvr then says so), every other column is copied from the file into a
 new one. Either way the file holds what a full press writes.
@@ -384,7 +384,7 @@ packing again (medians of 9, Apple M5, 2026-11-03).
 
 **Nothing to read.** When only `[derived]` changed, or columns were only dropped, no input is
 opened: derived columns only added are added in place, as records with no array; otherwise the
-stored columns are copied from the file into a new one, and the derived ones worked out from them.
+stored columns are copied from the file into a new one, and the derived ones evaluated from them.
 
 ```text
 $ rvr press
@@ -431,7 +431,7 @@ anywhere.
 ```text
 $ rvr press
 Pressing 1 sample, 1 file, 5 entries, 1 at a time:
-rvr press: ./uproot_flat.root, tree analysis, entry 3: [columns] x: inf does not fit in u1, which holds 0 to 255. The recipe cannot take what this file holds: mend the recipe (or the file), then press again. err.rvr was not written.
+rvr press: ./uproot_flat.root, tree analysis, entry 3: [columns] x: inf does not fit in u1 (0 to 255): change the expression, increase the stored width, or widen [keep] so this file has no out-of-range values. err.rvr was not written.
 ```
 
 A file that lacks the tree a `[totals]` total over another tree names, or a branch that total reads
@@ -493,7 +493,7 @@ a **hole** of them, with its kind and why
 |---|---|
 | `unreachable` | its storage kept failing after every wait, or answered in a way no wait mends |
 | `damaged` | a basket that does not decompress, or another error in the file's bytes |
-| `gone` | the file is not there any more |
+| `gone` | the file no longer exists |
 | `changed` | the file is not the one the lock pinned |
 | `refused` | its storage refuses it, with a valid grid proxy |
 
@@ -528,7 +528,7 @@ holes, for scripts.
 again with their rows in place, merged by entry within each file; `--fill damaged,unreachable`
 reads only holes of those kinds (how the word after `--fill` is read:
 [SPEC §5.1](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#51-every-command)). It presses the recipe the file carries, with its
-event choices; the lock may have been resolved again for the files it fills (one put back, or
+event choices; the lock may have been resolved again for the files it fills (one restored, or
 another copy in its place). A hole that fails again stays a hole, with its new kind and why; when
 none can be read, the file is left as it was. On the TChiWZ skim (30 files, 212,130 entries) with
 one file's hole, a fill takes 0.09 s where a full press takes 0.18 s (0.24 s and 0.69 s with
@@ -563,7 +563,7 @@ Pressing 2 samples, 2 files, 968,616 entries, 1 at a time:
 ^C
 $ rvr status
 higgs_tautau.rvr.partial: a press stopped there with 1 of 2 files done (journal from 2026-11-03T20:48:22Z); rvr press carries it on, reading the 1 file left, 491,653 entries.
-higgs_tautau.rvr is not there yet: rvr press makes it.
+higgs_tautau.rvr does not exist yet: run `rvr press` to create it.
 $ rvr press --workers 1
 Picking up higgs_tautau.rvr where it stopped: 1 of 2 files done (journal from 2026-11-03T20:48:22Z).
 Pressing 2 samples, 2 files, 968,616 entries, 1 at a time:
@@ -657,7 +657,7 @@ It holds the study as it is, but for its holes: rvr press --fill reads them.
 
   flat  ████████████░░░░░░░░░░░░  50%   2 files, 1 hole
 
-Holes, by why:
+Holes by reason:
   damaged      1 file, 5 entries   flat
       ./flat_b.root, tree analysis, entries 0 to 4: weight: decompression failed (zlib): corrupt deflate stream, in basket 0 of branch weight (entries 0 to 4, 111 bytes at byte 662). The file is damaged there: if another copy of it exists, put it in its place, run rvr samples resolve samples.toml, then rvr press --fill.
 (rvr status --holes lists every hole.)
@@ -741,7 +741,7 @@ rvr derive: flat.rvr already has a derived column named mean_jet_pt: an expressi
 ### `rvr validate FILE... [--complete]`
 
 Checks each file in full, as [FORMAT §12](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/FORMAT.md#12-what-a-reader-checks) says:
-every array decompressed and checked, every derived column worked out and checked against its
+every array decompressed and checked, every derived column evaluated and checked against its
 record, and the study's three texts parsed and checked against each other and the file. One line
 per file: `FILE: valid, …` (rows, columns, derived columns, entries read of those the samples hold,
 holes by kind, emptiness, the signer) or `FILE: INVALID: WHY`. `--complete` also fails a valid file
@@ -750,7 +750,7 @@ that has holes or is empty. Exit status 1 when any file fails.
 ```text
 $ rvr validate flat/flat.rvr nothere.rvr holes/holes.rvr
 flat/flat.rvr: valid, 15 rows, 4 columns, 4 derived, read all 15 entries, signed by you
-nothere.rvr: INVALID: it is not there
+nothere.rvr: INVALID: no such file or directory
 holes/holes.rvr: valid, 10 rows, 2 columns, read all 10 entries, not signed
 ```
 
@@ -769,7 +769,7 @@ signature no longer holds; `rvr dump` still shows it.
 ### `rvr dump FILE [--files] [--recipe] [--samples] [--lock] [--columns] [--all]`
 
 Prints the inside of a file: the header in full, the three texts, and every column with its kind,
-length and first values, a derived column worked out with its expression:
+length and first values, a derived column evaluated from its expression:
 
 ```text
 per_jet        f8[10]  derived = "weight / nJet"  [0.3333333333333333, 0.125, 0.75, inf, 0.75, ...]
@@ -780,7 +780,7 @@ bits, as `NaN (bits 0xfff8000000000000)`.
 `--files`, `--recipe`, `--samples`, `--lock` and `--columns` print only those parts, in the order
 given. `--all` prints every value of every column: a line naming them, then one line a row, the
 values apart by tabs (its sample's name, its entry, then each stored column and each derived column
-worked out, a list as `[a, b]`), then the sample columns. It holds every column decoded while the
+evaluated, a list as `[a, b]`), then the sample columns. It holds every column decoded while the
 rows are written, so it needs memory for the file's columns. It goes alone or with `--columns`; with
 another part it is wrong use. A file whose header fails its checks is still shown, after a line
 saying why ([SPEC §9](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#9-inspecting-files)).
@@ -831,7 +831,7 @@ written as `rvr dump --all` writes them (a NaN other than the one quiet NaN with
 with their bits in hex when two that differ read alike all the same. `--sample NAME` compares one sample. A file of more than 2^32 − 1 rows is refused. A column
 held with two kinds, or as a list in one file only, is named and not compared, as is a column only
 one file holds. It holds the key columns of both files, two row numbers per event both hold, and one
-column of each file at a time (a derived one worked out alone, a chunk of the columns it uses at a
+column of each file at a time (a derived one evaluated on demand, a chunk of the columns it uses at a
 time). Exit status 0 when the two hold the same events with the same values, 1 when they do not, 2
 when one cannot be read.
 
@@ -855,7 +855,7 @@ on, from the file alone.
 
 ### `rvr empty FILE... [--study FOLDER] [--anyway] [--force | -f]`, `rvr refill FILE [--study FOLDER] [--workers N]`
 
-`rvr empty` gives back a file's space and keeps it in its place: it lets the arrays go and keeps the
+`rvr empty` reclaims a file's array space while leaving it in place: it strips the column data and keeps the
 header byte for byte, with the study it was pressed from, every checksum and its signature. On the
 2.1 M-row bench, a 36.8 MB file keeps its 122.5 kB header. `rvr validate`, `rvr dump`, `rvr diff` and
 the Python package read an empty file's header as ever and say it is empty. A refill reads the
@@ -879,7 +879,7 @@ $ rvr empty flat.rvr
 Empty flat.rvr (15 rows, 4 columns, 8.6 kB)? Its columns go and its header stays; rvr refill presses them again from the study it carries, reading its inputs again. [y/N] y
 Emptied flat.rvr: 405 bytes given back; its header (8.2 kB) keeps its study, every checksum and its signature. rvr refill flat.rvr presses its columns again.
 $ rvr validate flat.rvr
-flat.rvr: valid, 15 rows, 4 columns, 4 derived (worked out once refilled), read all 15 entries, empty (rvr refill presses its columns again), signed by you
+flat.rvr: valid, 15 rows, 4 columns, 4 derived (evaluated once refilled), read all 15 entries, empty (rvr refill presses its columns again), signed by you
 $ rvr refill flat.rvr
 Pressing the study flat.rvr carries again, into flat.rvr.refill:
 Pressing 2 samples, 3 files, 15 entries, 3 at a time:
@@ -1071,7 +1071,7 @@ ht = "sum(Jet_pt)"            # computed while pressing, one number per event
 [totals]                      # summed over every event read, before the cuts, per sample
 sumw = "genWeight"
 
-[derived]                     # kept as expressions, worked out when read
+[derived]                     # kept as expressions, evaluated when read
 met_over_ht = "MET_pt / ht"
 scaled = "genWeight / sample.sumw"
 ```

@@ -86,8 +86,8 @@ impl Proxy {
         let named = std::env::var("X509_CERT_DIR").is_ok_and(|ca| !ca.trim().is_empty());
         let (what, mend) = match std::fs::read_dir(ca) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
-                "is not there".to_owned(),
-                "name a folder that is there in X509_CERT_DIR",
+                "does not exist".to_owned(),
+                "set X509_CERT_DIR to an existing certificate directory",
             ),
             Err(e) => (
                 format!("cannot be read ({})", rowver::described(&e)),
@@ -491,7 +491,7 @@ fn resolve_all(path: &Path) -> Result<(), String> {
         return Err(unfit(&said));
     }
     let out = path.with_file_name("samples.lock");
-    crate::tables::put(&out, &body).map_err(|e| format!("{} cannot be written ({e}), so it is the one it was: make it and its folder writable, then resolve again.", out.display()))?;
+    crate::tables::put(&out, &body).map_err(|e| format!("{} cannot be written ({}): make the file and directory writable, then run resolve again.", out.display(), rowver::described(&e)))?;
     println!("Wrote {} ({}).", out.display(), size(body.len() as u64));
     Ok(())
 }
@@ -582,12 +582,17 @@ pub(crate) fn differing(lock: &Lock, base: &Path) -> (Vec<String>, Vec<String>) 
                             continue;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
-                            "{at}: its folder is not there either (a disk not mounted?)"
+                            "{at}: parent directory not found (check mount or path)"
                         )),
-                        Err(e) => Err(format!("{at} could not be read: {e}")),
+                        Err(e) => Err(format!(
+                            "{at} could not be read ({})",
+                            rowver::described(&e)
+                        )),
                         Ok(m) => resolve::adler32_file(&local)
                             .map(|a| (Some(m.len()), Some(a)))
-                            .map_err(|e| format!("{at} could not be read: {e}")),
+                            .map_err(|e| {
+                                format!("{at} could not be read ({})", rowver::described(&e))
+                            }),
                     }
                 }
             }

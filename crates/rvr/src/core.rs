@@ -4,7 +4,7 @@
 
 use crate::holes::{passing, Failed, Fault};
 use crate::journal::Staged;
-use crate::open::{connect, Reach};
+use crate::open::{connect, IoStats, Reach};
 use crate::plan::{Base, Input, Plan};
 use crate::samples::remote::{second, Watch, AGAIN, QUIET};
 use crate::samples::some;
@@ -63,6 +63,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
         .collect();
     let display =
         crate::progress::Display::start(bars, resumed.values().map(|t| t.rows as u64).sum(), holed);
+    let stats = Arc::new(IoStats::default());
     let reach = Reach {
         storage: storage.as_ref(),
         offline: &offline,
@@ -70,6 +71,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
         watch,
         whole: true,
         read: display.counts.bytes.clone(),
+        stats: stats.clone(),
     };
     let shared = Shared {
         recipe: &plan.reader,
@@ -136,6 +138,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
                 some(asked, "hole", "holes"),
                 plan.target.display()
             );
+            write_stats(&stats)?;
             return Ok(rowver::rvr::holes(fill.file.header()).len());
         }
         Base::Holes(fill) | Base::Samples(fill) => {
@@ -162,7 +165,28 @@ pub fn press(plan: Plan) -> Result<usize, String> {
     let holes = crate::written::write(&plan, done)?;
     drop((journal, spool));
     drop(staged);
+    write_stats(&stats)?;
     Ok(holes)
+}
+
+/// Write internal byte and fallback telemetry to `RVR_STATS` when set.
+fn write_stats(stats: &IoStats) -> Result<(), String> {
+    let Some(path) = std::env::var_os("RVR_STATS").filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let body = serde_json::json!({
+        "basket_bytes": stats.basket.load(Ordering::Relaxed),
+        "wire_bytes": stats.wire.load(Ordering::Relaxed),
+        "adler32_bytes": stats.adler32.load(Ordering::Relaxed),
+        "multipart_fallbacks": stats.fallbacks.load(Ordering::Relaxed),
+    });
+    let json = serde_json::to_vec(&body).map_err(|e| format!("RVR_STATS format: {e}"))?;
+    std::fs::write(&path, json).map_err(|e| {
+        format!(
+            "could not write RVR_STATS ({}): {e}",
+            Path::new(&path).display()
+        )
+    })
 }
 
 /// What a press of every column reads: `S samples, F files, E entries`.

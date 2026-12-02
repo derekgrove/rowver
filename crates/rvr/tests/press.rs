@@ -739,7 +739,10 @@ per_jet = "ht / nJet"
     rowver::write::rewrite(dir.join(&file), dir.join("changed.rvr"), &changed).unwrap();
     let (code, said) = rvr(&dir, &["validate", "changed.rvr"]);
     assert!(
-        code == 1 && said.contains("derived.columns[\"per_jet\"], worked out here, is not what"),
+        code == 1
+            && said.contains(
+                "derived.columns[\"per_jet\"], evaluated here, does not match the header record"
+            ),
         "{said}"
     );
     // Nor is it changed, and signed again, by rvr derive.
@@ -748,12 +751,12 @@ per_jet = "ht / nJet"
         &["derive", "changed.rvr", "--rename", "per_jet", "mean"],
     );
     assert!(
-        code == 1 && said.contains("is not what the file records"),
+        code == 1 && said.contains("does not match the header record"),
         "{said}"
     );
     let (_, said) = rvr(&dir, &["dump", "changed.rvr", "--columns"]);
     assert!(
-        said.contains("per_jet        derived = \"ht / nJet\"  (not worked out: "),
+        said.contains("per_jet        derived = \"ht / nJet\"  (not evaluated: "),
         "{said}"
     );
     // Two derived columns that use each other, as an edited header could hold, are refused.
@@ -761,7 +764,7 @@ per_jet = "ht / nJet"
     looped["derived"]["columns"][0]["expression"] = "per_jet + 1".into();
     rowver::write::rewrite(dir.join(&file), dir.join("looped.rvr"), &looped).unwrap();
     let (_, said) = rvr(&dir, &["dump", "looped.rvr", "--columns"]);
-    assert!(said.contains("uses itself, directly or through other derived columns. This rvr press refuses such a [derived]: mend [derived] in the recipe.toml of the study the file was pressed from"), "{said}");
+    assert!(said.contains("uses itself, directly or through other derived columns. Fix [derived] in the study's recipe.toml and re-press the study."), "{said}");
     // A header without the derived columns its recipe lists is refused.
     let mut stripped = header.clone();
     stripped.as_object_mut().unwrap().shift_remove("derived");
@@ -1116,7 +1119,7 @@ branches = ["weight", "nJet"]
     assert_eq!(code, 1, "{said}");
     assert!(
         said.contains("rvr press would press every column: 1 sample, 1 file, 5 entries.\n")
-            && said.contains(".rvr is not there yet: rvr press makes it."),
+            && said.contains(".rvr does not exist yet: run `rvr press` to create it."),
         "{said}"
     );
     assert_eq!(rvr(&dir, &["press"]).0, 0);
@@ -2091,7 +2094,7 @@ fn a_press_stopped_part_way_is_picked_up_where_it_stopped() {
     let (code, said) = rvr(&dir, &["press", "--out", "nowhere/x.rvr"]);
     assert!(
         code == 1
-            && said.contains("nowhere/x.rvr cannot be written: the folder nowhere is not there."),
+            && said.contains("nowhere/x.rvr cannot be written: directory nowhere does not exist."),
         "{said}"
     );
     assert!(!dir.join("nowhere").exists());
@@ -2160,7 +2163,7 @@ fn a_press_stopped_by_what_is_not_a_files_fault_keeps_what_it_read() {
     let (code, said) = rvr(&dir, &["press", "--workers", "1"]);
     assert_eq!(code, 1, "{said}");
     assert!(
-        said.contains("its folder is not there either (a disk not mounted?)"),
+        said.contains("parent directory not found (check mount or path)"),
         "{said}"
     );
     assert!(
@@ -2235,7 +2238,7 @@ fn a_press_stopped_by_what_is_not_a_files_fault_keeps_what_it_read() {
     std::fs::remove_file(dir.join("magic.rvr")).unwrap();
     // In a folder that is not there, status says the press's refusal.
     let (code, said) = rvr(&dir, &["status", "--out", "nofolder/x.rvr"]);
-    assert!(code == 1 && said.contains("rvr press would refuse:\n  nofolder/x.rvr cannot be written: the folder nofolder is not there") && !said.contains("would press"), "{said}");
+    assert!(code == 1 && said.contains("rvr press would refuse:\n  nofolder/x.rvr cannot be written: directory nofolder does not exist") && !said.contains("would press"), "{said}");
     // One that cannot be read stops a press, and status says so.
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(dir.join("shut.rvr"), b"").unwrap();
@@ -2507,7 +2510,7 @@ branches = ["nJet"]
     let (code, said) = rvr(&dir, &["try", "Jet.pt"]);
     assert_eq!(code, 1, "{said}");
     assert!(
-        said.contains("Only sample has a field after a dot, as in sample.era"),
+        said.contains("Only `sample` supports dotted field access, as in `sample.era`"),
         "{said}"
     );
     let (code, said) = rvr(&dir, &["try", "hard_jet()"]);
@@ -2646,7 +2649,7 @@ fn an_emptied_file_keeps_its_header_and_is_refilled_byte_for_byte() {
     let whole = std::fs::read(&path).unwrap();
     // Not at a terminal, it is not emptied without --force (or -f): no one can be asked.
     let (code, said) = rvr(&dir, &["empty", &name]);
-    assert!(code == 1 && said.contains("nothing was emptied: rvr empty asks before it lets a file's columns go, and no one is at a terminal to answer. Give --force (or -f) to empty without asking"), "{said}");
+    assert!(code == 1 && said.contains("nothing was emptied: `rvr empty` discards column data and requires confirmation in non-interactive sessions; pass --force (or -f) to proceed"), "{said}");
     let (code, said) = rvr(&dir, &["empty", &name, "-y"]);
     assert!(
         code == 2 && said.contains("-y is not one of its flags"),
@@ -2680,7 +2683,7 @@ fn an_emptied_file_keeps_its_header_and_is_refilled_byte_for_byte() {
     );
     // Every command reads it as the empty file it is.
     let (code, said) = rvr(&dir, &["validate", &name]);
-    assert!(code == 0 && said.contains("1 derived (worked out once refilled), read all 5 entries, empty (rvr refill presses its columns again), signed by you"), "{said}");
+    assert!(code == 0 && said.contains("1 derived (evaluated once refilled), read all 5 entries, empty (rvr refill presses its columns again), signed by you"), "{said}");
     let (code, said) = rvr(&dir, &["validate", &name, "--complete"]);
     assert!(
         code == 1 && said.contains("it is empty, and --complete asks for its columns"),
@@ -3050,7 +3053,7 @@ fn a_file_under_the_home_folder_is_pinned_and_read_as_samples_toml_writes_it() {
     let (code, said) = rvr_at_home(&dir, &home, &["reproduce", &name]);
     assert!(
         code == 1
-            && said.contains("~/data/uproot_flat.root, which the lock names, is not there (")
+            && said.contains("~/data/uproot_flat.root, recorded in samples.lock, not found (")
             && !said.contains("--study"),
         "{said}"
     );

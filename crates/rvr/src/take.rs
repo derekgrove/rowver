@@ -329,7 +329,7 @@ fn other_totals(
                 (None, Some(branch), _) => Failed::new(Fault::Data, format!("{place}: its tree {name:?} has no branch {branch}: total a branch every file has, or name the files that have it in a sample of their own")),
                 (None, None, Some(_)) => Failed::new(Fault::Data, format!("{at}: tree {name:?}, {}: {}", located(&why, 0, &part), why.0)),
                 // That tree's branches are not in samples.lock, so its total is first typed here.
-                (None, None, None) => Failed::new(Fault::Data, format!("{at}: tree {name:?}: {}. A total over another tree is worked out as each file is read: mend it to one number per entry of that tree", why.0.trim_end_matches('.'))),
+                (None, None, None) => Failed::new(Fault::Data, format!("{at}: tree {name:?}: {}. A total over another tree is evaluated as each file is read: change it to return one number per entry of that tree", why.0.trim_end_matches('.'))),
             });
         }
         sums.push((total.name.clone(), sum));

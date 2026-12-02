@@ -5,7 +5,7 @@
 use crate::holes::{Failed, Fault, Seen};
 use hep_root::ByteSource;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1059,14 +1059,17 @@ pub struct HttpsFile {
     agent: ureq::Agent,
     door: String,
     url: Mutex<String>,
-    /// Whether the storage may answer several ranges in one request; false once it has not.
-    multipart: std::sync::atomic::AtomicBool,
+    /// Maximum ranges requested in one `multipart/byteranges` GET (steps down on 400/416, `1` disables).
+    spans: AtomicUsize,
     shown: String,
     len: u64,
     /// Whether a proxy is presented, so that a 403 may be the storage being busy.
     proxied: bool,
     /// What its last failed request said, shared with whoever reads through it.
     pub seen: Arc<Seen>,
+    /// Wire bytes received across HTTP response bodies and single-range fallback invocations.
+    wire: Arc<AtomicU64>,
+    fallbacks: Arc<AtomicU64>,
     /// The press's, which hears each answer, and the door's `host:port` it is noted under.
     watch: Arc<Watch>,
     host: Option<String>,
@@ -1087,12 +1090,14 @@ impl HttpsFile {
         HttpsFile {
             agent: storage.agent.clone(),
             door: https.to_string(),
-            multipart: true.into(),
+            spans: AtomicUsize::new(SPANS),
             url: Mutex::new(https.to_string()),
             shown: shown.to_string(),
             len,
             proxied: storage.proxy.is_some(),
             seen: Default::default(),
+            wire: Default::default(),
+            fallbacks: Default::default(),
             watch: storage.watch.clone(),
             host: host_port(https),
         }
@@ -1103,14 +1108,28 @@ impl HttpsFile {
         self.seen = seen.clone();
         self
     }
+
+    /// Record HTTP response body wire bytes and single-range fallbacks in the supplied counters.
+    pub fn counting(mut self, wire: &Arc<AtomicU64>, fallbacks: &Arc<AtomicU64>) -> Self {
+        self.wire = wire.clone();
+        self.fallbacks = fallbacks.clone();
+        self
+    }
 }
 
-/// The most ranges one request asks for, the gap a range is joined across (by
-/// `hep_root::source::joined`, each at most its `MOST_JOINED`) when each request is one range,
-/// and how many requests run at once (measured on FNAL EOS, 2026-10-07).
+/// The most ranges one request asks for, step-down batch limits when 256 is refused, the gap
+/// joined in single-range fallback, and how many requests run at once.
 const SPANS: usize = 256;
-const GAP: u64 = 512 * 1024;
+const STEP_DOWNS: [usize; 2] = [64, 16];
+const GAP: u64 = 64 * 1024;
 const FETCHERS: usize = 6;
+
+enum Many {
+    Done(Vec<Vec<u8>>),
+    TooMany,
+    TooWide,
+    Unsupported,
+}
 
 /// `ask` of every item, `FETCHERS` at a time, in the items' order.
 fn at_once<T: Sync, R: Send>(items: &[T], ask: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -1203,27 +1222,33 @@ impl HttpsFile {
             .collect())
     }
 
-    /// Several ranges in one request; `None` when the storage does not answer them as
-    /// `multipart/byteranges`, so that they are asked one at a time instead.
-    fn fetch_many(&self, ranges: &[(u64, usize)]) -> hep_root::Result<Option<Vec<Vec<u8>>>> {
+    /// Several ranges in one request, distinguishing batch-size refusal (`TooMany`), oversized
+    /// single-part coalescing (`TooWide`), and non-multipart responses (`Unsupported`).
+    fn fetch_many(&self, ranges: &[(u64, usize)]) -> hep_root::Result<Many> {
         // An empty range needs no asking, and has no place in a Range header.
         let asked: Vec<(u64, usize)> = ranges.iter().copied().filter(|(_, len)| *len > 0).collect();
-        if asked.len() < ranges.len() {
-            let mut read = self.fetch_many(&asked)?.map(Vec::into_iter);
-            return Ok(ranges
-                .iter()
-                .map(|(_, len)| match len {
-                    0 => Some(Vec::new()),
-                    _ => read.as_mut().and_then(Iterator::next),
-                })
-                .collect());
+        if asked.is_empty() || ranges.is_empty() {
+            return Ok(Many::Done(vec![Vec::new(); ranges.len()]));
         }
-        if ranges.is_empty() {
-            return Ok(Some(Vec::new()));
+        if asked.len() < ranges.len() {
+            let read = match self.fetch_many(&asked)? {
+                Many::Done(read) => read,
+                other => return Ok(other),
+            };
+            let mut read = read.into_iter();
+            return Ok(Many::Done(
+                ranges
+                    .iter()
+                    .map(|(_, len)| match len {
+                        0 => Vec::new(),
+                        _ => read.next().expect("every non-empty range was fetched"),
+                    })
+                    .collect(),
+            ));
         }
         if let [(at, len)] = ranges {
             let mut buf = vec![0; *len];
-            return self.read_at(*at, &mut buf).map(|()| Some(vec![buf]));
+            return self.read_at(*at, &mut buf).map(|()| Many::Done(vec![buf]));
         }
         let fail = |e: String| hep_root::Error::Remote(format!("{}: {e}", self.shown));
         let asked: Vec<String> = ranges
@@ -1238,8 +1263,8 @@ impl HttpsFile {
         let (to, reply) = self.ask(&header, &count, total);
         let reply = match reply {
             Ok(reply) => reply,
-            // A storage that refuses so many ranges at once is asked one at a time.
-            Err(ureq::Error::Status(400 | 416, _)) => return Ok(None),
+            // Storage may reject large Range headers with 400 or 416; caller steps down batch size.
+            Err(ureq::Error::Status(400 | 416, _)) => return Ok(Many::TooMany),
             Err(e) => return Err(self.failed(&e)),
         };
         // Only a server that answered with bytes is kept: a fifth redirect is not one.
@@ -1253,22 +1278,22 @@ impl HttpsFile {
         let parts = match boundary {
             // An answer whose connection failed as it came is asked again as it was, as a busy
             // storage's; any other not laid out as the parts asked (one that ends early with no
-            // failure cannot be told from it) is asked again one range a request.
+            // failure cannot be told from it) falls back.
             Some(boundary) => {
                 let mut body = super::multipart::Noted {
                     inner: reply.into_reader(),
                     failed: None,
+                    read: 0,
                 };
-                match (
-                    super::multipart::parts(&mut body, &boundary, total),
-                    &body.failed,
-                ) {
+                let parsed = super::multipart::parts(&mut body, &boundary, total);
+                self.wire.fetch_add(body.read, Ordering::Relaxed);
+                match (parsed, &body.failed) {
                     (Ok(parts), _) => parts,
                     (Err(_), Some(e)) => {
                         self.seen.note(Fault::Unreachable);
                         return Err(fail(broke(e)));
                     }
-                    (Err(_), None) => return Ok(None),
+                    (Err(_), None) => return Ok(Many::Unsupported),
                 }
             }
             // A storage may join every range asked into one: one part, its place in Content-Range.
@@ -1277,19 +1302,26 @@ impl HttpsFile {
                     .header("Content-Range")
                     .and_then(super::multipart::range)
                 else {
-                    return Ok(None);
+                    return Ok(Many::Unsupported);
                 };
                 if len > total.saturating_mul(2).saturating_add(1 << 20) {
-                    return Ok(None);
+                    return Ok(Many::TooWide);
                 }
                 let mut bytes = vec![0; len as usize];
-                std::io::Read::read_exact(&mut reply.into_reader(), &mut bytes).map_err(|e| {
+                let mut body = super::multipart::Noted {
+                    inner: reply.into_reader(),
+                    failed: None,
+                    read: 0,
+                };
+                let read = std::io::Read::read_exact(&mut body, &mut bytes);
+                self.wire.fetch_add(body.read, Ordering::Relaxed);
+                read.map_err(|e| {
                     self.seen.note(Fault::Unreachable);
-                    fail(broke(&e))
+                    fail(broke(body.failed.as_ref().unwrap_or(&e)))
                 })?;
                 vec![super::multipart::Part { at, bytes }]
             }
-            None => return Ok(None),
+            None => return Ok(Many::Unsupported),
         };
         ranges
             .iter()
@@ -1303,9 +1335,8 @@ impl HttpsFile {
                     })
                     .map(<[u8]>::to_vec)
             })
-            // A storage that answered only some of the ranges is asked again a range at a time.
             .collect::<Option<Vec<_>>>()
-            .map_or(Ok(None), |read| Ok(Some(read)))
+            .map_or(Ok(Many::Unsupported), |read| Ok(Many::Done(read)))
     }
 }
 
@@ -1335,6 +1366,76 @@ fn traced(
     )
 }
 
+impl HttpsFile {
+    /// Step down batch size from `limit` (via `STEP_DOWNS`) for ranges whose initial batch was
+    /// refused with 400 or 416; updates `self.spans` to the largest accepted step (or `1`).
+    fn step_down_missing(
+        &self,
+        ranges: &[(u64, usize)],
+        max_failed: usize,
+        missing: &[usize],
+        out: &mut [Option<Vec<u8>>],
+    ) -> hep_root::Result<()> {
+        let mut all_too_many = true;
+        for step in STEP_DOWNS {
+            if step >= max_failed || missing.len() <= 1 {
+                continue;
+            }
+            let probe_len = step.min(missing.len());
+            if probe_len >= max_failed {
+                continue;
+            }
+            let probe: Vec<(u64, usize)> =
+                missing[..probe_len].iter().map(|&i| ranges[i]).collect();
+            match self.fetch_many(&probe)? {
+                Many::Done(read) => {
+                    self.spans.fetch_min(step, Ordering::Relaxed);
+                    for (&idx, bytes) in missing[..probe_len].iter().zip(read) {
+                        out[idx] = Some(bytes);
+                    }
+                    let rest = &missing[probe_len..];
+                    if !rest.is_empty() {
+                        let chunks: Vec<&[usize]> = rest.chunks(step).collect();
+                        let sub_answers = at_once(&chunks, |idxs| {
+                            let sub: Vec<(u64, usize)> = idxs.iter().map(|&i| ranges[i]).collect();
+                            self.fetch_many(&sub)
+                        });
+                        let mut saw_unsupported = false;
+                        for (idxs, answer) in chunks.iter().zip(sub_answers) {
+                            match answer? {
+                                Many::Done(bytes) => {
+                                    for (&idx, b) in idxs.iter().zip(bytes) {
+                                        out[idx] = Some(b);
+                                    }
+                                }
+                                Many::Unsupported => saw_unsupported = true,
+                                Many::TooMany | Many::TooWide => {}
+                            }
+                        }
+                        if saw_unsupported {
+                            self.spans.store(1, Ordering::Relaxed);
+                        }
+                    }
+                    return Ok(());
+                }
+                Many::TooMany => continue,
+                Many::TooWide => {
+                    all_too_many = false;
+                    break;
+                }
+                Many::Unsupported => {
+                    self.spans.store(1, Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
+        }
+        if all_too_many {
+            self.spans.store(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}
+
 impl ByteSource for HttpsFile {
     fn len(&self) -> u64 {
         self.len
@@ -1349,10 +1450,20 @@ impl ByteSource for HttpsFile {
         match reply.and_then(moved) {
             Ok(reply) if reply.status() == 206 => {
                 *self.url.lock().unwrap() = to;
-                use std::io::Read;
-                reply.into_reader().read_exact(buf).map_err(|e| {
+                let mut body = super::multipart::Noted {
+                    inner: reply.into_reader(),
+                    failed: None,
+                    read: 0,
+                };
+                let read = std::io::Read::read_exact(&mut body, buf);
+                self.wire.fetch_add(body.read, Ordering::Relaxed);
+                read.map_err(|e| {
                     self.seen.note(Fault::Unreachable);
-                    hep_root::Error::Remote(format!("{}: {}", self.shown, broke(&e)))
+                    hep_root::Error::Remote(format!(
+                        "{}: {}",
+                        self.shown,
+                        broke(body.failed.as_ref().unwrap_or(&e))
+                    ))
                 })
             }
             Ok(reply) => Err({
@@ -1370,31 +1481,50 @@ impl ByteSource for HttpsFile {
         self.shown.clone()
     }
 
-    /// Several ranges: up to 256 in one request where the storage answers
-    /// `multipart/byteranges` (EOS does), six such requests at once; otherwise joined across
-    /// gaps and asked for one range a request, six at once.
+    /// Several ranges: up to 256 in one request (stepping down on 400/416) where the storage
+    /// answers `multipart/byteranges`, six such requests at once; otherwise joined across 64 KiB
+    /// gaps and asked one range a request.
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> hep_root::Result<Vec<Vec<u8>>> {
-        if !self.multipart.load(std::sync::atomic::Ordering::Relaxed) {
+        if ranges.len() <= 1 {
             return self.one_at_a_time(ranges);
         }
-        let batches: Vec<&[(u64, usize)]> = ranges.chunks(SPANS).collect();
+        let limit = self.spans.load(Ordering::Relaxed);
+        if limit <= 1 {
+            self.fallbacks.fetch_add(1, Ordering::Relaxed);
+            return self.one_at_a_time(ranges);
+        }
+        let batches: Vec<&[(u64, usize)]> = ranges.chunks(limit).collect();
         let answers = at_once(&batches, |b| self.fetch_many(b));
         let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ranges.len());
+        let (mut max_too_many, mut saw_unsupported) = (0usize, false);
         for (batch, answer) in batches.iter().zip(answers) {
             match answer? {
-                Some(read) => out.extend(read.into_iter().map(Some)),
-                None => out.extend(batch.iter().map(|_| None)),
+                Many::Done(read) => out.extend(read.into_iter().map(Some)),
+                Many::TooMany => {
+                    max_too_many = max_too_many.max(batch.len());
+                    out.extend(batch.iter().map(|_| None));
+                }
+                Many::TooWide => out.extend(batch.iter().map(|_| None)),
+                Many::Unsupported => {
+                    saw_unsupported = true;
+                    out.extend(batch.iter().map(|_| None));
+                }
             }
         }
-        // What was not answered as asked: every such range, and every later read, a range at a
-        // time, joined across batches.
         let missing: Vec<usize> = (0..ranges.len()).filter(|&i| out[i].is_none()).collect();
         if !missing.is_empty() {
-            self.multipart
-                .store(false, std::sync::atomic::Ordering::Relaxed);
-            let asked: Vec<(u64, usize)> = missing.iter().map(|&i| ranges[i]).collect();
-            for (i, read) in missing.into_iter().zip(self.one_at_a_time(&asked)?) {
-                out[i] = Some(read);
+            if saw_unsupported {
+                self.spans.store(1, Ordering::Relaxed);
+            } else if max_too_many > 0 {
+                self.step_down_missing(ranges, max_too_many, &missing, &mut out)?;
+            }
+            let left: Vec<usize> = (0..ranges.len()).filter(|&i| out[i].is_none()).collect();
+            if !left.is_empty() {
+                self.fallbacks.fetch_add(1, Ordering::Relaxed);
+                let asked: Vec<(u64, usize)> = left.iter().map(|&i| ranges[i]).collect();
+                for (i, read) in left.into_iter().zip(self.one_at_a_time(&asked)?) {
+                    out[i] = Some(read);
+                }
             }
         }
         Ok(out
@@ -1537,7 +1667,7 @@ mod tests {
         assert_eq!(file.read_ranges(&ranges).unwrap().len(), 2000);
         let asked = server.taken();
         let after: Vec<_> = asked.iter().filter(|r| r.ranges() == 1).collect();
-        // Joined across gaps of up to 512 KiB, each at most 32 MiB: two, one gap of 19,900 bytes between.
+        // Joined across gaps of up to 64 KiB, each at most 32 MiB: two, one gap of 19,900 bytes between.
         let spans: Vec<u64> = after
             .iter()
             .map(|r| {
@@ -1943,6 +2073,76 @@ mod tests {
         assert_eq!(
             absolute(base, "other.root"),
             "https://door.example:1094/eos/a/other.root"
+        );
+    }
+
+    // SPEC 7.2.5
+    #[test]
+    fn step_down_on_too_many_ranges_keeps_multipart_and_counts_wire_bytes() {
+        let (server, storage) = served(40 << 20);
+        server.script(|req| match req.ranges() > 64 {
+            true => server::Answer::Status(400),
+            false => server::Answer::Serve,
+        });
+        let (wire, fallbacks) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let file = HttpsFile::reading(&storage, "f.root", &server.url("/f.root"), 40 << 20)
+            .counting(&wire, &fallbacks);
+        let ranges: Vec<(u64, usize)> = (0..200).map(|i| (i * 20_000, 100)).collect();
+        let read = file.read_ranges(&ranges).unwrap();
+        assert_eq!(read.len(), 200);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 0);
+        assert!(wire.load(Ordering::Relaxed) > 200 * 100);
+        let mut first_asked: Vec<usize> =
+            server.taken().iter().map(server::Request::ranges).collect();
+        first_asked.sort_unstable();
+        // Tried 200 -> 400, stepped down to 64 -> probed 64, then fetched [64, 64, 8] concurrently.
+        assert_eq!(first_asked, [8, 64, 64, 64, 200]);
+        // Subsequent call starts at 64 directly without retrying 256.
+        let second = file.read_ranges(&ranges).unwrap();
+        assert_eq!(second.len(), 200);
+        let mut next_asked: Vec<usize> =
+            server.taken().iter().map(server::Request::ranges).collect();
+        next_asked.sort_unstable();
+        assert_eq!(next_asked, [8, 64, 64, 64]);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 0);
+    }
+
+    // SPEC 7.2.5
+    #[test]
+    fn oversized_single_part_falls_back_for_that_batch_only() {
+        let (server, storage) = served(40 << 20);
+        let dense_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = dense_ok.clone();
+        server.script(move |_| match flag.load(Ordering::Relaxed) {
+            false => server::Answer::OnePart,
+            true => server::Answer::Serve,
+        });
+        let (wire, fallbacks) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let file = HttpsFile::reading(&storage, "f.root", &server.url("/f.root"), 40 << 20)
+            .counting(&wire, &fallbacks);
+        let sparse = [(0, 100), (30 << 20, 100)];
+        assert_eq!(file.read_ranges(&sparse).unwrap().len(), 2);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            server
+                .taken()
+                .iter()
+                .map(server::Request::ranges)
+                .collect::<Vec<_>>(),
+            [2, 1, 1]
+        );
+        // Next dense batch still uses multipart rather than sticking at single-range.
+        dense_ok.store(true, Ordering::Relaxed);
+        let dense = [(0, 100), (1000, 100)];
+        assert_eq!(file.read_ranges(&dense).unwrap().len(), 2);
+        assert_eq!(fallbacks.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            server
+                .taken()
+                .iter()
+                .map(server::Request::ranges)
+                .collect::<Vec<_>>(),
+            [2]
         );
     }
 }

@@ -60,7 +60,7 @@ const USAGE: &str = "usage:
                                            what an expression gives on a sample's first events
   rvr derive FILE 'NAME = EXPRESSION'... | --drop NAME... | --rename OLD NEW
                                            add, drop or rename derived columns of a pressed file
-  rvr validate FILE... [--complete]        check files, their derived columns worked out too;
+  rvr validate FILE... [--complete]        check files and evaluate derived columns;
                                            --complete fails a file with holes, or an empty one
   rvr dump FILE [--files] [--recipe] [--samples] [--lock] [--columns] [--all]
                                            the header in full, the study's texts, every column
@@ -74,19 +74,18 @@ const USAGE: &str = "usage:
                                            press FILE's own study again and diff the two;
                                            --texts writes its three texts into DIR, pressing none
   rvr empty FILE... [--study FOLDER] [--anyway] [--force | -f]
-                                           let a file's columns go, keeping its header to refill
+                                           strip a file's column arrays, keeping its header to refill
   rvr refill FILE [--study FOLDER] [--workers N]
-                                           press an empty file's columns again from its study
+                                           re-press an emptied file's column arrays from its study
   rvr tool FILE [KEY --set DATA.json | KEY --get [OUT.json] | KEY... --drop] [--force | -f]
-                                           a file's tool keys: listed, or one set or written out,
-                                           or some dropped, in the file itself
-  rvr key new [NAME]                       make the key that signs your files
-  rvr key show                             your public key
-  rvr key trust KEY NAME...                trust files signed by KEY, as NAME's
-  rvr proxy                                your grid proxy's state
-  rvr proxy init [--hours H]               make a cms proxy from ~/.globus (H: 1 to 720, 192)
-  rvr --version                            this rvr's version, and the commit it was built from
-  rvr, rvr help, rvr --help                this usage";
+                                           inspect, set, export, or drop a file's tool keys
+  rvr key new [NAME]                       create a signing keypair
+  rvr key show                             print your public key
+  rvr key trust KEY NAME...                trust files signed by KEY under NAME
+  rvr proxy                                show your grid proxy status
+  rvr proxy init [--hours H]               create a CMS grid proxy from ~/.globus (1 to 720, default 192)
+  rvr --version                            print rvr version and build commit
+  rvr, rvr help [CMD], rvr --help (-h)     print this usage (or pass --help / -h to any command)";
 
 /// The usage of the commands that keep none of their own.
 const NEW: &str =
@@ -417,6 +416,17 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
         .filter(|(i, _)| *i != at)
         .map(|(_, a)| *a)
         .collect();
+    if args[at] == "help" && !rest.is_empty() {
+        if rest.len() == 1 {
+            if let Some(cmd) = COMMANDS
+                .iter()
+                .find(|c| c.name == rest[0] || c.name.starts_with(&format!("{} ", rest[0])))
+            {
+                println!("{}", cmd.usage);
+                return Err(0);
+            }
+        }
+    }
     let mut name = args[at].to_owned();
     if let Some((top, subs)) = SUBCOMMANDS.iter().find(|(top, _)| *top == args[at]) {
         let usage = COMMANDS
@@ -425,6 +435,10 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
             .map_or(USAGE, |c| c.usage);
         match first_word(&rest) {
             Some(sub) if subs.contains(&rest[sub]) => name = format!("{top} {}", rest.remove(sub)),
+            _ if rest.iter().any(|w| *w == "--help" || *w == "-h") => {
+                println!("{usage}");
+                return Err(0);
+            }
             _ if *top == "proxy" => {}
             Some(sub) => {
                 eprintln!(
@@ -444,6 +458,10 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
     let Some(command) = COMMANDS.iter().find(|c| c.name == name) else {
         return Err(wrong(&name, "it is not a command"));
     };
+    if command.name != "help" && rest.iter().any(|w| *w == "--help" || *w == "-h") {
+        println!("{}", command.usage);
+        return Err(0);
+    }
     options::read(command, &rest)
         .map(|options| (command, options))
         .map_err(|why| wrong(command.name, &why))
@@ -492,7 +510,7 @@ fn first_word(args: &[&str]) -> Option<usize> {
 /// `rvr` with no command: its usage, its version, or wrong use.
 fn bare(args: &[&str]) -> u8 {
     match args {
-        [] | ["--help"] => {
+        [] | ["-h"] | ["--help"] => {
             println!("{USAGE}\n\n{}", samples::USAGE);
             0
         }
@@ -506,11 +524,11 @@ fn bare(args: &[&str]) -> u8 {
             0
         }
         _ => {
-            let own = ["--version", "--help"];
+            let own = ["--version", "--help", "-h"];
             let why = match args.iter().find(|flag| !own.contains(flag)) {
-                Some(flag) => format!("{flag} is not a flag of rvr alone, which takes --version or --help: give the command it is for"),
-                None if args[1..].contains(&args[0]) => format!("{} is given twice: give it once", args[0]),
-                None => "rvr alone takes --version or --help, not both: give one".to_owned(),
+                Some(flag) => format!("{flag} is not a top-level flag (rvr alone takes --version or --help/-h): specify a subcommand first"),
+                None if args[1..].contains(&args[0]) => format!("{} was specified more than once", args[0]),
+                None => "pass either --version or --help/-h, not both".to_owned(),
             };
             eprintln!("rvr: {why}\n{USAGE}");
             2
@@ -553,11 +571,11 @@ fn told(file: &Path, restored: rowver::change::Restored) {
     let real = rowver::change::resolved(file);
     let shown = real.display();
     match restored {
-        rowver::change::Restored::PutBack => eprintln!("Put {shown} back as it was: a change to it was cut short."),
-        rowver::change::Restored::PutBackWithoutLock => eprintln!("Put {shown} back as it was: a change to it was cut short (put back without a lock: this filesystem gives none)."),
-        rowver::change::Restored::LetGo => eprintln!("Let go {shown}-journal: a change to {shown} was cut short before {shown} was touched, so {shown} is as it was."),
-        rowver::change::Restored::Finished => eprintln!("Let go {shown}-journal: the change to {shown} had finished, so {shown} is as the change made it."),
-        rowver::change::Restored::NoFile => eprintln!("Let go {shown}-journal: {shown} is not there."),
+        rowver::change::Restored::PutBack => eprintln!("Reverted {shown}: an incomplete update was rolled back."),
+        rowver::change::Restored::PutBackWithoutLock => eprintln!("Reverted {shown} (without file lock support on this filesystem): an incomplete update was rolled back."),
+        rowver::change::Restored::LetGo => eprintln!("Removed stale journal {shown}-journal: the incomplete update had not modified {shown}, so the file is unchanged."),
+        rowver::change::Restored::Finished => eprintln!("Removed completed journal {shown}-journal: the update to {shown} had already finished."),
+        rowver::change::Restored::NoFile => eprintln!("Removed orphan journal {shown}-journal: {shown} no longer exists."),
         rowver::change::Restored::Nothing => {}
     }
 }
@@ -728,7 +746,7 @@ fn validate(words: &[&str], complete: bool) -> u8 {
         let compared = checked.map(|summary| {
             let derived = match (summary.derived, summary.empty) {
                 (0, _) => String::new(),
-                (n, true) => format!("{n} derived (worked out once refilled), "),
+                (n, true) => format!("{n} derived (evaluated once refilled), "),
                 (n, false) => format!("{n} derived, "),
             };
             let signed = match summary.header.get("signature") {
@@ -817,7 +835,7 @@ fn said(file: &str, verdict: &Result<(usize, usize, String), String>) -> bool {
             samples::some(*rows, "row", "rows"),
             samples::some(*columns, "column", "columns")
         ),
-        Err(why) => println!("{file}: INVALID: {why}"),
+        Err(why) => eprintln!("{file}: INVALID: {why}"),
     }
     verdict.is_ok()
 }

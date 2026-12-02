@@ -40,7 +40,7 @@ pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
         let name = nonempty(record, &format!("data.cols[{index}]"), "name")?;
         let place = format!("data.cols[{name:?}]");
         if rvr_recipe::taken(name) {
-            return Err(invalid(format!("{place}: no column is named {}, names the format gives (docs/FORMAT.md §4): name it otherwise in the recipe, and press again", rvr_recipe::given())));
+            return Err(invalid(format!("{place}: column name conflicts with reserved columns {} (docs/FORMAT.md §4): rename the column in the recipe and re-press", rvr_recipe::given())));
         }
         if !names.insert(name) {
             return Err(invalid(format!("{place}: two columns have this name, and each has its own (docs/FORMAT.md §4): {MEND}")));

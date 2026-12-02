@@ -1,14 +1,15 @@
 # Using a `.rvr` file in Python
 
-Four scripts that open a `.rvr` file and hand its columns to the tools you already use. Each runs
+Five scripts that open a `.rvr` file and hand its columns to the tools you already use. Each runs
 from start to end, a `# %%` cell at a time in VS Code or Jupyter (with jupytext), or whole:
 
 | script | what it shows | needs, besides `rowver` |
 |---|---|---|
-| [`columns.py`](columns.py) | working with the columns: NumPy and Awkward arrays, one sample's rows, cuts, weights, pandas | awkward, pandas, pyarrow |
+| [`columns.py`](columns.py) | working with columns: NumPy and Awkward arrays, one sample's rows, cuts, weights, pandas | awkward, pandas, pyarrow |
 | [`matplotlib_hists.py`](matplotlib_hists.py) | histograms with matplotlib: data against stacked simulation, shapes, a list column, 2D | awkward, matplotlib |
-| [`hist_hists.py`](hist_hists.py) | histograms with [hist](https://hist.readthedocs.io): a category axis for the samples, yields, plots with mplhep, a ROOT file written with uproot | awkward, hist, mplhep, uproot |
-| [`root_hists.py`](root_hists.py) | histograms with ROOT: TH1D, TH2D and THStack filled from the columns, an RDataFrame, a TTree | awkward, ROOT |
+| [`hist_hists.py`](hist_hists.py) | histograms with [hist](https://hist.readthedocs.io): a category axis for samples, yields, plots with mplhep, ROOT export with uproot | awkward, hist, mplhep, uproot |
+| [`root_hists.py`](root_hists.py) | histograms with ROOT: TH1D, TH2D and THStack filled from columns, RDataFrame, TTree | awkward, ROOT |
+| [`production.py`](production.py) | production workflow: `f.complete`/`f.holes`, bounded-memory `f.blocks()`, tool-key plot state (`set_tool`), and `rvr empty`/`rvr refill` sharing | matplotlib |
 
 ## The file they read
 

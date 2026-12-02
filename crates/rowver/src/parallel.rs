@@ -4,9 +4,18 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-/// How many threads the machine offers.
+/// Resolve the worker count from an optional `RVR_THREADS` override and machine CPU count.
+fn cores_from(env: Option<&str>, available: usize) -> usize {
+    env.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&threads| threads >= 1)
+        .unwrap_or_else(|| available.max(1))
+}
+
+/// How many threads the machine offers (overridable via `RVR_THREADS`).
 pub fn cores() -> usize {
-    std::thread::available_parallelism().map_or(1, usize::from)
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let env = std::env::var("RVR_THREADS").ok();
+    cores_from(env.as_deref(), available)
 }
 
 std::thread_local! {
@@ -48,7 +57,7 @@ pub fn map<T: Sync, R: Send, E: Send + From<&'static str>>(
             .fold(false, |crashed, thread| thread.join().is_err() || crashed)
     });
     if crashed {
-        return Err("A worker stopped unexpectedly".into());
+        return Err("Worker thread panicked during parallel execution".into());
     }
     let done = done.into_inner().unwrap_or_else(|error| error.into_inner());
     let mut results = Vec::with_capacity(done.len());
@@ -61,7 +70,7 @@ pub fn map<T: Sync, R: Send, E: Send + From<&'static str>>(
         }
     }
     if undone {
-        return Err("An item was left undone".into());
+        return Err("Parallel execution finished with incomplete items".into());
     }
     Ok(results)
 }
@@ -167,7 +176,9 @@ pub fn ordered<R: Send, E: Send + From<&'static str>>(
                         break result;
                     }
                     if queue.lost {
-                        return Err("A worker stopped unexpectedly".into());
+                        return Err(
+                            "Worker thread panicked during ordered parallel execution".into()
+                        );
                     }
                     queue = shared.ready.wait(queue).unwrap_or_else(|e| e.into_inner());
                 };
@@ -183,7 +194,7 @@ pub fn ordered<R: Send, E: Send + From<&'static str>>(
             .into_iter()
             .fold(false, |crashed, thread| thread.join().is_err() || crashed);
         match crashed {
-            true => Err("A worker stopped unexpectedly".into()),
+            true => Err("Worker thread panicked during ordered parallel execution".into()),
             false => handed,
         }
     })
@@ -363,7 +374,21 @@ mod tests {
         });
         assert_eq!(
             panicked.ok(),
-            Some(Err("A worker stopped unexpectedly".into()))
+            Some(Err(
+                "Worker thread panicked during ordered parallel execution".into()
+            ))
         );
+    }
+
+    #[test]
+    fn cores_from_respects_valid_override() {
+        assert_eq!(cores_from(None, 8), 8);
+        assert_eq!(cores_from(None, 0), 1);
+        assert_eq!(cores_from(Some("1"), 8), 1);
+        assert_eq!(cores_from(Some("8"), 16), 8);
+        assert_eq!(cores_from(Some(" 4 "), 8), 4);
+        assert_eq!(cores_from(Some("0"), 8), 8);
+        assert_eq!(cores_from(Some("-2"), 8), 8);
+        assert_eq!(cores_from(Some("abc"), 8), 8);
     }
 }

@@ -57,7 +57,7 @@ pub(crate) fn of(data: &Value) -> Result<Vec<Rows>> {
         let end = usize::try_from(sample["rows"].as_u64().unwrap_or(0))
             .ok()
             .and_then(|rows| edges[edges.len() - 1].checked_add(rows));
-        edges.push(end.ok_or_else(|| invalid("data.samples' rows add up past what a count holds (2^64): the file is damaged; copy it again, or press its study again"))?);
+        edges.push(end.ok_or_else(|| invalid("data.samples row counts overflow 2^64: the file is corrupt; re-copy or re-press it"))?);
     }
     Ok(rows(&edges, chunk_rows(data)))
 }
@@ -235,7 +235,7 @@ pub(crate) fn decode(
         _ => crate::codec::merge(&lanes, w, n),
     };
     if check && Sha256::digest(&values)[..] != table.sums[k] {
-        return Err(invalid(format!("{place}: a chunk's values are not the SHA-256 its chunk table states (docs/FORMAT.md §8): the file is damaged; copy it again, or press its study again")));
+        return Err(invalid(format!("{place}: chunk data SHA-256 mismatch against chunk table (docs/FORMAT.md §8): the file is corrupt; re-copy or re-press it")));
     }
     Ok(values)
 }
@@ -268,7 +268,7 @@ pub(crate) fn offsets(bytes: &[u8], place: &str) -> Result<(Vec<usize>, usize)> 
         let fits = usize::try_from(offset).ok().filter(|offset| {
             held.last().is_none_or(|last| last <= offset) && (at > 0 || *offset == 0)
         });
-        held.push(fits.ok_or_else(|| invalid(format!("{place}: a chunk's offsets must start at 0 and never decrease (docs/FORMAT.md §4, §7), and one gives {offset} at its value {at}: the file is damaged; copy it again, or press its study again")))?);
+        held.push(fits.ok_or_else(|| invalid(format!("{place}: chunk offsets must start at 0 and be non-decreasing (docs/FORMAT.md §4, §7), but found {offset} at index {at}: the file is corrupt; re-copy or re-press it")))?);
     }
     let members = *held.last().unwrap_or(&0);
     Ok((held, members))

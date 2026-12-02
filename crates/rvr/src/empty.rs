@@ -12,18 +12,18 @@ use std::path::Path;
 
 pub(crate) const USAGE: &str = "usage:
   rvr empty FILE... [--study FOLDER] [--anyway] [--force | -f]
-      let each file's columns go, keeping its header: its study, every checksum, its signature;
-      refused unless every input its lock names is as the lock recorded it, or with --anyway;
-      asks first at a terminal, and needs --force (-f) elsewhere, or to empty without asking
+      strip column arrays while preserving the header (study texts, checksums, and signature);
+      refused unless all inputs match the lock record (override with --anyway);
+      prompts at a terminal unless --force (-f) is passed (required non-interactively)
   rvr refill FILE [--study FOLDER] [--workers N]
-      press an empty file's columns again from the study it carries, checked against its
-      checksums; a relative path in the lock is read from FOLDER (FILE's folder when not given)";
+      re-press an emptied file's columns from its embedded study and verify checksums;
+      relative lock paths resolve from FOLDER (default: FILE's directory)";
 
 /// `rvr empty` with its options: the exit status, the worst of its files'.
 pub fn empty_main(options: &Options) -> u8 {
     let force = options.has("--force");
     if !force && !crate::at_terminal() {
-        return crate::report("empty", Err("nothing was emptied: rvr empty asks before it lets a file's columns go, and no one is at a terminal to answer. Give --force (or -f) to empty without asking.".into()));
+        return crate::report("empty", Err("nothing was emptied: `rvr empty` discards column data and requires confirmation in non-interactive sessions; pass --force (or -f) to proceed.".into()));
     }
     let mut code = 0;
     for file in &options.words {
@@ -104,7 +104,7 @@ fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result
         }
         if !changed.is_empty() {
             let lines: String = changed.iter().map(|line| format!("\n  {line}")).collect();
-            return Err(format!("{shown} was not emptied: rvr refill reads its inputs again, and {} as its lock recorded:{lines}\nWith --anyway it is emptied all the same, and cannot be refilled until they are back.", some(changed.len(), "is not", "are not")));
+            return Err(format!("{shown} was not emptied: rvr refill must re-read the inputs, and {} the lock record:{lines}\nPass --anyway to empty it anyway (refill will require restoring the original inputs).", some(changed.len(), "file does not match", "files do not match")));
         }
     }
     // Written anew and moved over it, the file gives its bytes back only once no other link holds them.
@@ -261,7 +261,7 @@ fn settle(
 ) -> Result<String, String> {
     let shown = file.display();
     if holes > 0 {
-        return Err(format!("pressed again, it has {} its press did not have: an input could not be read, as the holes listed above say. Their fixes are a press's: for a refill, put each input back as its lock recorded it, then run rvr refill {shown} again.", some(holes, "hole", "holes")));
+        return Err(format!("re-pressing produced {} not present originally: an input could not be read, as shown above. Restore each input as recorded in samples.lock, then run rvr refill {shown} again.", some(holes, "hole", "holes")));
     }
     let pressed = Reader::open(staged).map_err(|e| rowver::plain(staged, &e))?;
     let (was, now) = (&shell.header()["data"], &pressed.header()["data"]);
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn a_file_on_a_read_only_filesystem_is_told_how_it_may_be_emptied_and_not_to_chmod_it() {
         let said = unwritable(Path::new("f.rvr"), std::io::ErrorKind::ReadOnlyFilesystem);
-        assert_eq!(said, "f.rvr lies on a read-only filesystem: rvr empty gives back the space only of a file you may write (mount it to be written first)");
+        assert_eq!(said, "f.rvr lies on a read-only filesystem: rvr empty gives back the space only of a file you may write (mount it writable first)");
         let said = unwritable(Path::new("f.rvr"), std::io::ErrorKind::PermissionDenied);
         assert_eq!(said, "f.rvr is read-only: rvr empty gives back the space only of a file you may write (chmod u+w f.rvr first)");
     }

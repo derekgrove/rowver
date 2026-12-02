@@ -76,7 +76,7 @@ pub(crate) fn missing(name: &str) -> Error {
 
 /// Say that the defined name `name` is also a column's.
 pub(crate) fn clash(name: &str) -> Error {
-    Error(format!("{name} is a name [define] gives an expression, and also the name of a branch of this file: give the defined name another, so that each name means one thing"), None, Cause::Clash)
+    Error(format!("{name} is defined in [define] and also appears as a branch name in this file: rename the defined expression so each name is unambiguous"), None, Cause::Clash)
 }
 
 /// Work `work` out over rows `first..last` in order, halving any run too `crowded` to work on at once.

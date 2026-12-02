@@ -86,9 +86,9 @@ reader reads the first 8 bytes and the last 12, then the header: it is not compr
 gives every fact about the file. The arrays fill the space from byte 8 to the header with no gap
 between them, in any order (a press lays them in the order of their records). Each array is
 compressed on its own, so a reader decompresses only what it needs. Array offsets (`at`) count from
-byte 8. Since the header comes last, a change that adds arrays, or only writes another header (new
-columns, derived columns, tool keys), is made in the file itself: its arrays are neither copied nor
-read, and a change cut short is put back by the next rvr command (§7.3).
+byte 8. Since the header comes last, updates that add arrays or only write a new header (new
+columns, derived columns, tool keys) modify the file in place: existing arrays are neither copied nor
+read, and an interrupted update is rolled back by the next rvr command (§7.3).
 
 The top level of the header holds exactly `rowver` (the version, 15), `data`, `made`, an optional
 `derived` and `signature`, and any number of tool keys.
@@ -366,7 +366,7 @@ function or a wrong number of arguments, a number where a true-or-false value is
 name used above the line that defines it, or an unknown key is reported at once, every problem
 together, each with its place, and not an hour into a press. A branch name the input does
 not have is answered with the nearest branches. Only the branches an expression names are read,
-and a defined name is worked out once per run of events, however often it is used.
+and a defined name is evaluated once per batch of events, however often it is used.
 
 ### 6.4 The function library
 
@@ -444,8 +444,8 @@ the same cuts, totals and event choice, by the same build of `rvr`. A new press 
 columns that are new or whose definition changed (their expression, their stored kind, or any
 defined name they use), and only for the events the file already kept, and the cuts are not run
 again. When columns were only added, they are written into the file itself, after its arrays,
-which are neither copied nor read, under the file's lock and a journal beside it, so that a press
-cut short is put back by the next rvr command; otherwise every other column is copied into a new
+which are neither copied nor read, under the file's lock and a journal beside it, so an update
+cut short is rolled back by the next rvr command; otherwise every other column is copied into a new
 file. Either way the file holds what a full press writes, as `rvr diff` confirms. Adding one jagged column to a two-sample study read 26.3 MB
 of baskets instead of 108.0 MB, in 0.12 s instead of 0.51 s.
 
@@ -557,8 +557,8 @@ holes exits 3, and a command whose output pipe closed early exits 141
 | command | question it answers |
 |---|---|
 | `rvr status` | Does the study's file hold the study as it is now? It reports what changed in the recipe (columns new, changed or dropped; the cuts), whether `samples.toml` was edited or the lock resolved again, what a press would read, how complete each sample is, and the holes. It exits 0 only when the file is current, was pressed with the same choice, and is complete, so a script can ask before pressing. It reads no input. |
-| `rvr validate` | Does the file check out in full (§4.4)? One line per file: rows, columns, derived columns (each worked out and checked), entries read of the entries the samples hold, holes by kind, and the signer. `--complete` fails a file with holes, or an empty one. |
-| `rvr dump` | What is inside? The full header, the three study texts, and every column with its kind, length and first values (a derived column worked out, with its expression), or any one of these parts; `--all` prints every value of every column. |
+| `rvr validate` | Does the file check out in full (§4.4)? One line per file: rows, columns, derived columns (each evaluated and verified), entries read out of total sample entries, holes by kind, and signer. `--complete` fails a file with holes, or an empty one. |
+| `rvr dump` | What is inside? The full header, the three study texts, and every column with its kind, length and first values (a derived column evaluated, with its expression), or any subset; `--all` prints every value of every column. |
 | `rvr header` | The JSON header exactly as the file holds it, without reading any array. |
 | `rvr diff A B` | Where do two files differ? From the headers alone: rows, samples, labels, columns and derived columns, kinds, expressions, each (column, sample) pair whose contents changed, and sample-column values. |
 | `rvr diff A B --rows [--key COLUMN,…]` | Do two files hold the same events? Event by event, matched by file and entry or by key columns (`run,luminosityBlock,event` across two skims): the events only one holds, and the first value that differs, per sample. |
@@ -613,9 +613,9 @@ as an Awkward array. Several columns asked for together are read in parallel. A 
 to an Awkward record array, a pyarrow table, a pandas data frame (with the sample as a categorical)
 or Parquet ([SPEC §11](SPEC.md#11-the-python-package)). The package also exposes what the header says: the samples and their labels, the sample
 columns, the recipe and study texts, the signer, and the holes with a `complete` flag. A derived
-column is read as any other, `f["name"]`, worked out when asked for;
-`f.derived` names them (`f.close()`, or the end of
-a `with rowver.open(…) as f:` block, lets go of the file). `f.keys()` names
+column is read like any other, `f["name"]`, evaluated on demand;
+`f.derived` lists them (`f.close()`, or exiting a `with rowver.open(…) as f:` block, releases the
+file handle). `f.keys()` names
 every column `f[name]` reads and `f.show()` prints them with their kinds; a sample column
 (`f["xsec"]`) reads as its sample's value in every row; `f["mass"][f.rows_of("DY")]` is one sample's rows, as a sample's
 rows come together, and `sample="DY"` reads them alone; `f.blocks(names)` gives a file too large

@@ -38,7 +38,7 @@ pub(super) fn validate(derived: &Value, data: &Value) -> Result<()> {
         let name = nonempty(record, &format!("derived.columns[{index}]"), "name")?;
         let place = format!("derived.columns[{name:?}]");
         if rvr_recipe::taken(name) || !names.insert(name) {
-            return Err(invalid(format!("{place}: a derived column's name is one no stored, sample or other derived column has, nor {} (docs/FORMAT.md §10): name it otherwise in the recipe, and press again", rvr_recipe::given())));
+            return Err(invalid(format!("{place}: derived column name conflicts with stored, sample, or reserved columns ({}) (docs/FORMAT.md §10): rename it in the recipe and re-press", rvr_recipe::given())));
         }
         if text(record, &place, "expression")?.trim().is_empty() {
             return Err(invalid(format!("{place}.expression is blank, and a derived column is kept as the expression that computes it (docs/FORMAT.md §10): {MEND}")));
@@ -701,7 +701,14 @@ fn named(derived: &[(String, String)], names: &[String]) -> Result<Vec<(String, 
                 .iter()
                 .find(|(n, _)| n == name)
                 .cloned()
-                .ok_or_else(|| invalid(format!("the file has no derived column named {name}")))
+                .ok_or_else(|| {
+                    let known: Vec<&str> = derived.iter().map(|(n, _)| n.as_str()).collect();
+                    let hint = match known.is_empty() {
+                        true => "the file has no derived columns".into(),
+                        false => format!("available derived columns: {}", known.join(", ")),
+                    };
+                    invalid(format!("no derived column named {name} ({hint})"))
+                })
         })
         .collect()
 }
@@ -737,7 +744,7 @@ fn agrees(store: &Store, name: &str, expression: &str, again: &Map<String, Value
         .into_iter()
         .flatten()
         .find(|r| r["name"] == name)
-        .ok_or_else(|| invalid(format!("the file has no derived column named {name}")))?;
+        .ok_or_else(|| invalid(format!("no derived column named {name}")))?;
     let mut again = again.clone();
     again.insert("name".into(), name.into());
     again.insert("expression".into(), expression.into());
@@ -750,7 +757,7 @@ fn agrees(store: &Store, name: &str, expression: &str, again: &Map<String, Value
         return Ok(());
     }
     let differs = format!(
-        "{}, worked out here, is not what the file records of it (its checksums or facts differ)",
+        "{}, evaluated here, does not match the header record (checksums or column stats differ)",
         store.place(name)
     );
     // A newer rvr's record is not to be replaced by this rowver's: it says to update too.
@@ -848,7 +855,7 @@ pub(super) fn checked_empty(file: &Reader) -> Result<usize> {
                     held.kind.clone()
                 }
             };
-            return Err(invalid(format!("derived.columns[{name:?}] is {}, and its expression, worked out over no rows, gives {} (docs/FORMAT.md §10): {MEND}", shape(&want), shape(&whole))));
+            return Err(invalid(format!("derived.columns[{name:?}] declares {}, whereas evaluating the expression over 0 rows yields {} (docs/FORMAT.md §10): {MEND}", shape(&want), shape(&whole))));
         }
     }
     Ok(derived.len())
@@ -873,28 +880,31 @@ pub fn checked(file: &Reader) -> Result<usize> {
     Ok(derived.len())
 }
 
-/// For a file a newer rvr pressed than this version, or another program: what to do, said after what failed.
+/// Return a remediation hint when a derived column fails in a file written by a newer or different tool.
 fn newer(header: &Value) -> Option<String> {
     let made = header["made"]["toolchain"]["version"].as_str()?;
     let program = header["made"]["toolchain"]["program"].as_str()?;
     if program != "rvr" {
-        return Some(format!("The file was made by {program} {made}, not by rvr, and may hold what this rvr does not read: press its study again with rvr to work it out here."));
+        return Some(format!(
+            "Written by {program} {made}, not rvr; re-press the study with rvr to evaluate derived columns here."
+        ));
     }
     let this = env!("CARGO_PKG_VERSION");
     later(made, this).then(|| {
-        format!("The file was made by rvr {made}, newer than this one ({this}), and may use what only a newer version reads: update rvr and rowver to {made} or later (pip install -U rowver updates both; or that release's rvr download, or rowver crate).")
+        format!(
+            "Written by rvr {made} (current version is {this}); upgrade rowver/rvr to {made} or later to evaluate it."
+        )
     })
 }
 
-/// What a newer file's derived column that cannot be worked out here adds to its failure.
+/// Append a note that stored columns remain readable when a newer derived expression fails.
 fn unread(header: &Value) -> Option<String> {
-    newer(header)
-        .map(|update| format!("{update} Its stored columns still read, each asked for by name."))
+    newer(header).map(|update| format!("{update} Stored columns can still be read by name."))
 }
 
-/// What to do when a file's recipe or derived columns cannot be worked out here.
+/// Remediation hint when a file's recipe or derived columns cannot be evaluated.
 pub fn remedy(header: &Value) -> String {
-    newer(header).unwrap_or_else(|| "Press its study again.".into())
+    newer(header).unwrap_or_else(|| "Re-press the study.".into())
 }
 
 /// Whether version `made` comes after `this`, each MAJOR.MINOR.PATCH (a part that is no number
@@ -928,12 +938,12 @@ pub(super) fn agreed(header: &Value) -> Result<usize> {
     // A recipe this rowver cannot read is checked only when there are derived columns to work out.
     match header["made"]["recipe"]["text"].as_str().map(Recipe::read) {
         Some(Ok(recipe)) if recipe.derived != derived => {
-            return Err(invalid(format!("the [derived] table of the recipe it carries does not list the derived columns its header records: one of the two was edited after it was written. {}", remedy(header))))
+            return Err(invalid(format!("embedded [derived] recipe table does not match the header's derived columns: one was modified after writing. {}", remedy(header))))
         }
         Some(Err(e)) if !derived.is_empty() => {
-            return Err(invalid(format!("the recipe it carries cannot be read ({}), so its derived columns cannot be worked out. {}", e.line(), remedy(header))))
+            return Err(invalid(format!("embedded recipe cannot be parsed ({}), so derived columns cannot be evaluated. {}", e.line(), remedy(header))))
         }
-        None if !derived.is_empty() => return Err(invalid(format!("it has derived columns but carries no recipe to say what they are. {}", remedy(header)))),
+        None if !derived.is_empty() => return Err(invalid(format!("file defines derived columns but embeds no recipe. {}", remedy(header)))),
         _ => {}
     }
     Ok(derived.len())

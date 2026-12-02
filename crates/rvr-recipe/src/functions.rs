@@ -12,7 +12,7 @@ use std::sync::Arc;
 fn lists<'a>(array: &'a Array, what: &str) -> Result<(&'a Arc<Vec<usize>>, &'a Values)> {
     match array {
         Array::Object { offsets, values } => Ok((offsets, values)),
-        Array::Constant(_) => Err(problem(format!("{what} needs a list per event, and is given a fixed value, the same for every event: a sample's metadata, say, or an and or or a fixed value decides (false and X is false, whatever X is)"))),
+        Array::Constant(_) => Err(problem(format!("{what} requires a per-event list, not a scalar value (for constant predicates in `and`/`or`, short-circuit evaluation only skips the right-hand side if the constant determines the result)"))),
         _ => Err(problem(format!("{what} needs a list per event"))),
     }
 }
@@ -645,16 +645,18 @@ fn pairs_of(offsets: &[usize], what: &str) -> Result<(hep_columns::Jagged<usize>
         (0..offsets.len() - 1).find(|&e| made(offsets[e + 1] - offsets[e]) > MOST_PAIRS)
     {
         let members = offsets[event + 1] - offsets[event];
-        return Err(data(event, format!("{what} would make {} pairs of this event's {members} members, more than the {MOST_PAIRS} one event may make: select fewer members first, as Jet_pt[Jet_pt > 30]", made(members))));
+        return Err(data(event, format!("{what} would produce {} pairs from this event's {members} elements, exceeding the per-event limit of {MOST_PAIRS}: filter elements first, e.g. `Jet_pt[Jet_pt > 30]`", made(members))));
     }
     let count = hep_columns::lists::pair_count(offsets);
     if count > run_pairs() && offsets.len() > 2 {
         #[cfg(debug_assertions)]
         if run_pairs() != RUN_PAIRS {
             static SAID: std::sync::Once = std::sync::Once::new();
-            SAID.call_once(|| eprintln!("rvr (a debug build): RVR_RUN_PAIRS: {count} pairs over {} events, more than {}: worked on in halves", offsets.len() - 1, run_pairs()));
+            SAID.call_once(|| eprintln!("rvr (debug): RVR_RUN_PAIRS: {count} pairs across {} events exceeds {limit}; splitting batch in halves", offsets.len() - 1, limit = run_pairs()));
         }
-        return Err(crate::crowded(format!("{what} would make {count} pairs over these events, more than one run of them may hold at once")));
+        return Err(crate::crowded(format!(
+            "{what} would produce {count} pairs across this batch, exceeding the per-chunk limit"
+        )));
     }
     Ok(hep_columns::lists::pairs(offsets))
 }

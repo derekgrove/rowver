@@ -134,7 +134,7 @@ fn a_header_read_after_a_change_in_place_says_the_file_changed() {
     assert_eq!(
         said,
         format!(
-            "{} changed while it was read (emptied, or written again): open it again",
+            "{} ended unexpectedly (truncated or modified while being read): reopen or re-copy the file",
             path.0.display()
         )
     );
@@ -252,19 +252,19 @@ fn imports() -> Vec<(&'static str, &'static str, String, &'static str)> {
             "FORMAT §1 JSON",
             "my-tool",
             r#"{"a": "#.to_owned(),
-            "the tool key my-tool is not JSON as docs/FORMAT.md §1 reads it",
+            "tool key my-tool is not valid JSON per docs/FORMAT.md §1",
         ),
         (
             "FORMAT §1 no byte-order mark",
             "my-tool",
             "\u{feff}{}".to_owned(),
-            "the tool key my-tool is not JSON as docs/FORMAT.md §1 reads it",
+            "tool key my-tool is not valid JSON per docs/FORMAT.md §1",
         ),
         (
             "FORMAT §1 no key twice",
             "my-tool",
             r#"{"a": 1, "a": 2}"#.to_owned(),
-            "[\"my-tool\"].a is written twice",
+            "[\"my-tool\"].a is a duplicate key",
         ),
         (
             "FORMAT §1 no whole number written -0",
@@ -276,43 +276,43 @@ fn imports() -> Vec<(&'static str, &'static str, String, &'static str)> {
             "FORMAT §1 no key the JSON reader takes for a number",
             "my-tool",
             r#"{"n": {"$serde_json::private::Number": "12"}}"#.to_owned(),
-            "[\"my-tool\"].n[\"$serde_json::private::Number\"] is a key no header holds",
+            "[\"my-tool\"].n[\"$serde_json::private::Number\"] is reserved for JSON numeric representation",
         ),
         (
             "FORMAT §1 no lone surrogate",
             "my-tool",
             r#"{"a": "\ud800"}"#.to_owned(),
-            "the tool key my-tool is not JSON as docs/FORMAT.md §1 reads it",
+            "tool key my-tool is not valid JSON per docs/FORMAT.md §1",
         ),
         (
             "FORMAT §1 §11 nesting at most 64, counted from its place",
             "my-tool",
             deep(63),
-            "is nested 65 arrays and objects deep, more than 64",
+            "is nested 65 levels deep, exceeding the maximum depth of 64",
         ),
         (
             "FORMAT §11 a tool key's name",
             "my tool",
             "{}".to_owned(),
-            "\"my tool\" is not a tool key's name",
+            "\"my tool\" is not a valid tool key name",
         ),
         (
             "FORMAT §11 a tool key's name: not empty",
             "",
             "{}".to_owned(),
-            "\"\" is not a tool key's name",
+            "\"\" is not a valid tool key name",
         ),
         (
             "FORMAT §11 not a slip of the format's own keys",
             "Data",
             "{}".to_owned(),
-            "the top-level key \"Data\" is a slip of data",
+            "top-level key \"Data\" looks like a typo for reserved key \"data\"",
         ),
         (
             "FORMAT §2 §11 not the format's own key",
             "made",
             "{}".to_owned(),
-            "made is the format's own key, not a tool key",
+            "\"made\" is a reserved format key, not a tool key",
         ),
     ]
 }
@@ -354,13 +354,13 @@ fn a_change_cut_short_is_refused_by_a_reader_and_put_back_byte_for_byte() {
     let _gone = common::Written(journal(&path));
     let said = Reader::open(&path).unwrap_err().to_string();
     assert!(
-        said.contains("-journal is beside it): any rvr command on the file puts it back as it was"),
+        said.contains("-journal behind: run any rvr command on the file to roll it back"),
         "{said}"
     );
     assert!(validate_file(&path)
         .unwrap_err()
         .to_string()
-        .contains("was cut short"));
+        .contains("an incomplete update"));
     assert_eq!(restore(&path).unwrap(), Restored::PutBack);
     assert_eq!(std::fs::read(&path).unwrap(), before);
     assert!(!journal(&path).exists());
@@ -392,7 +392,7 @@ fn a_second_writer_is_refused_while_one_holds_the_file() {
     let path = written(&before, "locked");
     let held = std::fs::File::open(&path).unwrap();
     held.lock().unwrap();
-    let busy = "is being changed by another program (it holds the file's lock): wait for it to finish, then try again";
+    let busy = "is locked by another process: wait for it to finish, then try again";
     let refused = [
         Locked::take(&path).err(),
         set(&path, "my-tool", b"{}").err(),
@@ -437,7 +437,7 @@ fn a_file_being_changed_now_is_told_apart_from_one_a_change_to_which_was_cut_sho
     let held = std::fs::File::open(&path).unwrap();
     held.lock().unwrap();
     let now = format!(
-        "{} is being changed by another program now: wait for it to finish, then open it again",
+        "{} is locked by another writer: wait for it to finish, then reopen it",
         path.0.display()
     );
     for said in [Reader::open(&path).err(), validate_file(&path).err()]
@@ -447,7 +447,7 @@ fn a_file_being_changed_now_is_told_apart_from_one_a_change_to_which_was_cut_sho
     }
     held.unlock().unwrap();
     let said = Reader::open(&path).unwrap_err().to_string();
-    assert!(said.contains("a change to it was cut short"), "{said}");
+    assert!(said.contains("an incomplete update left"), "{said}");
 }
 
 // SPEC 8.12
@@ -1058,7 +1058,7 @@ fn a_header_that_lays_out_other_bytes_than_a_change_wrote_is_refused_and_the_fil
     let header = change.header().clone();
     let said = change.finish(&header).unwrap_err().to_string();
     assert!(
-        said.contains("a bug in rowver") && said.contains("please report it"),
+        said.contains("internal error in rowver") && said.contains("please report this issue"),
         "{said}"
     );
     assert_eq!(
@@ -1099,7 +1099,7 @@ fn a_header_that_would_not_open_is_refused_by_finish_and_the_file_put_back() {
         .unwrap_err()
         .to_string();
     assert!(
-        said.contains("is as it was: the header the change would write would not open (")
+        said.contains("is unchanged: the new header cannot be parsed (")
             && said.contains("data.sha256 is not the SHA-256"),
         "{said}"
     );
@@ -1113,7 +1113,7 @@ fn a_header_that_would_not_open_is_refused_by_finish_and_the_file_put_back() {
     header["Data"] = json!({});
     let said = change.finish(&header).unwrap_err().to_string();
     assert!(
-        said.contains("is as it was: the header the change would write would not open ("),
+        said.contains("is unchanged: the new header cannot be parsed ("),
         "{said}"
     );
     assert_eq!(
@@ -1132,7 +1132,7 @@ fn a_header_of_a_rowless_or_empty_file_laying_out_other_bytes_is_refused() {
             "fixture-rowless.rvr",
             "an array of no chunks (a file of no rows) holds no bytes",
         ),
-        ("fixture-empty.rvr", "a bug in rowver"),
+        ("fixture-empty.rvr", "internal error in rowver"),
     ] {
         let before = valid(name);
         let path = written(&before, name);
@@ -1158,7 +1158,7 @@ fn a_header_of_a_rowless_or_empty_file_laying_out_other_bytes_is_refused() {
 // SPEC 8.12
 #[test]
 #[cfg(all(debug_assertions, unix))]
-#[should_panic(expected = "was opened again while this program holds it locked; please report it")]
+#[should_panic(expected = "was locked twice by the same thread; please report this issue")]
 fn a_debug_build_stops_at_a_file_opened_again_while_it_is_locked() {
     let path = written(&golden(), "opened-again");
     let _locked = Locked::take(&path).unwrap();
@@ -1284,11 +1284,11 @@ fn refused_opens_of_a_file_another_thread_holds_leave_no_descriptor_behind() {
                 assert!(Reader::open(&path)
                     .unwrap_err()
                     .to_string()
-                    .contains("another of its threads holds its lock"));
+                    .contains("already being updated by another thread"));
                 assert!(validate_file(&path)
                     .unwrap_err()
                     .to_string()
-                    .contains("another of its threads holds its lock"));
+                    .contains("already being updated by another thread"));
             }
         });
     });
@@ -1307,7 +1307,7 @@ fn a_release_build_refuses_a_file_opened_again_while_it_is_locked_as_a_bug() {
     let path = written(&golden(), "opened-again-release");
     let _locked = Locked::take(&path).unwrap();
     let said = Reader::open(&path).unwrap_err().to_string();
-    assert_eq!(said, format!("a bug in rowver: {} was opened again while this program holds it locked; please report it", path.0.display()));
+    assert_eq!(said, format!("internal error in rowver: {} was locked twice by the same thread; please report this issue", path.0.display()));
 }
 
 // SPEC 8.12
@@ -1316,7 +1316,7 @@ fn a_file_one_thread_of_a_program_holds_locked_is_refused_to_its_others_before_t
 {
     let path = written(&golden(), "two-threads");
     let locked = Locked::take(&path).unwrap();
-    let told = format!("{} is being changed by this program already (another of its threads holds its lock, or is waiting for it): wait for that change to finish", path.0.display());
+    let told = format!("{} is already being updated by another thread in this process: wait for that update to finish", path.0.display());
     // Where the system would give the lock to both (POSIX locks), the second is refused all the
     // same; opened to be read, too, which would let the lock go when it closed.
     std::thread::scope(|threads| {

@@ -13,7 +13,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// What a writer is told while another holds the file's lock (SPEC 8.12).
-const BUSY: &str = "is being changed by another program (it holds the file's lock): wait for it to finish, then try again";
+const BUSY: &str = "is locked by another process: wait for it to finish, then try again";
 
 const FLAT: &str = "format = \"rvr-samples\"\nversion = 1\n\n[places]\n\n[defaults]\n\n[eras]\n\n[[sample]]\nname = \"flat\"\nlabel = \"Flat ntuple\"\nfiles = \"uproot_flat.root\"\ntree = \"analysis\"\nmetadata = { kind = \"test\" }\n";
 
@@ -219,7 +219,7 @@ fn tool_lists_sets_gets_and_drops_tool_keys_asking_first() {
     );
     let (code, said) = rvr(&dir, &["tool", &file, "data", "--set", "data.json"]);
     assert!(
-        code == 1 && said.contains("data is the format's own key, not a tool key"),
+        code == 1 && said.contains("\"data\" is a reserved format key, not a tool key"),
         "{said}"
     );
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -249,7 +249,7 @@ fn a_file_a_tool_key_keeps_from_opening_has_its_keys_listed_and_written_out_and_
     assert!(
         code == 1
             && said.contains(&format!(
-                "rvr tool {file} says whether dropping a tool key lets it open"
+                "inspect or drop the tool key with `rvr tool {file}`"
             )),
         "{said}"
     );
@@ -352,7 +352,7 @@ fn a_file_a_tool_key_keeps_from_opening_has_its_keys_listed_and_written_out_and_
         ] {
             assert!(
                 rvr(&dir, &look).1.contains(&format!(
-                    "rvr tool {file} says whether dropping a tool key lets it open"
+                    "inspect or drop the tool key with `rvr tool {file}`"
                 )),
                 "{look:?}"
             );
@@ -454,7 +454,7 @@ fn the_list_names_the_tool_key_that_keeps_a_file_from_opening_and_a_set_replaces
         let expected = if args[2] == "k" {
             (
                 1,
-                format!("rvr tool {file} says whether dropping a tool key lets it open"),
+                format!("inspect or drop the tool key with `rvr tool {file}`"),
             )
         } else {
             (0, "Dropped the tool key x y".to_owned())
@@ -624,7 +624,7 @@ fn a_change_stopped_after_each_step_is_put_back_by_the_next_command() {
         };
         let (_, said) = rvr(&dir, &args);
         if step == 3 {
-            assert!(said.contains(&format!("Let go {file}-journal: the change to {file} had finished, so {file} is as the change made it.")) && !said.contains("Put "), "{command}: {said}");
+            assert!(said.contains(&format!("Removed completed journal {file}-journal: the update to {file} had already finished.")) && !said.contains("Reverted "), "{command}: {said}");
             assert_eq!(
                 (header(&dir, &file)["k"].clone(), journal(&path).exists()),
                 (json!({"n": 1}), false),
@@ -636,7 +636,7 @@ fn a_change_stopped_after_each_step_is_put_back_by_the_next_command() {
         assert!(
             step < 2
                 || said.contains(&format!(
-                    "Put {file} back as it was: a change to it was cut short."
+                    "Reverted {file}: an incomplete update was rolled back."
                 )),
             "{step} {command}: {said}"
         );
@@ -670,7 +670,10 @@ fn a_change_stopped_after_each_step_is_put_back_by_the_next_command() {
     std::fs::write(&path, &torn).unwrap();
     let (code, said) = rvr(&dir, &["validate", &file]);
     assert!(
-        code == 0 && said.contains(&format!("Put {file} back as it was")),
+        code == 0
+            && said.contains(&format!(
+                "Reverted {file}: an incomplete update was rolled back."
+            )),
         "{said}"
     );
     assert_eq!(
@@ -1126,7 +1129,7 @@ fn a_journal_that_does_not_check_out_is_let_go_and_said_so() {
     let before = std::fs::read(dir.join(&file)).unwrap();
     std::fs::write(journal(&dir.join(&file)), "a journal cut short").unwrap();
     let (code, said) = rvr(&dir, &["validate", &file]);
-    assert!(code == 0 && said.contains(&format!("Let go {file}-journal: a change to {file} was cut short before {file} was touched, so {file} is as it was.")) && !said.contains("Put "), "{said}");
+    assert!(code == 0 && said.contains(&format!("Removed stale journal {file}-journal: the incomplete update had not modified {file}, so the file is unchanged.")) && !said.contains("Reverted "), "{said}");
     assert_eq!(
         (
             std::fs::read(dir.join(&file)).unwrap(),
@@ -1154,13 +1157,16 @@ fn a_read_only_file_whose_change_was_cut_short_is_told_how_to_be_put_back() {
     );
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
     let (code, said) = rvr(&dir, &["header", &file]);
-    let told = format!("{file} has the journal of a change to it cut short, and is read-only, so it cannot be put back: chmod u+w {file}, then run any rvr command on it.");
+    let told = format!("{file} has an incomplete update journal and is read-only, so it cannot be reverted: chmod u+w {file}, then retry opening or updating the file.");
     assert!(code == 1 && said.contains(&told), "{said}");
     assert!(journal(&path).exists());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     let (code, said) = rvr(&dir, &["header", &file]);
     assert!(
-        code == 0 && said.contains(&format!("Put {file} back as it was")),
+        code == 0
+            && said.contains(&format!(
+                "Reverted {file}: an incomplete update was rolled back."
+            )),
         "{said}"
     );
     assert_eq!(
@@ -1215,14 +1221,14 @@ fn a_change_cut_short_through_a_link_is_put_back_naming_the_file_it_names() {
     assert!(
         code == 0
             && said.contains(&format!(
-                "Put {shown} back as it was: a change to it was cut short."
+                "Reverted {shown}: an incomplete update was rolled back."
             )),
         "{said}"
     );
     assert_eq!(std::fs::read(&real).unwrap(), before);
     std::fs::write(journal(&real), "a journal cut short").unwrap();
     let (code, said) = rvr(&dir, &["header", &file]);
-    assert!(code == 0 && said.contains(&format!("Let go {shown}-journal: a change to {shown} was cut short before {shown} was touched, so {shown} is as it was.")), "{said}");
+    assert!(code == 0 && said.contains(&format!("Removed stale journal {shown}-journal: the incomplete update had not modified {shown}, so the file is unchanged.")), "{said}");
 }
 
 // SPEC 8.11
@@ -1366,11 +1372,11 @@ fn a_journal_whose_file_is_gone_is_let_go_by_status_and_press() {
         );
         std::fs::remove_file(&path).unwrap();
     };
-    let told = format!("Let go {file}-journal: {file} is not there.");
+    let told = format!("Removed orphan journal {file}-journal: {file} no longer exists.");
     orphaned();
     let (_, said) = rvr(&dir, &["status"]);
     assert!(
-        said.contains(&told) && !said.contains("is not there:") && !journal(&path).exists(),
+        said.contains(&told) && !said.contains("no longer exists:") && !journal(&path).exists(),
         "{said}"
     );
     assert_eq!(rvr(&dir, &["press"]).0, 0);
@@ -1425,7 +1431,7 @@ fn a_press_in_place_that_cannot_read_an_input_stops_and_leaves_the_file_as_it_wa
     std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(
         code == 1
-            && said.contains("uproot_flat.root is not yours to read")
+            && said.contains("uproot_flat.root: permission denied")
             && said.contains(&format!("{file} was not written")),
         "{said}"
     );
@@ -1452,7 +1458,7 @@ fn every_command_given_a_file_puts_it_back_first_when_a_change_to_it_was_cut_sho
     let (dir, file) = pressed("every-command", &recipe("branches = [\"nJet\"]", ""));
     let path = dir.join(&file);
     std::fs::write(dir.join("data.json"), r#"{"n": 1}"#).unwrap();
-    let put_back = format!("Put {file} back as it was: a change to it was cut short.");
+    let put_back = format!("Reverted {file}: an incomplete update was rolled back.");
     let named: Vec<&str> = rvr::commands()
         .filter(|(_, words)| words.contains("file"))
         .map(|(name, _)| name)
@@ -1620,7 +1626,7 @@ fn a_file_on_a_read_only_filesystem_is_refused_a_press_before_it_stages_and_told
         assert_eq!(std::fs::read(&path).unwrap(), before, "{args:?}");
     }
     let (code, said) = rvr_with(&dir, &disk, &["empty", &file, "-f"]);
-    assert!(code == 1 && said.contains(&format!("{file} lies on a read-only filesystem: rvr empty gives back the space only of a file you may write (mount it to be written first)")), "{said}");
+    assert!(code == 1 && said.contains(&format!("{file} lies on a read-only filesystem: rvr empty gives back the space only of a file you may write (mount it writable first)")), "{said}");
     // Current, it has nothing to press: it is not refused.
     std::fs::write(dir.join("recipe.toml"), recipe("branches = [\"nJet\"]", "")).unwrap();
     let (code, said) = rvr_with(&dir, &disk, &["press"]);
@@ -1659,7 +1665,7 @@ fn rvr_empty_checks_a_file_before_it_stages_so_a_read_only_disk_or_folder_gets_i
         })
         .collect();
     std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let full = "shut/full.rvr lies on a read-only filesystem: rvr empty gives back the space only of a file you may write (mount it to be written first)";
+    let full = "shut/full.rvr lies on a read-only filesystem: rvr empty gives back the space only of a file you may write (mount it writable first)";
     let staged = "shut/full.rvr could not be staged in shut/full.rvr.partial";
     let notes = [
         "shut/empty.rvr is empty already.",
@@ -1725,7 +1731,7 @@ fn the_journal_of_a_change_to_a_file_with_no_array_bytes_names_it_by_its_old_and
         };
         // The new tail whole: the change finished, its journal let go, the file untouched.
         let (code, said) = cut_short(&new);
-        assert!(code == 0 && said.contains(&format!("Let go {name}-journal: the change to {name} had finished, so {name} is as the change made it.")), "{name}: {said}");
+        assert!(code == 0 && said.contains(&format!("Removed completed journal {name}-journal: the update to {name} had already finished.")), "{name}: {said}");
         assert_eq!(
             (std::fs::read(&path).unwrap(), journal(&path).exists()),
             (new.clone(), false),
@@ -1743,7 +1749,7 @@ fn the_journal_of_a_change_to_a_file_with_no_array_bytes_names_it_by_its_old_and
             assert!(
                 code == 0
                     && said.contains(&format!(
-                        "Put {name} back as it was: a change to it was cut short."
+                        "Reverted {name}: an incomplete update was rolled back."
                     )),
                 "{name}: {said}"
             );
@@ -1791,7 +1797,7 @@ fn a_header_the_rules_refuse_is_refused_before_rvr_tool_asks_and_a_misnamed_key_
         (minus.as_str(), "made.x is written -0"),
         (
             &with(&with(text, "dta"), "k"),
-            "the top-level key \"dta\" is a slip of data",
+            "top-level key \"dta\" looks like a typo for reserved key \"data\"",
         ),
     ] {
         let broken = framed(broken.as_bytes(), arrays);
@@ -1825,7 +1831,7 @@ fn a_header_the_rules_refuse_is_refused_before_rvr_tool_asks_and_a_misnamed_key_
     }
     let (code, said) = rvr(&dir, &["tool", &file, "data", "--drop", "-f"]);
     assert!(
-        code == 1 && said.contains("data is the format's own key, not a tool key"),
+        code == 1 && said.contains("\"data\" is a reserved format key, not a tool key"),
         "{said}"
     );
 }
@@ -1834,7 +1840,7 @@ fn a_header_the_rules_refuse_is_refused_before_rvr_tool_asks_and_a_misnamed_key_
 #[test]
 fn data_that_is_not_json_is_told_against_the_file_it_came_from() {
     let (dir, file) = pressed("tool-data-named", &recipe("branches = [\"nJet\"]", ""));
-    for (text, said) in [("{\n  \"a\": 1,\n  \"b\" 2\n}", "data.json: the tool key k is not JSON as docs/FORMAT.md §1 reads it (expected `:` at line 3 column 7)"), ("{\n  \"a\": 1,\n  \"b\": -0\n}", "data.json: the tool key k breaks docs/FORMAT.md §1: k.b is written -0 (line 3, column 9)")] {
+    for (text, said) in [("{\n  \"a\": 1,\n  \"b\" 2\n}", "data.json: tool key k is not valid JSON per docs/FORMAT.md §1 (expected `:` at line 3 column 7)"), ("{\n  \"a\": 1,\n  \"b\": -0\n}", "data.json: tool key k violates docs/FORMAT.md §1: k.b is written -0 (line 3, column 9)")] {
         std::fs::write(dir.join("data.json"), text).unwrap();
         let (code, told) = rvr(&dir, &["tool", &file, "k", "--set", "data.json"]);
         assert!(code == 1 && told.contains(said) && !told.contains(&format!("{file}:")), "{told}");

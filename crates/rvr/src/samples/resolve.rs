@@ -16,8 +16,99 @@ fn pattern(text: &str) -> bool {
     text.contains(['*', '?'])
 }
 
-/// adler32 of a file, read once.
-pub fn adler32_file(path: &Path) -> std::io::Result<String> {
+/// Parse an EOS xattr checksum payload into an 8-digit lowercase hex Adler-32 string.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xattr_adler32(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let rest = if let Some(prefix) = trimmed.get(..8) {
+        if prefix.eq_ignore_ascii_case("adler32:") || prefix.eq_ignore_ascii_case("adler32=") {
+            trimmed[8..].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if rest.is_empty() || rest.len() > 8 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let sum = u32::from_str_radix(rest, 16).ok()?;
+    Some(format!("{sum:08x}"))
+}
+
+/// Read an extended attribute from `path` on Linux into a small stack buffer.
+#[cfg(target_os = "linux")]
+fn read_xattr(path: &Path, attr: &[u8]) -> Option<Vec<u8>> {
+    use std::ffi::{c_char, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
+    }
+    debug_assert!(attr.ends_with(&[0]));
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut buf = [0u8; 128];
+    // SAFETY: `c_path` and `attr` are valid NUL-terminated C strings; `buf` is writable for `buf.len()` bytes.
+    let len = unsafe {
+        getxattr(
+            c_path.as_ptr(),
+            attr.as_ptr().cast::<c_char>(),
+            buf.as_mut_ptr().cast::<c_void>(),
+            buf.len(),
+        )
+    };
+    if len <= 0 || (len as usize) > buf.len() {
+        return None;
+    }
+    Some(buf[..len as usize].to_vec())
+}
+
+/// Query an EOS FUSE Adler-32 checksum via Linux extended attributes, if available.
+#[cfg(target_os = "linux")]
+fn eos_adler32(path: &Path) -> Option<String> {
+    for attr in [
+        b"user.eos.checksumtype\0".as_slice(),
+        b"sys.eos.checksumtype\0".as_slice(),
+        b"eos.checksumtype\0".as_slice(),
+    ] {
+        if let Some(raw) = read_xattr(path, attr) {
+            if let Ok(kind) = std::str::from_utf8(&raw) {
+                let kind = kind.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+                if !kind.is_empty() && !kind.eq_ignore_ascii_case("adler32") {
+                    return None;
+                }
+            }
+        }
+    }
+    for attr in [
+        b"user.eos.checksum\0".as_slice(),
+        b"sys.eos.checksum\0".as_slice(),
+        b"eos.checksum\0".as_slice(),
+    ] {
+        if let Some(raw) = read_xattr(path, attr) {
+            if let Some(sum) = parse_xattr_adler32(&raw) {
+                return Some(sum);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn eos_adler32(_path: &Path) -> Option<String> {
+    None
+}
+
+/// adler32 of a file, and whether the file had to be scanned (`true`) or came from EOS xattr (`false`).
+pub fn adler32_file_scanned(path: &Path) -> std::io::Result<(String, bool)> {
+    if let Some(sum) = eos_adler32(path) {
+        return Ok((sum, false));
+    }
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut buf = vec![0u8; 1 << 20];
@@ -25,10 +116,15 @@ pub fn adler32_file(path: &Path) -> std::io::Result<String> {
     loop {
         let n = f.read(&mut buf)?;
         if n == 0 {
-            return Ok(format!("{sum:08x}"));
+            return Ok((format!("{sum:08x}"), true));
         }
         sum = adler32(sum, &buf[..n]);
     }
+}
+
+/// adler32 of a file, read once (or from EOS xattr on Linux).
+pub fn adler32_file(path: &Path) -> std::io::Result<String> {
+    adler32_file_scanned(path).map(|(sum, _)| sum)
 }
 
 /// adler32 `sum` carried on over `data`, in sixteen lanes that LLVM vectorizes; never inlined,
@@ -474,13 +570,15 @@ fn files_of(
         for (i, n) in found.into_iter().enumerate() {
             ctx.going()?;
             let path = dir.join(n);
-            let meta = std::fs::metadata(&path).map_err(|e| format!("{n}: {e}"))?;
-            // The folder as samples.toml writes it, so the lock reads from any folder.
+            let meta = std::fs::metadata(&path).map_err(|e| rowver::plain_io(&path, &e))?;
+            // Keep directory prefix as written in samples.toml so samples.lock stays relocatable.
             let at = join(n);
             let opened = hep_root::LocalFile::open(&path).map_err(|e| format!("{at}: {e}"))?;
             let identity = root_identity(opened, &at, tree, listed && i == 0)?;
             let adler32 = match ctx.pins {
-                true => Some(adler32_file(&path).map_err(|e| format!("{at}: {e}"))?),
+                true => Some(
+                    adler32_file(&path).map_err(|e| format!("{at}: {}", rowver::described(&e)))?,
+                ),
                 false => None,
             };
             let (file, list) = pinned(at, meta.len(), adler32, identity);
@@ -618,7 +716,31 @@ mod tests {
         let path = std::env::temp_dir().join(format!("rvr-samples-adler-{}", std::process::id()));
         std::fs::write(&path, b"Wikipedia").unwrap();
         assert_eq!(adler32_file(&path).unwrap(), "11e60398");
+        assert_eq!(
+            adler32_file_scanned(&path).unwrap(),
+            ("11e60398".into(), true)
+        );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn xattr_adler32_parser_accepts_only_valid_adler32() {
+        assert_eq!(parse_xattr_adler32(b"11e60398"), Some("11e60398".into()));
+        assert_eq!(
+            parse_xattr_adler32(b"adler32:0a1b2c3d\0"),
+            Some("0a1b2c3d".into())
+        );
+        assert_eq!(
+            parse_xattr_adler32(b"ADLER32=a1b2c3d\n"),
+            Some("0a1b2c3d".into())
+        );
+        assert_eq!(
+            parse_xattr_adler32(b"d41d8cd98f00b204e9800998ecf8427e"),
+            None
+        );
+        assert_eq!(parse_xattr_adler32(b""), None);
+        assert_eq!(parse_xattr_adler32(b"crc32c:11e60398"), None);
+        assert_eq!(parse_xattr_adler32(b"not-hex!"), None);
     }
 
     // SPEC 6.2.2

@@ -10,17 +10,24 @@ pub struct Part {
     pub bytes: Vec<u8>,
 }
 
-/// A reader that notes how the one it reads failed, as a connection cut short does.
+/// A reader that notes how the one it reads failed, as a connection cut short does, and counts
+/// the bytes read from the wire.
 // A read interrupted is not noted: it is asked again.
 pub struct Noted<R> {
     pub inner: R,
     /// The failure it gave, if it failed.
     pub failed: Option<std::io::Error>,
+    /// Total bytes read from `inner`.
+    pub read: u64,
 }
 
 impl<R: Read> Read for Noted<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self.inner.read(buf) {
+            Ok(n) => {
+                self.read += n as u64;
+                Ok(n)
+            }
             Err(e) if e.kind() != std::io::ErrorKind::Interrupted => {
                 let kind = e.kind();
                 self.failed = Some(e);

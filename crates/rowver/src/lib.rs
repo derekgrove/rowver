@@ -58,23 +58,21 @@ pub enum Error {
     },
 }
 
-/// A header that breaks docs/FORMAT.md §1 by `fact` at `(line, column)`, under the top-level key
-/// `under`, and what mends it, of the file at `path`.
+/// Format a header format-violation message (`docs/FORMAT.md` §1) for `path`.
 fn breaks(
     fact: &str,
     under: Option<&str>,
     (line, column): (usize, usize),
     path: Option<&Path>,
 ) -> String {
-    let mend = match under {
+    let fix = match under {
         Some(key) if !rvr::TOP.contains(&key) => rvr::dropping(path),
-        _ => "the program that wrote it does not follow the format; press its study again with rvr"
-            .into(),
+        _ => "re-press the study with rvr so the file conforms to the format".into(),
     };
-    format!("the header breaks docs/FORMAT.md §1: {fact} (line {line}, column {column}): {mend}")
+    format!("header violates docs/FORMAT.md §1: {fact} (line {line}, column {column}); {fix}")
 }
 
-/// `word` as a shell reads it back: as it is when it holds nothing a shell takes apart, else in single quotes.
+/// Quote `word` for a shell if it contains characters a shell interprets.
 pub fn shell(word: &str) -> String {
     match !word.is_empty()
         && !word.starts_with('=')
@@ -87,13 +85,13 @@ pub fn shell(word: &str) -> String {
     }
 }
 
-/// A header that is not JSON (`error`), and what mends it, of the file at `path`.
+/// Format a JSON parse error on the file header for `path`.
 fn unread(error: &serde_json::Error, path: Option<&Path>) -> String {
     let on = path.map_or_else(
-        || "on the file".to_owned(),
+        || "<file>".to_owned(),
         |path| shell(&path.display().to_string()),
     );
-    format!("the header is not JSON as docs/FORMAT.md §1 reads it ({error}): the file is damaged, or the program that wrote it does not follow the format; copy it again, or press its study again with rvr (where a tool key holds what breaks it, rvr tool {on} says whether dropping one lets it open)")
+    format!("header is not valid JSON per docs/FORMAT.md §1 ({error}): the file may be corrupt or written by an incompatible tool; re-copy or re-press the study (run `rvr tool {on}` to check if dropping a tool key fixes it)")
 }
 
 /// A value, or the `Error` that stopped it.
@@ -126,8 +124,8 @@ pub fn words(path: &Path, error: &Error) -> String {
 /// What went wrong with the file at `path` (or the file the failure names), without what to do.
 pub fn plain_what(path: impl AsRef<Path>, error: &Error) -> String {
     match error {
-        Error::Io(e) => told(path.as_ref(), e).0,
-        Error::File(at, e) => told(at, e).0,
+        Error::Io(e) => told(Some(path.as_ref()), e).0,
+        Error::File(at, e) => told(Some(at), e).0,
         e => named(path.as_ref(), &e.to_string()),
     }
 }
@@ -193,16 +191,20 @@ fn tagged_with(error: &std::io::Error) -> Option<(&Path, &std::io::Error)> {
 
 /// A failed read or write of the file at `path` (or the file it names), in plain words with what to do.
 pub fn plain_io(path: impl AsRef<Path>, error: &std::io::Error) -> String {
-    let (what, fix) = told(path.as_ref(), error);
+    let (what, fix) = told(Some(path.as_ref()), error);
     match fix {
         "" => what,
         fix => format!("{what}: {fix}"),
     }
 }
 
-/// A failed read or write of a file a line names already, said of "it".
+/// A failed read or write without a path prefix (for messages that already name the file).
 pub fn plain_it(error: &std::io::Error) -> String {
-    plain_io("it", error)
+    let (what, fix) = told(None, error);
+    match fix {
+        "" => what,
+        fix => format!("{what}: {fix}"),
+    }
 }
 
 /// The operating system's description of a failed read or write, without its error number.
@@ -214,49 +216,51 @@ pub fn described(error: &std::io::Error) -> String {
     }
 }
 
-/// A failed read or write of the file at `path` (or the file it names): what went wrong, and what to do.
-fn told(path: &Path, error: &std::io::Error) -> (String, &'static str) {
+/// Format an I/O error on optional `path` into a plain message and actionable suggestion.
+fn told(path: Option<&Path>, error: &std::io::Error) -> (String, &'static str) {
     use std::io::ErrorKind::*;
     if let Some((path, error)) = tagged_with(error) {
-        return told(path, error);
+        return told(Some(path), error);
     }
-    let shown = path.display();
+    let lead = path.map(|p| p.display().to_string());
+    let with_space = |rest: &str| match &lead {
+        Some(p) => format!("{p} {rest}"),
+        None => rest.to_owned(),
+    };
+    let with_colon = |rest: &str| match &lead {
+        Some(p) => format!("{p}: {rest}"),
+        None => rest.to_owned(),
+    };
     match error.kind() {
-        NotFound => (format!("{shown} is not there"), ""),
-        IsADirectory => (
-            format!("{shown} is a folder, not a file"),
-            "name a file in it",
-        ),
+        NotFound => (with_space("not found"), "check the path"),
+        IsADirectory => (with_space("is a directory, not a file"), "pass a file path"),
         NotADirectory => (
-            format!("{shown}: part of its path is a file, not a folder"),
+            with_colon("a parent path component is a file, not a directory"),
             "",
         ),
         UnexpectedEof => (
-            format!("{shown} changed while it was read (emptied, or written again)"),
-            "open it again",
+            with_space("ended unexpectedly (truncated or modified while being read)"),
+            "reopen or re-copy the file",
         ),
         PermissionDenied => (
-            format!("{shown} is not yours to read or write"),
-            "ls -l says whose it is",
+            with_colon("permission denied"),
+            "check file permissions (ls -l)",
         ),
         AlreadyExists => (
-            format!("{shown} is there already"),
-            "move it away, or name another",
+            with_space("already exists"),
+            "move it aside or choose another path",
         ),
         StorageFull | QuotaExceeded => (
-            format!("{shown} could not be written: its disk is full"),
-            "free some space",
+            with_space("could not be written: disk is full"),
+            "free disk space and try again",
         ),
         ReadOnlyFilesystem => (
-            format!("{shown} could not be written: its disk is read-only"),
+            with_space("could not be written: filesystem is read-only"),
             "",
         ),
         _ => (
-            format!(
-                "{shown} could not be read or written ({})",
-                described(error)
-            ),
-            "check its disk, and try again",
+            with_colon(&format!("I/O error ({})", described(error))),
+            "check the path and storage, then try again",
         ),
     }
 }

@@ -202,16 +202,34 @@ fn validate_header_and_dump_read_a_pressed_file() {
     header["made"]["recipe"] = "not a record".into();
     let damaged = dir.0.join("damaged.rvr");
     std::fs::write(&damaged, framed(&header, arrays)).unwrap();
-    let (code, said) = rvr(&["dump", damaged.to_str().unwrap()]);
-    assert_eq!(code, 0, "{said}");
+    let (code, dumped) = rvr(&["dump", damaged.to_str().unwrap()]);
+    assert_eq!(code, 0, "{dumped}");
     assert!(
-        said.contains("is not valid") && said.contains("\"derived\": 5"),
-        "{said}"
+        dumped.contains("is not valid") && dumped.contains("\"derived\": 5"),
+        "{dumped}"
     );
     std::fs::write(&path, b"not an rvr file").unwrap();
-    let (code, said) = rvr(&["validate", file]);
+    let (code, out, err) = crate::said(&["validate", file]);
     assert_eq!(code, 1);
-    assert!(said.starts_with(&format!("{file}: INVALID: ")), "{said}");
+    assert!(out.is_empty(), "{out}");
+    assert!(err.starts_with(&format!("{file}: INVALID: ")), "{err}");
+    // Every subcommand accepts -h and --help and exits 0.
+    for args in [
+        &["-h"][..],
+        &["--help"],
+        &["press", "--help"],
+        &["press", "-h"],
+        &["validate", "-h"],
+        &["samples", "--help"],
+        &["samples", "resolve", "-h"],
+        &["tool", "--help"],
+        &["help", "press"],
+    ] {
+        let (code, out, err) = crate::said(args);
+        assert_eq!(code, 0, "{args:?}: {err}");
+        assert!(out.contains("usage:"), "{args:?}: {out}");
+        assert!(err.is_empty(), "{args:?}: {err}");
+    }
 }
 
 // SPEC 5.3.1, 5.3.2, 5.3.3, 6.1.1
@@ -228,13 +246,13 @@ fn new_makes_a_study_that_expands_and_never_overwrites() {
     }
     let recipe = std::fs::read_to_string(study.join("recipe.toml")).unwrap();
     assert!(recipe.contains("title = \"higgs_tautau\""));
-    // chunk_rows at its default, with a word not to change it without knowing why (SPEC 5.3.1).
+    // chunk_rows at its default, with guidance against casual modification (SPEC 5.3.1).
     let line = recipe
         .lines()
         .find(|l| l.starts_with("chunk_rows"))
         .unwrap_or_default();
     assert!(
-        line.starts_with("chunk_rows = 65536") && recipe.contains("change it only knowing why"),
+        line.starts_with("chunk_rows = 65536") && recipe.contains("tuning chunk granularity"),
         "{recipe}"
     );
     assert_eq!(
@@ -371,28 +389,36 @@ fn diff_compares_labels_and_reading_failures_are_said_plainly() {
         )
     );
     // Full validation ties a label to the lock the file carries.
-    let (code, out, _) = said(&["validate", b]);
+    let (code, out, err) = crate::said(&["validate", b]);
     assert!(
-        code == 1 && out.contains("with their names and labels"),
-        "{out}"
+        code == 1 && out.is_empty() && err.contains("with their names and labels"),
+        "{out}\n{err}"
     );
     let missing = dir.0.join("missing.rvr");
     let missing = missing.to_str().unwrap();
-    let (code, out, _) = said(&["validate", missing]);
+    let (code, out, err) = said(&["validate", missing]);
     assert_eq!(
-        (code, out),
-        (1, format!("{missing}: INVALID: it is not there\n"))
+        (code, out.as_str(), err),
+        (
+            1,
+            "",
+            format!("{missing}: INVALID: not found: check the path\n")
+        )
     );
     let folder = dir.0.to_str().unwrap();
     let (code, _, err) = said(&["dump", folder]);
     assert!(
-        code == 1 && err.contains(&format!("{folder} is a folder, not a file")),
+        code == 1 && err.contains(&format!("{folder} is a directory, not a file")),
         "{err}"
     );
     let (code, out, err) = said(&["diff", a, missing]);
     assert_eq!(
         (code, out.as_str(), err),
-        (2, "", format!("rvr diff: {missing} is not there\n"))
+        (
+            2,
+            "",
+            format!("rvr diff: {missing} not found: check the path\n")
+        )
     );
 }
 

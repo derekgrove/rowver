@@ -94,7 +94,7 @@ fn own(folder: &Path, target: &Path) -> Result<(), String> {
 
 /// Why `target` cannot be written when the folder it is in is not there.
 pub fn no_folder(target: &Path) -> String {
-    format!("{} cannot be written: the folder {} is not there. Make it, or give --out a path in a folder that is.", target.display(), parent(target).display())
+    format!("{} cannot be written: directory {} does not exist. Create it or pass --out pointing to an existing directory.", target.display(), parent(target).display())
 }
 
 /// The folder `target` is in.
@@ -305,12 +305,18 @@ pub fn stage(
     picked: Option<Picked>,
 ) -> Result<(Spool, Journal), String> {
     let folder = &staged.folder;
-    let failed = |e: &dyn std::fmt::Display| {
+    let failed_msg = |msg: String| {
         format!(
-            "{} could not be staged in {}: {e}. Make it writable, or free disk space there.",
+            "{} could not be staged in {}: {}. Make it writable, or free disk space there.",
             target.display(),
-            folder.display()
+            folder.display(),
+            msg
         )
+    };
+    let failed = |e: &std::io::Error| failed_msg(rowver::described(e));
+    let failed_rvr = |e: &rowver::Error| match e {
+        rowver::Error::Io(io) => failed(io),
+        other => failed_msg(other.to_string()),
     };
     let file = staged.journal.clone();
     // Everything but the journal, held locked, and a spool picked up goes.
@@ -349,7 +355,7 @@ pub fn stage(
             .map_err(|e| failed(&e))?;
     }
     clear(&[JOURNAL])?;
-    let spool = Spool::create(&folder.join(SPOOL)).map_err(|e| failed(&e))?;
+    let spool = Spool::create(&folder.join(SPOOL)).map_err(|e| failed_rvr(&e))?;
     let journal = Journal::on(file, folder.join(JOURNAL), press, None).map_err(|e| failed(&e))?;
     staged.keep.set(false);
     Ok((spool, journal))

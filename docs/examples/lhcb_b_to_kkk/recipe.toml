@@ -25,6 +25,6 @@ B_charge = "H1_Charge + H2_Charge + H3_Charge"
 
 [totals]
 
-# Whether a candidate is within 50 MeV of the B mass, worked out when it is read.
+# Evaluated on demand when read.
 [derived]
 in_b_window = "abs(B_mass - 5279.3) < 50"

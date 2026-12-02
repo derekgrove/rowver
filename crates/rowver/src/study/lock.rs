@@ -549,7 +549,7 @@ fn order(s: &Sample, place: &str, p: &mut Problems) {
                 (entry, last, used[i]) = (i, Some(name), true);
             }
             _ => {
-                p.say(format!("{place}: {} is not where the lock lists it: its files are the matches of asked, entry after entry, each entry's in byte order of name, written as the entry writes its folder (a bare name as ./NAME)", f.at));
+                p.say(format!("{place}: {} does not match the lock's asked list: files must appear in asked-entry order, sorted lexicographically by name, using each entry's directory prefix (`./NAME` for bare names)", f.at));
                 return;
             }
         }
@@ -1122,11 +1122,11 @@ mod tests {
             .replace("at = \"./a.root\"", "at = \"./c.root\"")
             .replace("at = \"./b.root\"", "at = \"./a.root\"")
             .replace("at = \"./c.root\"", "at = \"./b.root\"");
-        assert!(said(swapped).contains("./a.root is not where the lock lists it"));
+        assert!(said(swapped).contains("./a.root does not match the lock's asked list"));
         assert!(said(text.replace("at = \"./b.root\"", "at = \"b.root\""))
-            .contains("b.root is not where the lock lists it"));
+            .contains("b.root does not match the lock's asked list"));
         assert!(said(text.replace("at = \"./b.root\"", "at = \"./b.dat\""))
-            .contains("./b.dat is not where"));
+            .contains("./b.dat does not match the lock's asked list"));
     }
 
     // SPEC 7.1.1; FORMAT 6.1, 6.3

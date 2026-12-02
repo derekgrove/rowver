@@ -237,9 +237,9 @@ impl Parser<'_> {
         let after = self.at + 2 * dotted.split('.').count() - 1;
         if matches!(self.tokens.get(after), Some((Token::Symbol("("), _))) {
             let function = dotted.rsplit('.').next().unwrap_or_default();
-            return problem(format!("Only sample has a field after a dot, as in sample.era (the dot at {at}): a function is called by its name alone, with what it works on inside its brackets, such as {function}(…), not {left}.{dotted}(…)"));
+            return problem(format!("Only `sample` supports dotted field access, as in `sample.era` (at {at}): call functions directly with their arguments inside parentheses, e.g. `{function}(…)`, not `{left}.{dotted}(…)`"));
         }
-        problem(format!("Only sample has a field after a dot, as in sample.era (the dot at {at}). Name a branch in full, such as Jet_pt, and keep some members of it with a mask, such as Jet_pt[good_jet]; a branch whose name holds a dot is written branch('{left}.{dotted}')"))
+        problem(format!("Only `sample` supports dotted field access, as in `sample.era` (at {at}): name a branch in full (e.g. `Jet_pt`) and select elements with a mask (`Jet_pt[good_jet]`); if a branch name contains a dot, write `branch('{left}.{dotted}')`"))
     }
 
     fn dotted(&self) -> String {
@@ -390,7 +390,7 @@ impl Parser<'_> {
                         return Err(problem(format!("Expected a name after sample. at {}", self.place())))
                     }
                     (Expression::Name(left), Some((Token::Name(_), _))) => return Err(self.dotted_name(left, &dot)),
-                    _ => return Err(problem(format!("Only sample has a field after a dot, as in sample.era (the dot at {dot}): name a branch in full, such as Muon_pt"))),
+                    _ => return Err(problem(format!("Only `sample` supports dotted field access, as in `sample.era` (at {dot}): use a full branch name such as `Muon_pt`"))),
                 };
                 value = Expression::Sample(field);
                 self.at += 1;
@@ -423,7 +423,7 @@ impl Parser<'_> {
                 "false" => Expression::Constant(Constant::Truth(false)),
                 "pi" => Expression::Constant(Constant::Float(std::f64::consts::PI)),
                 "inf" => Expression::Constant(Constant::Float(f64::INFINITY)),
-                "not" => return Err(problem(format!("Unexpected not at {place}: not comes at the start of what it turns over, never straight after an operator: write a == (not b)"))),
+                "not" => return Err(problem(format!("Unexpected not at {place}: `not` applies at the start of its operand, never directly after an operator: write a == (not b)"))),
                 "and" | "or" | "in" => return Err(problem(format!("Unexpected {name} at {place}"))),
                 _ if self.symbol("(") => {
                     let (arguments, depth) = self.members(")")?;

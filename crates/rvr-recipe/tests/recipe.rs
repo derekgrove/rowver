@@ -204,7 +204,7 @@ fn mistakes_are_refused_with_a_reason() {
     assert!(message("3 $ 4").contains("Unexpected $"));
     assert_eq!(message("MET > 30"), "There is no column named MET");
     assert!(message("Jet.pt")
-        .contains("Only sample has a field after a dot, as in sample.era (the dot at column 4)"));
+        .contains("Only `sample` supports dotted field access, as in `sample.era` (at column 4)"));
     assert!(message("sample.").contains("Expected a name after sample."));
     assert_eq!(
         message("count(Jet where pt > 30)"),
@@ -512,17 +512,19 @@ fn list_operations_place_nan_as_awkward_does_and_refuse_mistakes() {
     assert!(message("bit_and(n, n)")
         .contains("needs a fixed whole number, the same for every event, as its second value"));
     // Words that say how to mend what was meant.
-    assert!(message("count(false and x > 1)").contains("is given a fixed value, the same for every event: a sample's metadata, say, or an and or or a fixed value decides"));
+    assert!(
+        message("count(false and x > 1)").contains("requires a per-event list, not a scalar value")
+    );
     assert!(message("nth(x, n, 0)")
         .contains("nth needs a fixed whole number for the position, the same for every event"));
-    assert!(message("np.sqrt(n)").contains("such as sqrt(…), not np.sqrt(…)"));
+    assert!(message("np.sqrt(n)").contains("e.g. `sqrt(…)`, not `np.sqrt(…)`"));
     // in works out every member, as or does not past a fixed true.
     assert!(matches!(run("1 in [1, x]").unwrap(), Array::Object { .. }));
     assert!(matches!(
         run("1 == 1 or 1 == x").unwrap(),
         Array::Constant(_)
     ));
-    assert!(message("x.sum()").contains("such as sum(…), not x.sum(…)"));
+    assert!(message("x.sum()").contains("e.g. `sum(…)`, not `x.sum(…)`"));
     assert!(message("order(x, 'up')").contains("'ascending' or 'descending'"));
     assert!(message("take(x, x, 0)").contains("whole-number positions"));
     assert!(message("least_index(x, 0.5)").contains("whole number"));
@@ -608,7 +610,11 @@ n_negative = "count(negative)"
     // A defined name that is also a column is refused where it is used: a name means one thing.
     let both: BTreeMap<String, _> = [("PT_lep".to_owned(), parse("Eta_lep").unwrap())].into();
     let shadowed = Scope::new(&counted, &sample, &both);
-    assert!(shadowed.evaluate(&parse("PT_lep > 1").unwrap()).unwrap_err().0.contains("PT_lep is a name [define] gives an expression, and also the name of a branch of this file"));
+    assert!(shadowed
+        .evaluate(&parse("PT_lep > 1").unwrap())
+        .unwrap_err()
+        .0
+        .contains("PT_lep is defined in [define] and also appears as a branch name in this file"));
     // `where` is a name like any other: after a value it is text left over.
     assert_eq!(
         run("count(PT_lep where PT_lep > 1)").unwrap_err().0,
@@ -663,7 +669,7 @@ n_negative = "count(negative)"
     );
     // A dot after anything but sample is refused, saying how to name a branch with a dot in it.
     assert!(refused("[columns]\npt = \"sum(AnalysisJetsAuxDyn.pt)\"\n")
-        .contains("a branch whose name holds a dot is written branch('AnalysisJetsAuxDyn.pt')"));
+        .contains("if a branch name contains a dot, write `branch('AnalysisJetsAuxDyn.pt')`"));
     // A derived column uses what the file holds: the stored columns and the derived ones above.
     let derived = "[define]\ngood = \"PT_lep > 1\"\n[columns]\nbranches = [\"PT_lep\"]\nn = \"count(good)\"\n";
     let read = Recipe::read(&complete(&format!(

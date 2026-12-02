@@ -203,7 +203,7 @@ fn print_columns(reader: &Reader) -> Result<(), String> {
         };
         match held {
             Ok(held) => show(name, wide, held, rows, Some(expression)),
-            Err(why) => println!("{name:wide$} derived = {expression:?}  (not worked out: {why})"),
+            Err(why) => println!("{name:wide$} derived = {expression:?}  (not evaluated: {why})"),
         }
     }
     print_sample_columns(data, wide);

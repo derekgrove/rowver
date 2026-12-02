@@ -545,7 +545,10 @@ pub fn rewrite(from: impl AsRef<Path>, to: impl AsRef<Path>, header: &Value) -> 
     use crate::about;
     let (from, to) = (from.as_ref(), to.as_ref());
     if same_file(from, to) {
-        return Err(invalid(format!("{} cannot be written again into itself: write it at another path, then move that over it", from.display())));
+        return Err(invalid(format!(
+            "{} cannot be overwritten in place: write to another path, then move it into place",
+            from.display()
+        )));
     }
     crate::change::restored(from)?;
     let (source, start) = arrays_of(from)?;
@@ -654,7 +657,10 @@ pub fn refilled(
         )));
     }
     if same_file(shell, to) || same_file(from, to) {
-        return Err(invalid(format!("{} cannot be written into a file it is made from: write it at another path, then move that over it", to.display())));
+        return Err(invalid(format!(
+            "{} cannot overwrite an input file: write to a temporary path and move it into place",
+            to.display()
+        )));
     }
     crate::change::restored(from)?;
     // Read through the descriptor that holds its lock: no other is opened while it is held.
@@ -663,7 +669,7 @@ pub fn refilled(
         return Err(about(
             shell,
             invalid(
-                "the file to refill holds its arrays: only a file rvr empty emptied is refilled",
+                "file already contains column arrays: `rvr refill` only works on a file emptied by `rvr empty`",
             ),
         ));
     }
@@ -785,10 +791,7 @@ mod tests {
             from,
             &super::copied(&source, 1 << 20, 3 << 20, from, Vec::new(), to).unwrap_err(),
         );
-        assert!(
-            said.starts_with("from.rvr changed while it was read"),
-            "{said}"
-        );
+        assert!(said.starts_with("from.rvr ended unexpectedly"), "{said}");
         // A source that cannot be read (opened only to be written) is the file read.
         let unreadable = std::fs::File::options().write(true).open(&path).unwrap();
         let said = crate::plain(

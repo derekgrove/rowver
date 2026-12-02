@@ -76,7 +76,7 @@ ht = "sum(Jet_pt[good_jet])"        # a column computed while pressing
 [totals]                            # sums over every event read, before the cuts, per sample
 sumw = "genWeight"
 
-[derived]                           # columns kept as expressions, worked out when read
+[derived]                           # columns kept as expressions, evaluated when read
 met_over_ht = "MET_pt / ht"
 weight = "genWeight / sample.sumw"  # a total, read as sample.NAME
 ```
@@ -87,7 +87,7 @@ weight = "genWeight / sample.sumw"  # a total, read as sample.NAME
 | `[keep]` | Your cuts, in order. Each one is `name = "condition"`, true or false for each event, and an event is kept only if all of them are true. `rvr press` prints how many events are left after each cut, so this is your cutflow too. |
 | `[columns]` | What the file stores. `branches = [...]` stores branches just as the ROOT file has them, types and all. `NAME = "expression"` stores a column you compute, flat or jagged; a branch's name alone (`npv = "PV_npvs"`) stores that branch under a new name, and `NAME = "branch(sample.FIELD)"` a branch whose name each sample gives in its metadata. Write `NAME = { value = "expression", stored = "f4" }` to choose the type it's stored as. |
 | `[totals]` | `NAME = "expression"`: the expression summed over every event read, before the cuts, one number for each sample, such as `sumw = "genWeight"` to normalize simulation, which needs the sum over every event, not only those kept. `NAME = { value = "expression", tree = "Runs" }` sums over every entry of another tree of each file instead (NanoAOD's `genEventSumw`, for a skim whose events were filtered before), for a sample that reads its files whole. A total is stored as a sample column, and only `[derived]` can use it, as `sample.NAME`: it is known once every event is read. |
-| `[derived]` | `NAME = "expression"`: a column the file keeps as its expression, not as an array, worked out when it is read. It uses only what the file holds: the columns under `[columns]`, the derived columns above it, and `sample.KEY`; `branch(sample.KEY)`, a column that each sample names, is refused there (name the column). A stored column costs space in the file; a derived one costs a moment each time it is worked out. |
+| `[derived]` | `NAME = "expression"`: a column kept in the header as its expression rather than stored on disk, evaluated on demand. It uses only columns present in the file: stored columns under `[columns]`, derived columns defined above it, and `sample.KEY`; `branch(sample.KEY)` is disallowed here (use the column name instead). Stored columns take disk space; derived columns take CPU time when evaluated. |
 
 ### The keys, exactly
 
@@ -96,7 +96,7 @@ known key nearest to it when there is one ("Did you mean: keep?"):
 
 | where | keys |
 |---|---|
-| the top | `format = "rvr-recipe"` and `version = 1`, both required; `title`, text, optional; `chunk_rows`, a whole number from 1,024 to 16,777,216, optional (the rows of one chunk of the file's arrays, FORMAT.md §7: 65,536 when not given; change it only knowing why); the five tables |
+| the top | `format = "rvr-recipe"` and `version = 1`, both required; `title`, text, optional; `chunk_rows`, a whole number from 1,024 to 16,777,216, optional (rows per chunk in the column arrays, FORMAT.md §7; defaults to 65,536—change only if tuning chunk granularity); the five tables |
 | `[define]` | `NAME = "expression"`, as many as wanted |
 | `[keep]` | `NAME = "condition"`, or `NAME = { if = "condition", apply = "condition" }`: `apply` required, `if` optional, no other key |
 | `[columns]` | `branches = ["…", …]`, each a branch's name as the file spells it (nonempty, not a defined name); `NAME = "expression"`, or `NAME = { value = "expression", stored = "KIND" }`: `value` required, `stored` optional (one of the [kinds](#kinds-exactly)) |
@@ -122,8 +122,8 @@ each column has one kind in every sample: `if(sample.is_data, 1, genWeight)` is 
 A total is, for each file, its expression's value at each entry the press chose, before any cut,
 as an `f8`, added in entry order from +0.0; a sample's total is its files' added from +0.0 in the
 order `samples.lock` lists them. A total of `b1` values counts the true ones. A total over another
-tree reads that tree's branches by name: a defined name, worked out over the events, is refused
-there.
+tree reads that tree's branches by name: defined names from `[define]`, which are evaluated per
+event batch, are disallowed there.
 
 Every recipe writes all five tables, even the ones it leaves empty, so that it says at a glance
 what it does and does not use: an empty `[define]` defines nothing, an empty `[keep]` keeps every
@@ -230,16 +230,16 @@ used for every member: `Jet_pt - MET_pt` subtracts the event's MET from each of 
 
 The comparisons are `==`, `!=`, `<`, `<=`, `>` and `>=`; one compares two values, and they do not
 chain (`a < b < c` is refused: write `a < b and b < c`). `x in [a, b, …]` is
-`(x == a) or (x == b) or …` with every member worked out, and `x in []` is false; a list, like a call's values, may end with a
+`(x == a) or (x == b) or …` with every member evaluated, and `x in []` is false; a list, like a call's values, may end with a
 comma. `not`, `and` and `or` take only true-or-false values: a number is refused (write `x != 0`).
-`and` whose left side is a fixed `false` (written, a sample's field, or worked out from fixed
-values), or `or` whose left side is a fixed `true`, gives it without working out its right side. `not` comes at the start of what it turns over, never straight after an operator
+`and` whose left side is a constant `false` (a literal, a sample field, or constant expression),
+or `or` whose left side is a constant `true`, short-circuits without evaluating its right side. `not` comes at the start of the subexpression it negates, never straight after an operator
 (`a == not b` is refused: write `a == (not b)`).
 
 Text compares only with `==` and `!=`: two texts are equal when they are the same characters, and
 text against a number or a truth value is never equal. Any other operator refuses text.
 
-`-x` turns a float's sign over (`-0.0` from `0.0`), and takes a whole number from 0 in its own kind,
+`-x` negates a float (`-0.0` from `0.0`), and subtracts a whole number from 0 in its own kind,
 wrapping as every whole-number operation does (`-nJet` of a `u4` 3 is 4294967293); a true-or-false
 value is refused. Arithmetic on two true-or-false values is refused (use `and`, `or` or `count`); a
 true-or-false value beside a number takes the number's kind, true being 1.
@@ -466,7 +466,7 @@ hem_veto = "count(Jet_eta < -1.3 and Jet_phi > 2.5) == 0"
 | `hem_veto` | `[false, true, true]` |
 | `sum(Jet_pt[hard_central])` | `[0, 0, 120]` |
 
-A defined name is worked out once for each run of events, however many times it is used, so
+A defined name is evaluated once for each event batch, however many times it is used, so
 writing `Muon_pt[good_muon]`, `Muon_eta[good_muon]` and `Muon_phi[good_muon]` costs no more than
 writing the condition once. A name is never a branch's name, so each name means one thing: `rvr
 press` refuses a defined name that is a branch of any sample, as `samples.lock` lists them, before
@@ -483,7 +483,7 @@ tells you what's wrong, in plain words, every problem at once, one a line:
 | `Jet_pt >` | Expected a value at the end (column 9) |
 | `count(Jet_pt, 3)` | count takes 1 value, not 2 |
 | `cuont(Jet_pt)` | There is no function named cuont. Did you mean: count? |
-| `Jet.pt` | Only sample has a field after a dot, as in sample.era (the dot at column 4). Name a branch in full, such as Jet_pt, and keep some members of it with a mask, such as Jet_pt[good_jet]; a branch whose name holds a dot is written branch('Jet.pt') |
+| `Jet.pt` | Only `sample` supports dotted field access, as in `sample.era` (at column 4): name a branch in full (e.g. `Jet_pt`) and select elements with a mask (`Jet_pt[good_jet]`); if a branch name contains a dot, write `branch('Jet.pt')` |
 | `good_jet()` | good_jet is a defined name, not a function: write it without brackets, as good_jet |
 | `not nJet` | not needs a true-or-false value, not u4: to test a number, compare it, as x != 0 |
 | `nJet > -1` | -1 does not fit beside a u4 column |
@@ -765,7 +765,7 @@ weak: it takes the kind of the column beside it, rather than combining by the ta
 | a float | `f8` | `f8` | K, rounded once to it (so `MET_pt > 0.15` compares with 0.15 rounded to `f4`) |
 | a truth value | `b1` | K, true being 1 | K, true being 1 |
 
-Fixed values together are worked out as `i8` (whole numbers), `f8` (floats) or `b1`, and the result
+Constant expressions are evaluated as `i8` (whole numbers), `f8` (floats) or `b1`, and the result
 is fixed and weak again; so is a function of fixed values only: `pi / 2`, `sqrt(2)`, `cos(pi)` and
 `delta_r(0, 0, 1, 1)` are weak floats, and `MET_pt * sqrt(2)` is `f4`. Where a column is needed
 (a column of `[columns]`, a total, a derived column) a fixed value alone becomes one value per event

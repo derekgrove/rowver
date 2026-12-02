@@ -18,13 +18,13 @@ import weakref as _weakref
 
 import numpy as _np
 
-from ._rowver import Error
+from ._rowver import Error, __version__
 from ._rowver import File as _File
 from ._rowver import drop_tool as _drop_tool
 from ._rowver import set_tool as _set_tool
 from ._rowver import validate as _validate
 
-__all__ = ["Error", "File", "open", "validate", "set_tool", "drop_tool"]
+__all__ = ["__version__", "Error", "File", "open", "validate", "set_tool", "drop_tool"]
 
 # The NumPy type of each .rvr kind; a file holds its values little-endian.
 _KINDS = {
@@ -219,8 +219,7 @@ class File:
 
     @property
     def derived(self):
-        """The names of the derived columns: each kept as the expression that computes it from the
-        file's columns, worked out when first asked for, and read as any other column."""
+        """Names of the derived columns: evaluated lazily on first access and cached like stored columns."""
         return [c["name"] for c in self.header.get("derived", {}).get("columns", [])]
 
     @property
@@ -270,8 +269,8 @@ class File:
 
     @property
     def empty(self):
-        """Whether the file is empty: its header alone, its columns let go by `rvr empty`
-        (`rvr refill` presses them again). Its header reads; its columns raise Error."""
+        """Whether the file is empty: header only, column data stripped by `rvr empty`
+        (restorable with `rvr refill`). Header metadata works; reading columns raises Error."""
         return self._empty
 
     def rows_of(self, sample):
@@ -420,13 +419,11 @@ class File:
         return {n: got[n] for n in names}
 
     def slice(self, name, start=None, stop=None):
-        """Rows `start` to `stop` (not included) of a column, as `f[name]` gives it: only the chunks
-        of the file that hold them read, each frame checked by its own checksum (a chunk's SHA-256
-        is left to `rowver.validate`); a derived column is checked against its record first, once
-        for the open file, over every row. A row left out is the file's first or last, a negative
-        one counts from its end, and a slice (`f.slice(name, slice(a, b, step))`) reads as one of
-        a list does: with a step past 1, only the chunks that hold a row asked for, and the rows
-        given hold no others in memory)."""
+        """Rows `start` to `stop` (exclusive) of a column, matching `f[name]`. Only the chunks
+        containing the requested rows are read and checksummed; derived columns are checked against
+        their header record once per open file. Omitted bounds default to the start or end of the
+        file, negative indices count from the end, and stepped slices (`f.slice(name, slice(a, b,
+        step))`) decode only chunks holding requested indices."""
         if not isinstance(name, str):
             raise TypeError(f"{name!r} is not a column's name: name each column by its text")
         if name not in self:
@@ -518,8 +515,7 @@ class File:
             del block
 
     def forget(self, *names):
-        """Let go of the columns handed out, the ones named or else every one: each is read, or
-        worked out, again when next asked for, a new array."""
+        """Release cached column arrays (the named columns, or all columns if none given) so the next read reloads them."""
         for name in names or list(self._held):
             self._held.pop(name, None)
 

@@ -1,51 +1,40 @@
-# Step by step "rowver-vication"
+# Step-by-step RowVer guide
 
-This file walks you through making plots and embedding `.rvr` files into your analysis framework. To learn why `.rvr` exists and how it speeds up an analysis, [read the introduction](../INTRO.md).
+This guide walks you through building a `.rvr` dataset, inspecting it, and wiring it into Python and ROOT analyses. For design rationale and I/O benchmarks, read [the introduction](../INTRO.md).
 
 ## 1. Before you start
 
-`rvr` is meant to run on your own laptop, reading ROOT files straight from where they are stored:
-on your computer, or on grid storage over HTTPS. This guide reads CMS Open Data, which anyone can
-read with no grid certificate or proxy, so all you need is `rvr` and the Python package. Your own
-files on grid storage need a grid proxy (step 10). Another idea is to press (create) the `.rvr`
-file on a remote machine close to the files (like CMS LPC), and copy it to your laptop.
+`rvr` runs locally on your laptop, reading ROOT files from local disk or directly from grid storage over HTTPS. The examples below use public CMS Open Data (no grid certificate or proxy required); private files on grid storage use `rvr proxy init` ([step 10](#10-your-own-ntuples-and-pressing-on-the-lpc)), or you can press close to the files on an interactive node such as the CMS LPC and transfer the compact `.rvr` file home.
 
-If you don't have `rvr` yet, set it up once by following [the setup page](../SETUP.md):
+If you have not installed `rvr` yet, follow [the setup page](../SETUP.md):
 
 1. [Install rvr and rowver](../SETUP.md#1-install-rvr-and-rowver)
-2. For your own files on grid storage only: [install your grid certificate](../SETUP.md#2-install-your-grid-certificate-on-your-laptop),
+2. For private grid storage only: [install your grid certificate](../SETUP.md#2-install-your-grid-certificate-on-your-laptop),
    [make a grid proxy](../SETUP.md#3-make-a-grid-proxy) and [check it](../SETUP.md#4-check-it).
 
-### What you write
+### Study files
 
-You write two short text files, and `rvr` does the rest:
+Every study starts from two small TOML files:
 
 | file | what it says | written by |
 |---|---|---|
 | `samples.toml` | which events to read: the files of each sample | you |
 | `recipe.toml` | which events to keep, and what to store of each | you |
-| `samples.lock` | every file the samples are, pinned (size, checksum, entries, branches) | `rvr samples resolve` |
-| `zmumu.rvr` | the events, with the three texts above inside it | `rvr press` |
+| `samples.lock` | every file resolved: URL/path, size, checksum, UUID, entries, branches | `rvr samples resolve` |
+| `zmumu.rvr` | pressed events plus the three study texts above | `rvr press` |
 
-The study here is Z → μμ in CMS Open Data of 2012: Drell-Yan simulation first, then data and tt̄
-beside it. Its files, as they are at step 7, are in [`zmumu`](zmumu).
+The walkthrough below builds Z → μμ from 2012 CMS Open Data (first Drell-Yan alone, then alongside data and tt̄). Its finished files from step 7 live in [`zmumu`](zmumu).
 
-### The example studies
+### The example studies (by skill level)
 
-Each folder here is a whole study: a `samples.toml` and a `recipe.toml`. Copy one, then run
-`rvr samples resolve samples.toml` and `rvr press` in it. A test (`crates/rvr/tests/examples.rs`)
-checks that every one still reads, and with `-- --ignored` presses each one again
-(`rvr press --events 2000`). The outputs this page quotes come from
-[`walkthrough.sh`](walkthrough.sh), which runs every command of it again. None needs a grid proxy.
+Each directory under `docs/examples/` is a self-contained study (`samples.toml` + `recipe.toml`). Copy one, then run `rvr samples resolve samples.toml` and `rvr press`. `crates/rvr/tests/examples.rs` verifies that every study parses cleanly (and `-- --ignored` presses all of them over CMS Open Data). None requires a grid proxy.
 
-| study | what it shows |
-|---|---|
-| [`atlas_higgs_4lep`](atlas_higgs_4lep) | ATLAS Open Data: H → ZZ* → 4ℓ, four leptons of zero total charge, two or four of each flavour, their mass, a weight the files carry every factor of, and the four-lepton system's pt as a derived column |
-| [`dimuon_spectrum`](dimuon_spectrum) | the dimuon mass spectrum of CMS Open Data: two muons of opposite charge, and their mass |
-| [`higgs_tautau`](higgs_tautau) | every sample of the CMS Open Data H → ττ study: the data from two files by a pattern, signals and backgrounds, a muon and a tau of opposite charge |
-| [`lhcb_b_to_kkk`](lhcb_b_to_kkk) | LHCb Open Data: B± → K± K+ K− from three tracks' flat branches, the B mass from defined names, the two magnet polarities written as eras |
-| [`recipe_tour`](recipe_tour) | every table of a recipe: defined names that use one another, jets cleaned of muons and taus, a trigger named by each sample, a cut for one sample only, a renamed branch, a stored type; events chosen at random |
-| [`zmumu`](zmumu) | this page's study: data, Drell-Yan and tt̄, the sum of weights over every event read, and a weight per event worked out from it |
+| level | study | what it demonstrates |
+|---|---|---|
+| **Level 1 — Starter** | [`dimuon_spectrum`](dimuon_spectrum) | Single public sample, two simple selection cuts, invariant mass calculation, and one derived column (`log_mass`) |
+| **Level 2 — Core workflow** | [`zmumu`](zmumu) | This guide's study: data + MC (`DY`, `TT`), pre-cut weight normalization in `[totals]`, and derived luminosity weights |
+| **Level 3 — Multi-experiment & advanced** | [`higgs_tautau`](higgs_tautau), [`atlas_higgs_4lep`](atlas_higgs_4lep), [`lhcb_b_to_kkk`](lhcb_b_to_kkk), [`recipe_tour`](recipe_tour) | Cross-experiment recipes (CMS, ATLAS 4ℓ, LHCb eras), lepton-cleaned jets (`dr_nearest`), per-sample triggers (`branch(sample.FIELD)`), conditional cuts, explicit storage types (`stored`), and `--random` sampling |
+| **Level 4 — Python & workflow integration** | [`python/`](python/README.md) | Exploratory and production analysis in Python: `columns.py`, `matplotlib_hists.py`, `hist_hists.py`, `root_hists.py`, and [`production.py`](python/production.py) (`f.blocks()`, completeness/hole inspection, tool-key plot state, and `rvr empty`/`rvr refill` sharing) |
 
 ## 2. Make your first file
 
@@ -626,16 +615,16 @@ tree = "Events"
 
 `rvr samples check samples.lock` asks whether the files have changed since the lock was written.
 
-On the LPC or lxplus, the Linux download runs as it is (no CMSSW). Press where the press survives
-your logout, on a disk with room for the press's spool as well as the file it writes:
+On shared login nodes at the LPC or lxplus, keep interactive runs light (use `--workers 2` to `4`
+and a bounded `--events` count to verify a recipe quickly), and submit full-dataset or multi-minute
+presses as HTCondor batch jobs on a disk with room for both the spool and output file:
 
 ```sh
 mkdir -p ~/bin && cd ~/bin
 curl -sL https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.0.2/rvr-15.0.2-x86_64-linux.tar.gz | tar xz
 ~/bin/rvr proxy init                 # reads ~/.globus there, as on a laptop
 cd ~/nobackup/zmumu                  # the study folder, copied there
-tmux new -s press                    # detach with Ctrl-b d; come back with tmux attach -t press
-~/bin/rvr press --events all
+~/bin/rvr press --events 100000 --workers 4   # quick login-node check; use HTCondor for --events all
 ```
 
 ## 11. When something goes wrong
@@ -669,34 +658,29 @@ to 255 only:
 $ rvr press
 zmumu.rvr has the events this recipe keeps (26,649) and 4 of its 5 columns.
 Reading only pt_tenths for those events, 3 files, 3 at a time:
-rvr press: root://eospublic.cern.ch//eos/opendata/cms/derived-data/AOD2NanoAODOutreachTool/Run2012BC_DoubleMuParked_Muons.root, tree Events, entry 6: [columns] pt_tenths: 576.0670166015625 does not fit in u1, which holds 0 to 255. The recipe cannot take what this file holds: mend the recipe (or the file), then press again. zmumu.rvr was not written.
+rvr press: root://eospublic.cern.ch//eos/opendata/cms/derived-data/AOD2NanoAODOutreachTool/Run2012BC_DoubleMuParked_Muons.root, tree Events, entry 6: [columns] pt_tenths: 576.0670166015625 does not fit in u1 (0 to 255): change the expression, increase the stored width, or widen [keep] so this file has no out-of-range values. zmumu.rvr was not written.
 ```
 
-A storage that is busy is waited for (each wait printed), and the press carries on where it was.
+Busy storage triggers automatic retries with backoff.
 
-A file that cannot be read (gone, changed since the lock, damaged, or at a storage that kept
-failing or refuses it) does not stop the press: the file is written without its events, records
-the **hole** with why, and the press exits with status 3. (Building on an earlier file to add a
-column, it does stop; `rvr press --full` makes holes of it.) `rvr status` shows what each sample is
-missing, and `rvr press --fill` reads only the holes once they can be read. Here a study of local
-files (90 copies of one skim, in three samples) lost one file, which was then put back:
+When an individual input file cannot be read (missing, changed since the lock, corrupt, or unreachable/unauthorized after retries), the press skips that file, records a typed **hole**, and exits with status 3. (Incremental column-addition presses stop instead; `rvr press --full` records holes.) `rvr status` shows completeness per sample, and `rvr press --fill` re-reads only the holes once the underlying files recover. As an illustrative example on a synthetic 90-file local test set where one file (`files/f45.root`) was temporarily moved aside:
 
 ```text
 $ rvr press
 Pressing 3 samples, 90 files, 636,390 entries, 10 at a time:
 …
   36/90            0 entries          0 kept   f45.root
-    hole (gone): files/f45.root no longer exists: put it back and run rvr press --fill (if it moved, run rvr samples resolve samples.toml again, then rvr press).
+    hole (gone): files/f45.root does not exist: restore it and run rvr press --fill (if it moved, run rvr samples resolve samples.toml again, then rvr press).
 …
 Read 629,319 of 636,390 entries; kept after each cut:
   met                                  313,547
   leptons                              313,547
 Signed with your key a916435b5d41b650…
 Wrote three.rvr (313,547 rows, 7 columns, 0.8 MB) in 0.5 s, with 1 hole:
-  gone        late_and_long_named_sample  files/f45.root no longer exists: put it back and run rvr press --fill (if it moved, run rvr samples resolve samples.toml again, then rvr press).
+  gone        late_and_long_named_sample  files/f45.root does not exist: restore it and run rvr press --fill (if it moved, run rvr samples resolve samples.toml again, then rvr press).
 rvr press --fill reads them again once they can be read.
 $ rvr status
-three.rvr: pressed 2026-11-03T20:17:30Z by rvr 15.0.0
+three.rvr: pressed 2026-11-03T20:17:30Z by rvr 15.0.2
   recipe.toml   as the file holds it
   samples.toml  as the file holds it
   samples.lock  as the file holds it
@@ -707,9 +691,9 @@ It holds the study as it is, but for its holes: rvr press --fill reads them.
   middle                      ████████████████████████ 100%   30 files
   late_and_long_named_sample  ███████████████████████░  98%   51 files, 1 hole
 
-Holes, by why:
+Holes by reason:
   gone         1 file, 7,071 entries   late_and_long_named_sample
-      files/f45.root no longer exists: put it back and run rvr press --fill (if it moved, run rvr samples resolve samples.toml again, then rvr press).
+      files/f45.root does not exist: restore it and run rvr press --fill (if it moved, run rvr samples resolve samples.toml again, then rvr press).
 (rvr status --holes lists every hole.)
 rvr press --fill would read 7,071 entries of 1 file.
 $ rvr press --fill

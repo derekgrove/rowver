@@ -215,7 +215,10 @@ fn anew(
     let unopened = matches!(at, At::Unopened(_));
     let there = match &at {
         At::Unopened(e) => format!("{} does not open: {e}", target.display()),
-        _ => format!("{} is not there yet: rvr press makes it.", target.display()),
+        _ => format!(
+            "{} does not exist yet: run `rvr press` to create it.",
+            target.display()
+        ),
     };
     let place = Place {
         base: dir,
@@ -402,7 +405,7 @@ fn completeness(header: &Value, every: bool, fillable: Result<(), String>) {
             );
         }
     } else {
-        println!("\nHoles, by why:");
+        println!("\nHoles by reason:");
         for kind in rowver::rvr::HOLE_KINDS {
             let these: Vec<(&rowver::rvr::Hole, u64)> = holes
                 .iter()

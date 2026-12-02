@@ -18,8 +18,8 @@ f.keys()                  # every name f[...] reads: sample, entry, the columns,
 f.show()                  # the same, a line each with its kind (f.kinds) and a derived column's expression
 f["xsec"]                 # a sample column (one value per sample), as its sample's value in every row
 f.path, f.header          # where it is; its JSON header, as a dict
-f.derived                 # the derived columns: kept as expressions, worked out when first asked for
-f["mean_jet_pt"]          # a derived column, read as any other, checked against what the file records
+f.derived                 # derived columns: stored as expressions, evaluated lazily on first access
+f["mean_jet_pt"]          # a derived column, read like any other, verified against header metadata
 f.slice("MET_pt", 100, 200)  # rows 100 to 199 alone: only the chunks of the file that hold them read
 f.slice("MET_pt", -100)      # the last 100; f.slice(name, slice(a, b, step)) reads as a list's slice,
                              # a step past 1 reading only the chunks that hold a row asked for
@@ -31,7 +31,7 @@ f.recipe                  # the recipe.toml that made it
 f.study                   # {"recipe.toml": …, "samples.toml": …, "samples.lock": …}
 f.signed_by               # the public key that signed it, or None
 f.complete                # whether it holds every entry its press chose (no holes, not empty)
-f.empty                   # whether rvr empty let its columns go (rvr refill presses them again)
+f.empty                   # whether rvr empty stripped its columns (rvr refill re-presses them)
 f.holes                   # what it could not read: [{"sample", "file", "entries", "kind", "why"}, …],
                           # entries (first, last) as the file records them, last not among them
 
@@ -52,20 +52,11 @@ the columns of a file, and plot them with matplotlib, hist and ROOT.
 A column is the same array each time it is asked for while anything holds it; the `File` keeps none
 in memory itself, so memory is what your own variables hold. A slice of a column
 (`f["MET_pt"][:100]`) holds the whole column, as a NumPy slice does: `f.slice`, or
-`f.read(names, sample=NAME)`, reads those rows alone. Let go of, an array is freed at once; what
-the system shows for the process (macOS above all) may stay higher for a while, memory it takes
-back when anything needs it. A `File` pickles as its path (for
+`f.read(names, sample=NAME)`, reads those rows alone. Once released, an array is freed immediately (on macOS, freed pages may remain reserved until the OS reclaims them). A `File` pickles as its path (for
 multiprocessing, dask and the like), and a name it has no column of raises `KeyError` naming the
 nearest it has. Every column asked for at once (`f.read([...])`, `arrays`, `to_*`, a block of `f.blocks`) is read in parallel. Only
 NumPy is required; Awkward, pyarrow and pandas are used when installed
-(`pip install "rowver[all]"`). A file whose header does not check out raises `rowver.Error`, a
-path that is not there `FileNotFoundError`; a file changed while it is read raises `rowver.Error`
-saying so. `rowver.validate(path)` checks every array and works out every derived column, as
-`rvr validate` does, and gives `(rows, columns)`. Reading a column checks its chunk table and
-every compressed frame's own checksum, and leaves each chunk's SHA-256 to `rowver.validate`. An open `File` holds one open file, through
-which it reads, so a file renamed over it meanwhile is read as it was; dropping the `File`
-(`f.close()`, or `del f`) lets it go (a system allows a few hundred open files: 256 in a macOS shell). These, `rowver.open` and `rowver.File` are the
-whole package; every other name in it begins with `_`.
+(`pip install "rowver[all]"`). Invalid headers raise `rowver.Error`, missing paths raise `FileNotFoundError`, and files modified while open raise `rowver.Error`. `rowver.validate(path)` verifies every array and evaluates all derived columns, matching `rvr validate`, and returns `(rows, columns)`. Reading a column checks its chunk table and every compressed frame's own checksum, leaving per-chunk SHA-256 verification to `rowver.validate`. An open `File` holds one open file descriptor (unaffected by concurrent renames); call `f.close()` or `del f` to release it (OS limits apply, e.g. 256 in a macOS shell). These, `rowver.open` and `rowver.File` are the whole package; every other name in it begins with `_`.
 
 ## Building
 

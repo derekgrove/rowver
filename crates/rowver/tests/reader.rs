@@ -155,7 +155,8 @@ fn a_header_declaring_more_rows_than_its_arrays_hold_is_refused_not_allocated() 
         opened.is_some()
             && inspected
                 .unwrap()
-                .is_some_and(|e| e.to_string().contains("chunks, more than its")),
+                .is_some_and(|e| e.to_string().contains("imply")
+                    && e.to_string().contains("chunks, exceeding")),
         "{opened:?}"
     );
     assert!(most < 1 << 20, "opening and reading held {most} bytes");
@@ -325,7 +326,7 @@ fn a_signed_header_that_changed_is_refused() {
     let mut changed = header.clone();
     changed["made"]["study"] = "another".into();
     let why = opens(&sealed(changed)).unwrap_err();
-    assert!(why.contains("after it was signed"), "{why}");
+    assert!(why.contains("changed after signing"), "{why}");
     header["fixture_tool"]["more"] = 1.into();
     assert_eq!(opens(&header), Ok(()));
 }
@@ -482,7 +483,9 @@ fn a_samples_totals_are_its_files_totals_summed() {
     assert_eq!(totaled(2.5.into(), 2.5.into(), asked), Ok(()));
     let wrong = totaled(2.5.into(), 3.0.into(), asked).unwrap_err();
     assert!(
-        wrong.contains("made.files[\"B\"].metadata.sumw is 3.0, and its files' totals of sumw"),
+        wrong.contains(
+            "made.files[\"B\"].metadata.sumw is 3.0, whereas summing file totals for sumw"
+        ),
         "{wrong}"
     );
     let text = totaled("2.5".into(), 2.5.into(), asked).unwrap_err();
@@ -519,19 +522,19 @@ fn a_failed_read_is_said_in_plain_words() {
     assert_eq!(
         said,
         format!(
-            "{} changed while it was read (emptied, or written again): open it again",
+            "{} ended unexpectedly (truncated or modified while being read): reopen or re-copy the file",
             path.0.display()
         )
     );
     let gone = path.0.with_extension("gone");
     assert_eq!(
         rowver::plain(&gone, &Reader::open(&gone).unwrap_err()),
-        format!("{} is not there", gone.display())
+        format!("{} not found: check the path", gone.display())
     );
     let folder = std::env::temp_dir();
     let said = rowver::plain(&folder, &validate_file(&folder).unwrap_err());
     assert!(
-        said.ends_with("is a folder, not a file: name a file in it"),
+        said.ends_with("is a directory, not a file: pass a file path"),
         "{said}"
     );
 }
@@ -561,7 +564,11 @@ fn a_header_length_one_byte_past_the_room_the_file_leaves_is_refused() {
     let Err(said) = Reader::open(written(&bytes, "past")) else {
         panic!("opened")
     };
-    assert!(said.to_string().contains("the header's length (the 4 bytes before the last 8) is more than the file holds: the file was cut short; copy it again"), "{said}");
+    assert!(
+        said.to_string()
+            .contains("exceeds available file size: the file is truncated"),
+        "{said}"
+    );
 }
 
 // FORMAT 4, 12

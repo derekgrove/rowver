@@ -601,7 +601,7 @@ fn the_test_authority_is_trusted_only_through_x509_cert_dir() {
         ],
         &["samples", "resolve", "samples.toml"],
     );
-    assert!(code == 1 && said.contains(&format!("rvr: the certificate folder {} is not there, so rvr trusts only the authorities it carries", missing.display())), "{said}");
+    assert!(code == 1 && said.contains(&format!("rvr: the certificate folder {} does not exist, so rvr trusts only the authorities it carries", missing.display())), "{said}");
     std::fs::create_dir(&missing).unwrap();
     let (code, said) = rvr_with(
         &dir,
@@ -811,7 +811,7 @@ fn a_press_stopped_before_it_finished_a_file_is_shown_by_status() {
         "{said}"
     );
     assert!(
-        said.contains(" is not there yet: rvr press makes it."),
+        said.contains(" does not exist yet: run `rvr press` to create it."),
         "{said}"
     );
     // When a press would refuse, nothing is said of starting over.

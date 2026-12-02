@@ -3,7 +3,7 @@ use rvr_recipe::Kind;
 
 /// Bytes per value of a kind: 8 for `f8`, 1 for `b1`; refused for a word that is no kind.
 pub fn width(kind: &str) -> Result<usize> {
-    Kind::named(kind).map(Kind::width).map_err(|_| invalid(format!("{kind:?} is not a kind of the format (f8, f4, i8, i4, i2, i1, u8, u4, u2, u1, b1): press its study again")))
+    Kind::named(kind).map(Kind::width).map_err(|_| invalid(format!("{kind:?} is not a supported format type (expected f8, f4, i8, i4, i2, i1, u8, u4, u2, u1, or b1): re-press the study")))
 }
 
 /// The first byte of `b1` values that is neither 0 nor 1; none for another kind.

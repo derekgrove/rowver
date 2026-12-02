@@ -374,7 +374,7 @@ fn a_value_the_expression_cannot_take_is_a_data_error_of_its_event() {
     // The pair limit is one event's: 362 members make 65,341 pairs, 363 make 65,703.
     let error = run(&columns, &[], "pair_first(track)").unwrap_err();
     assert_eq!(error.1, Some(2));
-    assert!(error.0.starts_with("pair_first would make 65703 pairs of this event's 363 members, more than the 65536 one event may make"), "{error:?}");
+    assert!(error.0.starts_with("pair_first would produce 65703 pairs from this event's 363 elements, exceeding the per-event limit of 65536"), "{error:?}");
     assert!(run(
         &columns,
         &[],

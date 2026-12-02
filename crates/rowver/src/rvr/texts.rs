@@ -116,7 +116,7 @@ fn samples(header: &Value, lock: &Lock, recipe: &Recipe, reads: &Reads) -> Resul
     for locked in &lock.samples {
         let name = locked.name.as_str();
         if let Some(total) = totals.iter().find(|t| locked.metadata.contains_key(**t)) {
-            return Err(invalid(format!("the recipe's total {total} has the name of a key of sample {name}'s metadata, and no key of samples.toml's metadata has a total's name (docs/FORMAT.md §5): rename the total or the key, resolve and press again")));
+            return Err(invalid(format!("recipe total {total} collides with metadata key on sample {name} (docs/FORMAT.md §5): rename either the total or the metadata key, resolve, and re-press")));
         }
         let place = format!("made.files[{name:?}]");
         let source = &made["files"][name];

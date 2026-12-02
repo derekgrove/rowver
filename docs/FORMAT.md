@@ -834,7 +834,7 @@ signature. `data.chunk_rows` is the recipe's `chunk_rows`, or 65,536 when it giv
 | `data.sha256` | the ASCII text of every array record's `sha256` joined, with nothing between them, in record order (§7), wherever the arrays lie (a shared offsets array's once for each column that records it) | `data` |
 | `by_sample` | one SHA-256 per sample, of that sample's part of the array (below) | `entry`, every flat column, both arrays of every jagged column |
 | `made.sha256` | the canonical JSON (below) of `made` without its own `sha256`, as UTF-8 | `made` |
-| a derived column's `sha256` and `by_sample` | its values as they are worked out, cut at the file's chunks as a stored column's array is: its chunk SHA-256s give its `sha256` and `by_sample` as for an array | each derived column |
+| a derived column's `sha256` and `by_sample` | its values when evaluated, cut at the file's chunks as a stored column's array is: its chunk SHA-256s give its `sha256` and `by_sample` as for an array | each derived column |
 | `made.recipe.sha256`, `made.samples.sha256`, `made.lock.sha256` | that text alone | the three texts |
 | sample column `sha256` | its values as bytes (§5) | each sample column |
 | `signature.sha256` | §9 | `signature` |
@@ -855,7 +855,7 @@ Since no chunk spans two samples and a jagged chunk's offsets count from its own
 change in one sample changes no other sample's checksum. In `tiny.rvr`, the two samples hold the
 same rows, so each column's `by_sample` is the same for both.
 
-`by_sample` is not part of `data.sha256`: it is worked out from the chunk tables, and validation
+`by_sample` is not part of `data.sha256`: it is computed from the chunk tables, and validation
 checks it against them. `sample` has none, since it is constant within a sample. Two headers are
 enough to say which column of which sample changed between two presses of the same `chunk_rows`,
 with no array decompressed; two chunk tables, which chunk.
@@ -949,14 +949,14 @@ is the SHA-256 of the two chunks' SHA-256s joined.
 An expression uses only what the file holds: its stored columns, the derived columns above it,
 and `sample.KEY` (the metadata of the row's sample, as a press gives it to an expression: without
 `events_read`, `events_total` and `events_missing`, with its totals, and with `sample.file` the
-path of the row's file in the lock). It is worked out over each file's rows apart, where
-`sample.KEY` and `sample.file` are fixed values. Its values do not depend on how many rows are worked out at
-once, and every function of the recipe language computes the same bits on every platform (its
+path of the row's file in the lock). It is evaluated over each file's rows independently, where
+`sample.KEY` and `sample.file` are fixed values. Its values do not depend on chunk or batch size,
+and every function of the recipe language computes the same bits on every platform (its
 exponentials, logarithms, trigonometry, roundings, `hypot` and `**` come from the `libm` crate, and
 `sqrt` and the remainders of `%` and `delta_phi` are exact in IEEE arithmetic, and each NaN it
-gives is the one quiet NaN, §4), so it has the same values whoever works it out. A reader
-that works one out checks its values against the record, and refuses the column when they differ,
-or when it is not one kind, flat or a list, in every sample and file.
+produces is the canonical quiet NaN, §4), so results are bit-identical across readers. A reader
+that evaluates a derived column checks its values against the header record, and rejects the column
+when they differ, or when its type or shape varies across samples or files.
 A later rvr may add functions to the language; a reader that meets one it does not know, in a
 file whose `made.toolchain.version` is newer than its own version, says that the file needs a newer
 reader, and still reads each stored column asked for by name. A function, once released, keeps
@@ -1053,10 +1053,10 @@ all the same checks) does all of the above and:
   entries strictly increasing, each chosen, none in a hole;
 - §8, unless the file is empty: every `sha256` and `by_sample` from the chunk tables;
 - §4, unless the file is empty: jagged offsets starting at 0, never decreasing, ending at `count`;
-  `b1` values 0 or 1; each NaN of a worked-out float column the one quiet NaN; `lim`, `nice` and
-  `vals` made again from the values, and equal to the record's;
-- §10: every derived column worked out, its checksums and facts equal to its record's; in an empty
-  file, worked out over no rows, each of its record's kind and shape;
+  `b1` values 0 or 1; each NaN of a computed float column is the canonical quiet NaN; `lim`, `nice` and
+  `vals` recomputed from the values match the header record;
+- §10: every derived column evaluated, its checksums and summary stats matching its header record;
+  in an empty file, evaluated over zero rows to verify its type and shape;
 - and it says who signed the file.
 
 An empty file has no arrays to check, so full validation of it runs every check above but those

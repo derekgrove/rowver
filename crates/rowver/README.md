@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(met) = file.column("MET_pt")? {
         println!("MET_pt is {} ({} bytes)", met.kind, met.bytes.len());
     }
-    // Check every array against its checksum, and work out every derived column.
+    // Check every array against its checksum, and evaluate every derived column.
     let summary = rowver::rvr::validate_file("study.rvr")?;
     println!("{} columns and {} derived valid", summary.columns, summary.derived);
     Ok(())
@@ -25,17 +25,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - `rowver::rvr`: open, read and validate files (`Reader`, `validate_file`). `Reader::column`
-  reads a derived column too: worked out from the file's columns with the recipe language
-  ([`rvr-recipe`](https://crates.io/crates/rvr-recipe)), and checked against its record
+  reads derived columns as well, evaluating them from the file's columns with
+  [`rvr-recipe`](https://crates.io/crates/rvr-recipe) and verifying them against the header record
   (`rowver::rvr::derived`). `width` and `push_shown` give a kind's width and its values as text,
-  and `span` a run of entries in words.
-- `rowver::write`: pack the arrays a piece at a time, through a spool on disk, and write a file
-  (`stream`, `write_laid`); measure a derived column's record (`derived`), write a file again
-  with another header (`rewrite`), and empty and refill one.
-- `rowver::sign`: sign a header with ed25519; a reader checks the signature when it opens a file.
-- `rowver::plain`: what went wrong with a file, in plain words (`FILE is not there`, `FILE changed
-  while it was read …`). A `Reader` reads through the handle it opened, so a file renamed over it
-  meanwhile is read as it was.
+  and `span` formats an entry range.
+- `rowver::write`: pack arrays incrementally through a spool on disk, and write a file
+  (`stream`, `write_laid`); compute a derived column's record (`derived`), rewrite a file
+  with an updated header (`rewrite`), and empty or refill one.
+- `rowver::sign`: sign a header with ed25519; readers verify the signature when opening a file.
+- `rowver::plain`: plain error messages (`FILE not found`, `FILE changed while reading …`).
+  A `Reader` reads through the handle it opened, so renaming over it does not affect open readers.
 - `rowver::choice`: the random event choice a file can record.
 - `rowver::study`: the study texts a file carries, read on rails: `samples.toml`
   (`study::samples::read`, as [docs/SPEC.md §3](https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.0.2/docs/SPEC.md#3-samplestoml)

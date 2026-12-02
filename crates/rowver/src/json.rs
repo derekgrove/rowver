@@ -55,8 +55,8 @@ pub(crate) fn strict_tool(text: &[u8], key: &str) -> Result<Value> {
     .deserialize(&mut parsed)
     .and_then(|value| parsed.end().map(|()| value));
     value.map_err(|e| match broken.take() {
-        Some((fact, _)) => invalid(format!("the tool key {key} breaks docs/FORMAT.md §1: {fact} (line {}, column {}): write its data as a header's rules say", e.line(), e.column())),
-        None => invalid(format!("the tool key {key} is not JSON as docs/FORMAT.md §1 reads it ({e}): write its data as one JSON object")),
+        Some((fact, _)) => invalid(format!("tool key {key} violates docs/FORMAT.md §1: {fact} (line {}, column {}): format its value per §1", e.line(), e.column())),
+        None => invalid(format!("tool key {key} is not valid JSON per docs/FORMAT.md §1 ({e}): write it as a single JSON object")),
     })
 }
 
@@ -144,7 +144,7 @@ impl Strict<'_> {
             true => Err(self.breaks(
                 self.at,
                 &format!(
-                    "is nested {} arrays and objects deep, more than {DEEPEST}",
+                    "is nested {} levels deep, exceeding the maximum depth of {DEEPEST}",
                     self.depth
                 ),
             )),
@@ -225,7 +225,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
                         Some(Handed::Lent(digits)) if !self.keyed() => digits,
                         _ => return Err(self.breaks(
                             At::Key(&self.at, &key),
-                            "is a key no header holds, as the JSON reader takes it for a number",
+                            "is reserved for JSON numeric representation and cannot be used as a header key",
                         )),
                     };
                 if digits == "-0" {
@@ -235,7 +235,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
             }
             let depth = self.deeper()?;
             if out.contains_key(&key) {
-                return Err(self.breaks(At::Key(&self.at, &key), "is written twice"));
+                return Err(self.breaks(At::Key(&self.at, &key), "is a duplicate key"));
             }
             let value = map.next_value_seed(Strict {
                 depth,
@@ -539,7 +539,7 @@ mod tests {
     #[test]
     fn a_whole_number_written_minus_zero_is_refused_wherever_it_is() {
         let refused = |text: &str| strict(text.as_bytes()).unwrap_err().to_string();
-        assert_eq!(refused("-0"), "the header breaks docs/FORMAT.md §1: the header is written -0 (line 1, column 2): the program that wrote it does not follow the format; press its study again with rvr");
+        assert_eq!(refused("-0"), "header violates docs/FORMAT.md §1: the header is written -0 (line 1, column 2); re-press the study with rvr so the file conforms to the format");
         assert!(
             refused(r#"{"data": {"files": [{"rows": 1}, {"rows": -0}]}}"#)
                 .contains(": data.files[1].rows is written -0 (")
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn the_key_serde_json_hands_a_number_over_under_is_refused_and_every_number_read() {
         let refused = |text: &str| strict(text.as_bytes()).unwrap_err().to_string();
-        let marker = r#"["$serde_json::private::Number"] is a key no header holds, as the JSON reader takes it for a number ("#;
+        let marker = r#"["$serde_json::private::Number"] is reserved for JSON numeric representation and cannot be used as a header key ("#;
         for text in [
             r#"{"t": {"$serde_json::private::Number": "12"}}"#,
             r#"{"t": {"\u0024serde_json::private::Number": "1\u0032"}}"#,
@@ -623,7 +623,7 @@ mod tests {
         );
         assert_eq!(
             at(r#"{"t": {"a\"b": 1, "a\"b": 2}}"#),
-            r#"t["a\"b"] is written twice"#
+            r#"t["a\"b"] is a duplicate key"#
         );
     }
 
@@ -635,29 +635,25 @@ mod tests {
         for text in ["-0", r#"{"a": 1, "a": 2}"#, &deep] {
             let said = said(text);
             assert!(
-                said.starts_with("the header breaks docs/FORMAT.md §1: "),
-                "{said}"
-            );
-            assert!(
-                said.contains("): the program that wrote it does not follow the format; "),
+                said.starts_with("header violates docs/FORMAT.md §1: "),
                 "{said}"
             );
         }
-        // One under a tool key is mended by dropping that key; any other by pressing again.
         assert!(
             said(r#"{"a": 1, "a": 2}"#)
-                .ends_with("; rvr tool on the file says whether dropping a tool key lets it open"),
+                .ends_with("; inspect or drop the tool key with `rvr tool <file>`"),
             "{}",
             said(r#"{"a": 1, "a": 2}"#)
         );
         assert!(
-            said("-0").ends_with("; press its study again with rvr"),
+            said("-0")
+                .ends_with("; re-press the study with rvr so the file conforms to the format"),
             "{}",
             said("-0")
         );
         assert!(
             said(&deep).contains(
-                " is nested 65 arrays and objects deep, more than 64 (line 1, column 66)"
+                " is nested 65 levels deep, exceeding the maximum depth of 64 (line 1, column 66)"
             ),
             "{}",
             said(&deep)
@@ -671,7 +667,7 @@ mod tests {
             r#"{"a": "\ud800"}"#,
         ] {
             assert!(
-                said(text).starts_with("the header is not JSON as docs/FORMAT.md §1 reads it ("),
+                said(text).starts_with("header is not valid JSON per docs/FORMAT.md §1 ("),
                 "{}",
                 said(text)
             );
@@ -689,13 +685,12 @@ mod tests {
             .to_string()
         };
         assert!(
-            about("-0").starts_with("f.rvr: the header breaks docs/FORMAT.md §1: "),
+            about("-0").starts_with("f.rvr: header violates docs/FORMAT.md §1: "),
             "{}",
             about("-0")
         );
         assert!(
-            about("[1,]")
-                .starts_with("f.rvr: the header is not JSON as docs/FORMAT.md §1 reads it ("),
+            about("[1,]").starts_with("f.rvr: header is not valid JSON per docs/FORMAT.md §1 ("),
             "{}",
             about("[1,]")
         );
@@ -716,15 +711,13 @@ mod tests {
         };
         let tool = said(serde_json::json!({"rowver": 15, "deep-tool": {"x": deep}}));
         assert!(
-            tool.starts_with(
-                "the header rowver was about to write breaks docs/FORMAT.md §1: [\"deep-tool\"].x"
-            ),
+            tool.starts_with("new header violates docs/FORMAT.md §1: [\"deep-tool\"].x"),
             "{tool}"
         );
-        assert!(tool.ends_with(" is nested 65 arrays and objects deep, more than 64, in the tool key deep-tool it was given: change that tool key's data to follow §1"), "{tool}");
+        assert!(tool.ends_with(" is nested 65 levels deep, exceeding the maximum depth of 64, under tool key \"deep-tool\": update that tool key's data to conform to §1"), "{tool}");
         let made = said(serde_json::json!({"rowver": 15, "made": {"x": deep}}));
         assert!(
-            made.ends_with(", in what it was given to write: change that to follow §1"),
+            made.ends_with(": update the header data to conform to §1"),
             "{made}"
         );
     }

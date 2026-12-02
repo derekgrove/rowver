@@ -246,7 +246,7 @@ fn a_file_unreadable_for_want_of_rights_stops_the_press_and_keeps_what_it_read()
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(code, 1, "{said}");
     assert!(
-        said.contains("f01.root is not yours to read") && said.contains("no file was made a hole"),
+        said.contains("f01.root: permission denied") && said.contains("no file was made a hole"),
         "{said}"
     );
     assert!(
@@ -315,7 +315,7 @@ fn each_of_the_five_inputs_changes_what_a_press_would_do() {
     std::fs::remove_file(dir.join(name(&dir))).unwrap();
     assert!(rvr(&dir, &["status"])
         .1
-        .contains("is not there yet: rvr press makes it."));
+        .contains("does not exist yet: run `rvr press` to create it."));
     // samples.toml, edited since the lock.
     let edited = std::fs::read_to_string(dir.join("samples.toml")).unwrap() + "# edited\n";
     std::fs::write(dir.join("samples.toml"), edited).unwrap();
@@ -898,7 +898,7 @@ fn a_press_writes_the_same_file_whatever_its_runs_workers_and_crowding() {
             "run {run}, {workers} workers, pairs {pairs}: {said}"
         );
         // The settings were taken (a debug build says so): runs of that size, and halving when forced.
-        let halved = said.contains("RVR_RUN_PAIRS: ") && said.contains("worked on in halves");
+        let halved = said.contains("RVR_RUN_PAIRS: ") && said.contains("splitting batch in halves");
         assert!(
             said.contains(&format!("RVR_RUN: runs of {run} entries"))
                 && halved == (pairs != "67108864"),
@@ -924,4 +924,34 @@ fn a_press_writes_the_same_file_whatever_its_runs_workers_and_crowding() {
             }
         }
     }
+}
+
+#[test]
+fn rvr_stats_records_basket_adler32_and_wire_counters() {
+    let dir = study(
+        "stats-env",
+        &samples("[[sample]]\nname = \"flat\"\nfiles = [\"uproot_flat.root\"]\n"),
+        &recipe("", "branches = [\"nJet\"]\n", ""),
+    );
+    assert_eq!(rvr(&dir, &["samples", "resolve", "samples.toml"]).0, 0);
+    let stats_path = dir.join("stats.json");
+    let (code, said) = common::rvr_with(
+        &dir,
+        &[("RVR_STATS", stats_path.to_str().unwrap())],
+        &["press"],
+    );
+    assert_eq!(code, 0, "{said}");
+    let stats: Value =
+        serde_json::from_str(&std::fs::read_to_string(&stats_path).unwrap()).unwrap();
+    let root_bytes = std::fs::metadata(dir.join("uproot_flat.root"))
+        .unwrap()
+        .len();
+    assert!(stats["basket_bytes"].as_u64().unwrap() > 0, "{stats}");
+    assert_eq!(
+        stats["adler32_bytes"].as_u64().unwrap(),
+        root_bytes,
+        "{stats}"
+    );
+    assert_eq!(stats["wire_bytes"].as_u64().unwrap(), 0, "{stats}");
+    assert_eq!(stats["multipart_fallbacks"].as_u64().unwrap(), 0, "{stats}");
 }

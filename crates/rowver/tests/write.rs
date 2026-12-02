@@ -181,9 +181,8 @@ fn a_derived_column_is_a_record_with_no_array_that_the_header_check_takes() {
         change(&mut wrong);
         checked(wrong).unwrap_err().to_string()
     };
-    assert!(
-        refused(&|r| r["name"] = "MET".into()).contains("a derived column's name is one no stored")
-    );
+    assert!(refused(&|r| r["name"] = "MET".into())
+        .contains("derived column name conflicts with stored"));
     assert!(refused(&|r| {
         r.as_object_mut().unwrap().shift_remove("by_sample");
     })
@@ -230,7 +229,7 @@ fn a_reader_works_out_a_derived_column_and_validation_checks_it() {
         .unwrap_err()
         .to_string();
     assert!(
-        refused.contains("cannot be written again into itself"),
+        refused.contains("cannot be overwritten in place"),
         "{refused}"
     );
     assert_eq!(rowver::rvr::validate_file(&path).unwrap().derived, 1);
@@ -242,8 +241,9 @@ fn a_reader_works_out_a_derived_column_and_validation_checks_it() {
     let refused = rowver::rvr::validate_file(&path).unwrap_err().to_string();
     drop(path);
     assert!(
-        refused
-            .contains("derived.columns[\"twice\"], worked out here, is not what the file records"),
+        refused.contains(
+            "derived.columns[\"twice\"], evaluated here, does not match the header record"
+        ),
         "{refused}"
     );
     // A newer rvr's record that this rowver works out otherwise is not replaced: it says to update.
@@ -256,8 +256,8 @@ fn a_reader_works_out_a_derived_column_and_validation_checks_it() {
     let refused = rowver::rvr::validate_file(&path).unwrap_err().to_string();
     drop(path);
     assert!(
-        refused.contains("is not what the file records")
-            && refused.contains("newer than this one")
+        refused.contains("does not match the header record")
+            && refused.contains("upgrade rowver/rvr to")
             && !refused.contains("rvr derive"),
         "{refused}"
     );
@@ -302,13 +302,11 @@ fn a_reader_works_out_a_derived_column_and_validation_checks_it() {
         assert!(
             stored
                 && emptied.contains("There is no function named later")
-                && emptied.contains("newer") == newer,
+                && emptied.contains("upgrade rowver/rvr to") == newer,
             "{emptied}"
         );
         for refused in said {
-            let updates = refused
-                .matches("The file was made by rvr 15.99.0, newer than this one")
-                .count();
+            let updates = refused.matches("Written by rvr 15.99.0").count();
             assert!(
                 refused.contains("There is no function named later")
                     && updates == usize::from(newer),
@@ -329,7 +327,11 @@ fn a_reader_works_out_a_derived_column_and_validation_checks_it() {
         .unwrap_err()
         .to_string();
     drop(path);
-    assert!(refused.contains("The file was made by rvrcpp 15.1.0, not by rvr, and may hold what this rvr does not read") && !refused.contains("update rvr"), "{refused}");
+    assert!(
+        refused.contains("Written by rvrcpp 15.1.0, not rvr")
+            && !refused.contains("upgrade rowver/rvr"),
+        "{refused}"
+    );
     header["made"]["toolchain"]["program"] = "rvr".into();
     // Syntax a newer rvr's recipe holds that this one cannot read says to update too.
     header["derived"]["columns"] = serde_json::json!([header["derived"]["columns"][0].clone()]);
@@ -345,7 +347,7 @@ fn a_reader_works_out_a_derived_column_and_validation_checks_it() {
     let refused = rowver::rvr::validate_file(&path).unwrap_err().to_string();
     drop(path);
     assert!(
-        refused.contains("cannot be read") && refused.contains("newer than this one"),
+        refused.contains("cannot be read") && refused.contains("Written by rvr 15.99.0"),
         "{refused}"
     );
 }
@@ -475,7 +477,7 @@ fn a_streamed_file_is_the_one_built_whole_from_spooled_or_copied_columns() {
             &file("x.rvr"),
         );
         assert!(
-            refused.unwrap_err().to_string().contains("is damaged"),
+            refused.unwrap_err().to_string().contains("is corrupt"),
             "{workers}"
         );
     }
@@ -491,7 +493,7 @@ fn a_streamed_file_is_the_one_built_whole_from_spooled_or_copied_columns() {
     assert!(refused
         .unwrap_err()
         .to_string()
-        .contains("does not hold what its record says"));
+        .contains("does not match header metadata"));
     // Facts that are not its values', which the file opens with, are refused once every chunk is
     // copied: nlep holds 0, 1, 2 and 3.
     let mut lying = header.clone();
@@ -510,7 +512,7 @@ fn a_streamed_file_is_the_one_built_whole_from_spooled_or_copied_columns() {
             refused
                 .unwrap_err()
                 .to_string()
-                .contains("does not hold what its record says"),
+                .contains("does not match header metadata"),
             "{workers}"
         );
     }
@@ -658,14 +660,17 @@ fn a_failed_refill_or_rewrite_names_the_file_it_is_about() {
     let said = rowver::write::refilled(&rowver::change::Locked::take(&shell).unwrap(), &gone, &to)
         .unwrap_err()
         .to_string();
-    assert_eq!(said, format!("{} is not there", gone.display()));
+    assert_eq!(
+        said,
+        format!("{} not found: check the path", gone.display())
+    );
     let full = common::written(&to_bytes(&header, &arrays), "full");
     let said = rowver::write::refilled(&rowver::change::Locked::take(&full).unwrap(), &shell, &to)
         .unwrap_err()
         .to_string();
     assert!(
         said.starts_with(&format!(
-            "{}: the file to refill holds its arrays",
+            "{}: file already contains column arrays",
             full.0.display()
         )),
         "{said}"
@@ -673,7 +678,10 @@ fn a_failed_refill_or_rewrite_names_the_file_it_is_about() {
     let said = rowver::write::rewrite(&gone, &to, &header)
         .unwrap_err()
         .to_string();
-    assert_eq!(said, format!("{} is not there", gone.display()));
+    assert_eq!(
+        said,
+        format!("{} not found: check the path", gone.display())
+    );
     // Refilled from itself, named as it is or through a link: refused before it is opened again under its lock.
     let link = shell.0.with_extension("link");
     std::os::unix::fs::symlink(&shell.0, &link).unwrap();
@@ -735,14 +743,14 @@ fn a_column_copied_from_a_file_cut_short_since_names_that_file() {
     assert_eq!(
         said,
         format!(
-            "{} changed while it was read (emptied, or written again): open it again",
+            "{} ended unexpectedly (truncated or modified while being read): reopen or re-copy the file",
             path.0.display()
         )
     );
     assert_eq!(
         rowver::plain_what(&beside, &refused),
         format!(
-            "{} changed while it was read (emptied, or written again)",
+            "{} ended unexpectedly (truncated or modified while being read)",
             path.0.display()
         )
     );

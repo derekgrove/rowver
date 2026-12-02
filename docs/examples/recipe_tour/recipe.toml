@@ -36,8 +36,8 @@ tau_decay_mode = "first(Tau_decayMode[good_tau], -1)"
 
 [totals]
 
-# Columns kept as their expressions over the stored columns, worked out when they are read: flat,
-# a list, and one that reads the sample's metadata.
+# Columns stored as expressions over stored columns, evaluated on demand: flat,
+# jagged, and metadata-dependent.
 [derived]
 met_over_leading_jet = "MET_pt / max(leading_jet_pt, 1)"
 clean_jet_pt_over_met = "clean_jet_pt / MET_pt"

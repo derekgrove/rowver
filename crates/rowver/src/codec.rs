@@ -37,7 +37,7 @@ const WINDOW: u64 = 1 << 27;
 
 /// The refusal of a frame that breaks docs/FORMAT.md §7.
 fn broken(place: &str, what: &str) -> crate::Error {
-    invalid(format!("{place}: its zstd frame {what} (docs/FORMAT.md §7): the file is damaged, or was not written as the format says; copy it again, or press its study again"))
+    invalid(format!("{place}: zstd frame {what} (docs/FORMAT.md §7): the file is corrupt or non-conforming; re-copy or re-press it"))
 }
 
 /// Check a frame's header (RFC 8878 §3.1.1.1), the first bytes of its array: the zstd magic, no
@@ -308,7 +308,7 @@ mod tests {
         };
         assert_eq!(said(&windowed(17 << 3), 5), None, "2^27 exactly");
         let past = said(&windowed((17 << 3) | 1), 5).unwrap();
-        assert!(past.starts_with("x: its zstd frame asks for a window of 150994944 bytes, more than 2^27 (docs/FORMAT.md §7): the file is damaged"), "{past}");
+        assert!(past.starts_with("x: zstd frame asks for a window of 150994944 bytes, more than 2^27 (docs/FORMAT.md §7): the file is corrupt"), "{past}");
         assert_eq!(said(&single(1 << 27), 1 << 27), None);
         let past = said(&single((1 << 27) + 1), (1 << 27) + 1).unwrap();
         assert!(

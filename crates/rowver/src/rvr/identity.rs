@@ -362,9 +362,9 @@ fn sums(
             .iter()
             .filter_map(|path| records[*path].get("totals")?.get(*name)?.as_f64())
             .fold(0.0, |sum, value| sum + value);
-        let held = metadata.get(*name).ok_or_else(|| invalid(format!("{place}.metadata has no total {name}, and every sample's metadata holds each total a file record holds (0.0 for a sample no file of which holds it) (docs/FORMAT.md §6): {MEND}")))?;
+        let held = metadata.get(*name).ok_or_else(|| invalid(format!("{place}.metadata is missing total {name}, which is required for every sample whenever any file records it (0.0 if absent from a sample's files) (docs/FORMAT.md §6): {MEND}")))?;
         if total(held, &format!("{place}.metadata.{name}"))? != sum {
-            return Err(invalid(format!("{place}.metadata.{name} is {held}, and its files' totals of {name}, added from +0.0 in the order of data.files, are {sum:?} (docs/FORMAT.md §6): {MEND}")));
+            return Err(invalid(format!("{place}.metadata.{name} is {held}, whereas summing file totals for {name} from +0.0 in data.files order yields {sum:?} (docs/FORMAT.md §6): {MEND}")));
         }
     }
     Ok(())

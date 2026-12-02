@@ -112,7 +112,7 @@ fn a_header_whose_rows_disagree_is_shown_and_its_columns_refused_not_read_past()
         (
             &["dump", "files.rvr"],
             0,
-            format!("(not worked out: {files}"),
+            format!("(not evaluated: {files}"),
         ),
         (&["dump", "files.rvr", "--all"], 1, files.to_owned()),
     ];
@@ -288,7 +288,7 @@ fn a_total_that_is_a_list_is_refused_before_reading_or_stops_as_a_data_error_ove
     assert!(
         code == 1
             && said.contains("uproot_flat.root: tree \"other\": [totals] w: ")
-            && said.contains("mend it to one number per entry of that tree")
+            && said.contains("change it to return one number per entry of that tree")
             && !said.contains("bug"),
         "{said}"
     );
@@ -317,12 +317,12 @@ fn every_command_reads_its_options_one_way_and_refuses_wrong_use_with_2() {
     // The command is the first argument that names one, flags before it or not.
     let (code, said) = rvr(&dir, &["--holes", "status"]);
     assert!(
-        code == 1 && said.contains("is not there yet: rvr press makes it"),
+        code == 1 && said.contains("does not exist yet: run `rvr press` to create it"),
         "{said}"
     );
     let (code, said) = rvr(&dir, &["--out", "x.rvr", "status"]);
     assert!(
-        code == 1 && said.contains("x.rvr is not there"),
+        code == 1 && said.contains("x.rvr does not exist yet"),
         "a flag's value is passed over: {said}"
     );
     // A word that names no command is refused, never read past for one that does.
@@ -474,7 +474,7 @@ fn a_folder_that_is_no_study_is_told_so_once() {
     std::fs::write(bare.join("afile"), "").unwrap();
     for command in ["press", "status", "try", "branches"] {
         for (dir, why) in [
-            ("nosuch", "nosuch is not there"),
+            ("nosuch", "nosuch not found: check the path"),
             ("afile", "afile is not a folder: give the folder of a study"),
         ] {
             let args = match command {

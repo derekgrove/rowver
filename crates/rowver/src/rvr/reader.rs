@@ -286,7 +286,7 @@ impl Stitched {
     pub fn add(&mut self, values: &[u8], label: &str) -> Result<()> {
         let (chunk, members) = crate::chunks::offsets(values, label)?;
         let past = || {
-            invalid(format!("{label} add up past what an offset holds (2^63 − 1) (docs/FORMAT.md §4): the file is damaged; copy it again, or press its study again"))
+            invalid(format!("{label}: cumulative offsets exceed 2^63 - 1 (docs/FORMAT.md §4): the file is corrupt; re-copy or re-press it"))
         };
         let end = self
             .end
@@ -307,7 +307,7 @@ pub(super) fn ends(end: usize, content: &Value, place: &str) -> Result<()> {
     let values = count(content, place, "count")?;
     match end == values {
         true => Ok(()),
-        false => Err(invalid(format!("{place}.offsets end at {end}, and content.count is {values} (docs/FORMAT.md §4): the file is damaged; copy it again, or press its study again"))),
+        false => Err(invalid(format!("{place}.offsets end at {end}, which disagrees with content.count ({values}) (docs/FORMAT.md §4): the file is corrupt; re-copy or re-press it"))),
     }
 }
 
@@ -535,8 +535,8 @@ impl Reader {
             let length: u64 = self.parts.iter().map(|part| part.length).sum();
             match crate::chunks::count(self.data()) {
                 Some(n) if n <= length / LEAST => crate::chunks::of(self.data()).map(Arc::new).map_err(|e| e.to_string()),
-                Some(n) => Err(format!("its header's rows make {n} chunks, more than its {length} bytes of arrays could hold (docs/FORMAT.md §7): the file is damaged; copy it again, or press its study again")),
-                None => Err("data.samples' rows add up past what a count holds (2^64): the file is damaged; copy it again, or press its study again".into()),
+                Some(n) => Err(format!("header row counts imply {n} chunks, exceeding {length} array bytes (docs/FORMAT.md §7): the file is corrupt; re-copy or re-press it")),
+                None => Err("data.samples row counts overflow 2^64: the file is corrupt; re-copy or re-press it".into()),
             }
         });
         made.clone().map_err(invalid)
@@ -604,7 +604,7 @@ impl Reader {
         let w = crate::numeric::width(kind)?;
         let size = span.end - span.at;
         let table_bytes = (rows.len() as u64).saturating_mul(crate::chunks::entry(w) as u64);
-        let start = size.checked_sub(table_bytes).ok_or_else(|| invalid(format!("{label}: its {size} bytes cannot hold its chunk table of {table_bytes} (docs/FORMAT.md §7): the file is damaged; copy it again, or press its study again")))?;
+        let start = size.checked_sub(table_bytes).ok_or_else(|| invalid(format!("{label}: {size} bytes is smaller than its {table_bytes}-byte chunk table (docs/FORMAT.md §7): the file is corrupt; re-copy or re-press it")))?;
         let mut held = vec![0; table_bytes as usize];
         Span {
             at: span.at + start,

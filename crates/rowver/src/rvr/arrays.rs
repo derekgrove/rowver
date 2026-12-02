@@ -138,7 +138,7 @@ pub(super) fn layout(data: &Value) -> Result<u64> {
 /// Check the arrays, which `layout` found to end at `end`, fill the `length` bytes from byte 8 to the header, unless the file is empty.
 pub(super) fn fill(end: u64, length: usize) -> Result<()> {
     if length != 0 && end != length as u64 {
-        return Err(invalid(format!("the arrays' records end at byte {end} after byte 8, and the file holds {length} bytes from byte 8 to its header: the arrays fill them exactly (docs/FORMAT.md §1, §7); a file cut short or with bytes added is damaged: copy it again, or press its study again")));
+        return Err(invalid(format!("array records end at byte {end} after byte 8, whereas the file has {length} bytes before the header (docs/FORMAT.md §1, §7): the file is truncated or corrupt; re-copy or re-press it")));
     }
     Ok(())
 }

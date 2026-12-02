@@ -197,7 +197,7 @@ pub fn read(
     kinds: &[(rvr_recipe::Kind, bool)],
 ) -> Result<Base, Unbuilt> {
     let file = file.map_err(|e| match e {
-        rowver::Error::Io(e) => rowver::plain_it(&e),
+        rowver::Error::Io(e) => format!("it could not be read: {}", rowver::plain_it(&e)),
         e => format!("it could not be read ({e})"),
     });
     let file = file.map_err(Unbuilt::Why)?;

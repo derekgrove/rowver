@@ -134,7 +134,7 @@ pub(super) fn validate(made: &Value) -> Result<()> {
             _ => exactly(record, &place, &["sha256", "text"], &[])?,
         }
         if digest(text(record, &place, "text")?.as_bytes()) != checksum(record, &place)? {
-            return Err(invalid(format!("{place}.sha256 is not the SHA-256 of {place}.text: the text was changed after the file was written; press its study again")));
+            return Err(invalid(format!("{place}.sha256 does not match {place}.text: the embedded snapshot was modified after writing; re-press the study")));
         }
     }
     let recipe = &made["recipe"];
@@ -152,7 +152,7 @@ pub(super) fn validate(made: &Value) -> Result<()> {
         }
     }
     if crate::write::made_checksum(made)? != checksum(made, "made")? {
-        return Err(invalid("made.sha256 is not the SHA-256 of made's canonical JSON without it (docs/FORMAT.md §8): made was changed after the file was written; press its study again"));
+        return Err(invalid("made.sha256 does not match canonical JSON of `made` (docs/FORMAT.md §8): header metadata was modified after writing; re-press the study"));
     }
     Ok(())
 }

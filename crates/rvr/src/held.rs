@@ -25,6 +25,8 @@ pub(crate) struct Held {
     pub(crate) shown: String,
     /// Where the bytes read from it are counted, for the bars.
     pub(crate) bytes: Arc<AtomicU64>,
+    /// Where basket bytes requested from it are counted, for `RVR_STATS`.
+    pub(crate) basket: Arc<AtomicU64>,
 }
 
 /// The parts of `offset..offset + len` that no held range covers.
@@ -104,6 +106,7 @@ impl Held {
     fn counted(&self, ranges: &[(u64, usize)]) {
         let bytes: usize = ranges.iter().map(|(_, len)| len).sum();
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        self.basket.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
     /// Read from the file itself, asked again while a remote read fails as a busy storage does.
@@ -241,6 +244,7 @@ mod tests {
             seen: None,
             shown: String::new(),
             bytes: Default::default(),
+            basket: Default::default(),
         };
         held.hold(vec![(1_000, 100), (1_200, 100), (100_000, 50)])
             .unwrap();

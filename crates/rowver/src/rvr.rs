@@ -29,12 +29,13 @@ pub const MAGIC: &[u8; 8] = b"\x89RVR\r\n\x1a\n";
 /// The kinds of hole a file records (docs/FORMAT.md, "Holes"); a reader refuses any other.
 pub const HOLE_KINDS: [&str; 5] = ["unreachable", "damaged", "gone", "changed", "refused"];
 
-/// What every refusal of a file's own facts says to do.
+/// Standard suggestion for files that fail format validation.
 pub(crate) const MEND: &str =
-    "press its study again with rvr press, which writes it as docs/FORMAT.md says";
+    "re-press the study with rvr press so the file conforms to docs/FORMAT.md";
 
-/// What mends a file whose [derived] this rvr press would not take.
-pub(crate) const DERIVED_MEND: &str = "This rvr press refuses such a [derived]: mend [derived] in the recipe.toml of the study the file was pressed from, then press that study again";
+/// Suggestion when a file's `[derived]` block fails validation.
+pub(crate) const DERIVED_MEND: &str =
+    "Fix [derived] in the study's recipe.toml and re-press the study.";
 
 /// Entries `[first, last)` of one file's tree that a press chose but could not read.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -210,25 +211,26 @@ pub(crate) fn framed(path: &Path) -> Result<(crate::change::Handle, usize, usize
     Ok((file, size, start))
 }
 
-/// What a reader of the file at `path` is told while a writer changes it.
+/// Message when a reader encounters a file actively locked by a writer.
 fn busy(path: &Path) -> crate::Error {
     invalid(format!(
-        "{} is being changed by another program now: wait for it to finish, then open it again",
+        "{} is locked by another writer: wait for it to finish, then reopen it",
         path.display()
     ))
 }
 
-/// Refuse the file at `path`, opened as `file` (`seen`), when what was just read of it may not be
-/// what it holds: while the journal of a change to it is beside it (§12), or when it changed since
-/// it was opened. Looked for after the read, so that a reader that loses the race to a writer
-/// says so, and not that a healthy file is damaged.
+/// Verify the file at `path` was not modified concurrently and has no leftover journal.
 fn settled(path: &Path, file: &std::fs::File, seen: &reader::Stamp) -> Result<()> {
     let journal = crate::change::journal(&crate::change::resolved(path));
     if journal.exists() {
-        // A writer that holds the file's lock is changing it now; else the change was cut short.
+        // A writer holding the file lock is updating it now; otherwise a prior update crashed.
         return Err(match file.try_lock_shared() {
             Err(std::fs::TryLockError::WouldBlock) => busy(path),
-            _ => invalid(format!("{}: a change to it was cut short ({} is beside it): any rvr command on the file puts it back as it was", path.display(), journal.display())),
+            _ => invalid(format!(
+                "{}: an incomplete update left {} behind: run any rvr command on the file to roll it back",
+                path.display(),
+                journal.display()
+            )),
         });
     }
     match reader::stamp(file).ok().as_ref() == Some(seen) {
@@ -237,10 +239,12 @@ fn settled(path: &Path, file: &std::fs::File, seen: &reader::Stamp) -> Result<()
     }
 }
 
-/// Check the frame of `file`, `size` bytes long (docs/FORMAT.md §1): where its header starts.
+/// Check the outer framing of `file` (`size` bytes, docs/FORMAT.md §1) and return the header start offset.
 pub(crate) fn frame(file: &std::fs::File, size: usize) -> Result<usize> {
     if size < 20 {
-        return Err(invalid(format!("it is not an .rvr file: it holds {size} bytes, and an .rvr file holds at least 20 (the magic, a header's length and the magic again): name an .rvr file")));
+        return Err(invalid(format!(
+            "not an .rvr file: expected at least 20 bytes, got {size}"
+        )));
     }
     let (mut first, mut last) = ([0; 8], [0; 12]);
     crate::write::read_at(file, &mut first, 0)?;
@@ -254,19 +258,20 @@ pub(crate) fn frame(file: &std::fs::File, size: usize) -> Result<usize> {
     let length = u32::from_le_bytes([last[0], last[1], last[2], last[3]]) as usize;
     match (size - 20).checked_sub(length) {
         Some(arrays) => Ok(8 + arrays),
-        None => Err(invalid("the header's length (the 4 bytes before the last 8) is more than the file holds: the file was cut short; copy it again")),
+        None => Err(invalid(format!(
+            "header length ({length} bytes) exceeds available file size: the file is truncated; re-copy or re-press it"
+        ))),
     }
 }
 
-/// What a file that does not end in the magic is told.
-pub(crate) const CUT_SHORT: &str = "it does not end in the .rvr magic (its last 8 bytes): the file was cut short, or a change to it was (any rvr command on it puts back a change cut short); copy it again, or press its study again";
+/// Message when a file lacks the trailing `.rvr` magic bytes.
+pub(crate) const CUT_SHORT: &str = "missing trailing .rvr magic bytes: the file or an in-place update was truncated (run any rvr command on it to recover a partial update, or re-copy/re-press it)";
 
-/// What a reader of an empty file's columns is told.
-const EMPTY: &str = "the file is empty: rvr empty let its columns go, and rvr refill presses them again from the study it carries";
+/// Message when a reader tries to read column data from an emptied `.rvr` file.
+const EMPTY: &str = "file is empty (column arrays stripped by rvr empty): run rvr refill to restore them from the study";
 
-/// What a file that is not an `.rvr` file is told.
-const NOT_RVR: &str =
-    "it is not an .rvr file (its first 8 bytes are not the .rvr magic): name an .rvr file";
+/// Message when a file lacks the leading `.rvr` magic bytes.
+const NOT_RVR: &str = "not an .rvr file (missing leading .rvr magic bytes)";
 
 /// Refuse a header of another version, saying what to do.
 fn version(header: &Value) -> Result<()> {
@@ -309,7 +314,7 @@ pub fn span(first: u64, last: u64) -> String {
 
 /// Each tool key a header's text holds, by name, and where its object's bytes lie there, unparsed (docs/FORMAT.md §11).
 pub fn tool_texts(text: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>> {
-    let members = crate::json::members(text).ok_or_else(|| invalid("its header is not one JSON object (docs/FORMAT.md §1): the file is damaged; copy it again, or press its study again"))?;
+    let members = crate::json::members(text).ok_or_else(|| invalid("header is not a JSON object (docs/FORMAT.md §1): the file is corrupt; re-copy or re-press it"))?;
     let named = members
         .into_iter()
         .map(|m| (crate::json::name(&text[m.name]), m.value));
@@ -381,10 +386,10 @@ pub(crate) fn spans(header: &Value) -> Result<(u64, Vec<(u64, u64)>)> {
 pub fn tool_key(key: &str) -> Result<()> {
     not_own(key)?;
     if let Some(near) = slip(key) {
-        return Err(invalid(format!("the top-level key {key:?} is a slip of {near}, one of the format's own keys, not a tool key (docs/FORMAT.md §11): give the tool key a name further from it")));
+        return Err(invalid(format!("top-level key {key:?} looks like a typo for reserved key {near:?}, not a valid tool key (docs/FORMAT.md §11): choose a distinct tool key name")));
     }
     if !tool_name(key) {
-        return Err(invalid(format!("{key:?} is not a tool key's name, which is one or more ASCII letters, digits, _, - and . (docs/FORMAT.md §11): rename the tool key")));
+        return Err(invalid(format!("{key:?} is not a valid tool key name (use ASCII letters, digits, _, -, or .; docs/FORMAT.md §11): rename the tool key")));
     }
     Ok(())
 }
@@ -392,7 +397,7 @@ pub fn tool_key(key: &str) -> Result<()> {
 /// Refuse `key`, saying why, when it is one of the format's own keys (docs/FORMAT.md §2, §11).
 pub(crate) fn not_own(key: &str) -> Result<()> {
     match TOP.contains(&key) {
-        true => Err(invalid(format!("{key} is the format's own key, not a tool key (docs/FORMAT.md §2, §11): give the tool key a name of its own"))),
+        true => Err(invalid(format!("{key:?} is a reserved format key, not a tool key (docs/FORMAT.md §2, §11): choose a distinct tool key name"))),
         false => Ok(()),
     }
 }
@@ -411,9 +416,9 @@ pub fn checked_to_write(text: &[u8]) -> Result<u64> {
 /// What `checked` refuses in a header about to be written, said as what in what it was given to change.
 pub(crate) fn to_write(e: Error) -> Error {
     match e {
-        Error::Breaks { fact, under: Some(key), .. } if !TOP.contains(&key.as_str()) => invalid(format!("the header rowver was about to write breaks docs/FORMAT.md §1: {fact}, in the tool key {key} it was given: change that tool key's data to follow §1")),
-        Error::Breaks { fact, .. } => invalid(format!("the header rowver was about to write breaks docs/FORMAT.md §1: {fact}, in what it was given to write: change that to follow §1")),
-        Error::Tool { fact, key } => invalid(format!("the header rowver was about to write is refused: {fact}: change the tool key {key:?} it was given, as docs/FORMAT.md §11 says")),
+        Error::Breaks { fact, under: Some(key), .. } if !TOP.contains(&key.as_str()) => invalid(format!("new header violates docs/FORMAT.md §1: {fact}, under tool key {key:?}: update that tool key's data to conform to §1")),
+        Error::Breaks { fact, .. } => invalid(format!("new header violates docs/FORMAT.md §1: {fact}: update the header data to conform to §1")),
+        Error::Tool { fact, key } => invalid(format!("new header rejected: {fact}: update tool key {key:?} per docs/FORMAT.md §11")),
         e => e,
     }
 }
@@ -425,21 +430,22 @@ fn checked(text: &[u8]) -> Result<(Value, u64)> {
     Ok((header, end))
 }
 
-/// How a header a tool key breaks is mended, of the file at `path` (FILE when unknown).
+/// How a header error caused by a tool key can be resolved for `path`.
 pub(crate) fn dropping(path: Option<&std::path::Path>) -> String {
     let on = path.map_or_else(
-        || "on the file".to_owned(),
+        || "<file>".to_owned(),
         |path| crate::shell(&path.display().to_string()),
     );
-    format!("the program that wrote it does not follow the format; rvr tool {on} says whether dropping a tool key lets it open")
+    format!(
+        "the writer did not follow the format; inspect or drop the tool key with `rvr tool {on}`"
+    )
 }
 
-/// Every check `checked_header` makes, of a header parsed as `json::strict` parses it; where
-/// the arrays its records lay out end.
+/// Validate a parsed JSON header (`json::strict`) and return the byte offset where arrays end.
 fn checks(header: &Value) -> Result<u64> {
     let root = header
         .as_object()
-        .ok_or_else(|| invalid(format!("the header must be one JSON object: {MEND}")))?;
+        .ok_or_else(|| invalid(format!("header must be a JSON object: {MEND}")))?;
     version(header)?;
     for (key, value) in root {
         let tool = |fact: String| Error::Tool {
@@ -447,13 +453,13 @@ fn checks(header: &Value) -> Result<u64> {
             key: key.clone(),
         };
         match slip(key) {
-            // A slip standing for a key every header has, dropped, leaves a header without it.
-            Some(near) if ["rowver", "data", "made"].contains(&near) && !root.contains_key(near) => return Err(invalid(format!("the top-level key {key:?} is a slip of {near}, one of the format's own keys, and the header has no {near} (docs/FORMAT.md §2, §11): {MEND}"))),
-            Some(near) => return Err(tool(format!("the top-level key {key:?} is a slip of {near}, one of the format's own keys, not a tool key (docs/FORMAT.md §11)"))),
+            // If a misspelled core key were dropped, the file would still lack the required field.
+            Some(near) if ["rowver", "data", "made"].contains(&near) && !root.contains_key(near) => return Err(invalid(format!("top-level key {key:?} looks like a typo for required key {near:?}, which is missing (docs/FORMAT.md §2, §11): {MEND}"))),
+            Some(near) => return Err(tool(format!("top-level key {key:?} looks like a typo for reserved key {near:?}, not a tool key (docs/FORMAT.md §11)"))),
             None => {}
         }
         if !TOP.contains(&key.as_str()) && !tool_name(key) {
-            return Err(tool(format!("the top-level key {key:?} is no field of the format and not a tool key's name (one or more ASCII letters, digits, _, - and ., docs/FORMAT.md §11)")));
+            return Err(tool(format!("top-level key {key:?} is neither a format field nor a valid tool key name (ASCII letters, digits, _, -, .; docs/FORMAT.md §11)")));
         }
         if key != "rowver" && !value.is_object() {
             return Err(match TOP.contains(&key.as_str()) {
@@ -815,7 +821,7 @@ mod tests {
         assert!(read_as_changed(&path, &[&cut])
             .unwrap_err()
             .to_string()
-            .contains("it does not end in the .rvr magic"));
+            .contains("missing trailing .rvr magic bytes"));
         // A first read torn, or cut short, by a change made before the second is never the file's.
         assert_eq!(
             read_as_changed(&path, &[&torn, &fixture]).unwrap(),
@@ -834,7 +840,7 @@ mod tests {
             let said = crate::plain(&path, &read_as_changed(&path, &versions).unwrap_err());
             assert!(
                 said.contains(
-                    "changed while it was read (emptied, or written again): open it again"
+                    "ended unexpectedly (truncated or modified while being read): reopen or re-copy the file"
                 ),
                 "{said}"
             );
@@ -864,7 +870,10 @@ mod tests {
         let said = super::headed(&path, &file, size, &seen)
             .unwrap_err()
             .to_string();
-        assert!(said.contains("is being changed by another program now: wait for it to finish, then open it again"), "{said}");
+        assert!(
+            said.contains("is locked by another writer: wait for it to finish, then reopen it"),
+            "{said}"
+        );
         // The change finished before the reader looked again: the file changed since it was opened.
         std::fs::remove_file(&journal).unwrap();
         drop(held);
@@ -873,7 +882,7 @@ mod tests {
             &super::headed(&path, &file, size, &seen).unwrap_err(),
         );
         assert!(
-            said.contains("changed while it was read (emptied, or written again): open it again"),
+            said.contains("ended unexpectedly (truncated or modified while being read): reopen or re-copy the file"),
             "{said}"
         );
         std::fs::remove_file(&path).unwrap();

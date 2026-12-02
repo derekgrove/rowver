@@ -19,7 +19,7 @@ pt = "first(pair_pt(Muon_pt[good_muon], Muon_eta[good_muon], Muon_phi[good_muon]
 [totals]
 sumw = "1"
 
-# Worked out from what the file holds when it is read.
+# Evaluated on demand from stored columns.
 [derived]
 leading_muon_pt = "greatest(Muon_pt, -1)"
 weight = "if(sample.kind == 'data', 1.0, sample.xsec * 1000 * sample.lumi / sample.sumw)"

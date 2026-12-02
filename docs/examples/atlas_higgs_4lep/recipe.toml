@@ -22,6 +22,6 @@ weight = "if(sample.kind == 'data', 0 * met_et + 1, mcWeight * scale_factors * X
 
 [totals]
 
-# Worked out from the stored leptons when it is read: the four-lepton system's pt, in GeV.
+# Evaluated on demand from the stored leptons: four-lepton system pT in GeV.
 [derived]
 pt4l = "pt(lep_pt, lep_eta, lep_phi) / 1000"

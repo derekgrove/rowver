@@ -45,6 +45,7 @@ from the tutorial below, trimmed: `…` marks what was cut, and checksums are sh
   "rowver": 15,
   "data": {
     "rows": 2248,
+    "chunk_rows": 65536,
     "samples": [
       {"name": "GluGluToHToTauTau", "label": "ggH to tau tau (CMS Open Data 2012)", "rows": 948},
       {"name": "VBF_HToTauTau", "label": "VBF H to tau tau (CMS Open Data 2012)", "rows": 1300}
@@ -107,7 +108,7 @@ from the tutorial below, trimmed: `…` marks what was cut, and checksums are sh
   sample were read (all, the first N, or N at random from a seed), and every input file.
 - **`derived`**, when the recipe has derived columns: each kept as the expression that computes it
   from the file's columns, with the checksums and facts of its values, and no array. A reader
-  works it out when it is asked for.
+  evaluates it on demand.
 - A signed file also has a **`signature`**.
 
 [The format](docs/FORMAT.md) specifies every field.
@@ -192,9 +193,9 @@ branches = ["run", "luminosityBlock", "event", "PV_npvs", "MET_pt", "MET_phi", "
 Each value in quotes is an expression over the event's branches, each named in full. `[define]`
 names the muons and taus that pass their conditions, and the `[keep]` cuts count them. What is
 stored is only what `[columns]` names, so `Muon_pt` holds every muon of each kept event.
-`[totals]` and `[derived]` are empty here: a line under `[totals]` would be a sum over every event
-read, before the cuts, and one under `[derived]` a column kept as its expression, worked out when
-it is read. Every recipe writes all five tables, even empty. The
+`[totals]` and `[derived]` are empty here: a line under `[totals]` sums over every event
+read, before cuts, and one under `[derived]` defines a column evaluated on demand from its
+expression. Every recipe writes all five tables, even when empty. The
 [recipe reference](crates/rvr-recipe/README.md) explains every part, with examples.
 
 **3. Find the inputs.** No event is read yet. This writes `samples.lock`, which pins every file.

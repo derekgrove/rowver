@@ -21,7 +21,7 @@ print(f)  # <rowver.File 'zmumu.rvr': 26649 rows, 4 columns, 2 derived, 3 sample
 print(f.samples)  # ['data', 'DY', 'TT']: names, as every tool calls them
 print(f.labels)  # ['Data, Run 2012 B and C', 'Drell-Yan', 'tt̄']: what a plot shows
 print(f.columns)  # ['nMuon', 'Muon_pt', 'mass', 'pt']: stored
-print(f.derived)  # ['leading_muon_pt', 'weight']: worked out when first read
+print(f.derived)  # ['leading_muon_pt', 'weight']: evaluated lazily on first access
 print(f.keys())  # every name f[...] reads: sample and entry first
 print(len(f))  # 26649 rows, one per kept event
 print(f.recipe)  # the recipe.toml that made the file
@@ -51,7 +51,7 @@ print(ak.sum(ak.num(hard) >= 2), "events with two muons above 30 GeV")
 every_muon = ak.to_numpy(ak.flatten(muon_pt))  # one value per muon, for a histogram
 print(len(every_muon), "muons")
 
-# A derived column reads as any other: this one is greatest(Muon_pt, -1), worked out from Muon_pt.
+# A derived column reads like any other: this one is greatest(Muon_pt, -1), evaluated from Muon_pt.
 assert np.array_equal(f["leading_muon_pt"], ak.to_numpy(ak.max(muon_pt, axis=1)))
 
 # %% Each event's sample, and one sample's rows
@@ -104,7 +104,7 @@ f.to_parquet("zmumu.parquet")  # every column, the list ones as Arrow lists
 # hold those rows, and sample= one sample's rows of several columns:
 tt_mass = f.slice("mass", f.rows_of("TT"))
 tt = f.arrays(["mass", "xsec"], sample="TT")  # xsec, a sample column, as a value per row
-# Closing lets go of the file; arrays already read stay as they are.
+# Closing releases the file handle; arrays already read stay valid in memory.
 f.close()
 with rowver.open(path) as f:
     pt = f["pt"]

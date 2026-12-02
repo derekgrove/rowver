@@ -139,7 +139,10 @@ fn piece<'a>(pieces: &'a dyn Pieces, piece: usize, w: usize) -> Result<Piece<'a>
     let held = pieces.piece(piece)?;
     if let Piece::Lanes(lanes) = &held {
         if lanes.len() != w || lanes.iter().any(|lane| lane.len() != pieces.values(piece)) {
-            return Err(invalid("A piece's lanes do not hold its values"));
+            return Err(invalid(format!(
+                "chunk piece {piece} lane count/length mismatch (expected {w} lanes of {} values)",
+                pieces.values(piece)
+            )));
         }
     }
     Ok(held)
@@ -793,7 +796,12 @@ pub(super) fn sample(rows: &[Rows], out: &mut Out, pool: &Pool) -> Result<Map<St
         )),
     )?;
     for (sample, first, end) in rows {
-        let index = i32::try_from(*sample).map_err(|_| invalid("Too many samples"))?;
+        let index = i32::try_from(*sample).map_err(|_| {
+            invalid(format!(
+                "sample index {sample} exceeds maximum ({})",
+                i32::MAX
+            ))
+        })?;
         array.chunk(index.to_le_bytes().repeat(end - first), None)?;
     }
     array.finish(rows, None)
@@ -813,7 +821,12 @@ pub(super) fn sample_sha256(edges: &[usize], rows: &[Rows]) -> Result<String> {
                 sample += 1;
             }
             let to = edges.get(sample + 1).map_or(*end, |edge| (*edge).min(*end));
-            let index = i32::try_from(sample).map_err(|_| invalid("Too many samples"))?;
+            let index = i32::try_from(sample).map_err(|_| {
+                invalid(format!(
+                    "sample index {sample} exceeds maximum ({})",
+                    i32::MAX
+                ))
+            })?;
             values.extend(index.to_le_bytes().repeat(to - row));
             row = to;
         }
@@ -1029,13 +1042,22 @@ pub(super) fn copied<'e>(
         )));
     };
     if reader.chunks()?.as_slice() != rows {
-        return Err(invalid(format!("{name}: the file it is copied from, {}, is not cut into the same chunks: press again with --full", reader.path().display())));
+        return Err(invalid(format!(
+            "{name}: source file {} uses a different chunk layout; re-press the study from scratch",
+            reader.path().display()
+        )));
     }
     let mut record = held.as_object().cloned().unwrap_or_default();
     record.insert("name".into(), name.into());
     let path = reader.path().display();
-    let unlike: Arc<str> = format!("{name}: its array in {path} does not hold what its record says. Run rvr validate on that file, or press again with --full.").into();
-    let damaged: Arc<str> = format!("{name}: its array in {path} is damaged. Run rvr validate on that file, or press again with --full.").into();
+    let unlike: Arc<str> = format!(
+        "{name}: column array in {path} does not match header metadata; validate the file or re-press from scratch"
+    )
+    .into();
+    let damaged: Arc<str> = format!(
+        "{name}: column array in {path} is corrupt; validate the file or re-press from scratch"
+    )
+    .into();
     let place = format!("data.cols[{from:?}]");
     let mut copying = Copying {
         reader,

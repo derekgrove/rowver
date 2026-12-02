@@ -1,27 +1,28 @@
-# samples.toml: what this study reads. `rvr samples resolve samples.toml` finds every file and
-# writes samples.lock beside this file; commit both. Every key: https://gitlab.cern.ch/dgrove/rowver/-/blob/main/docs/SPEC.md
+# samples.toml: input datasets for this study. Run `rvr samples resolve samples.toml` to locate
+# matching files and write samples.lock; commit both. Specification:
+# https://gitlab.cern.ch/dgrove/rowver/-/blob/main/docs/SPEC.md
 
 format = "rvr-samples"
 version = 1
 
 [places]
-# Short names for long locations, used as {name} inside files = "…".
+# Path aliases expanded as {name} inside `files = "..."`.
 opendata = "root://eospublic.cern.ch//eos/opendata/cms/derived-data/AOD2NanoAODOutreachTool"
-# lpc    = "root://cmseos.fnal.gov//store/user/username/ntuples"                # LPC EOS: needs a grid proxy
+# lpc    = "root://cmseos.fnal.gov//store/user/username/ntuples"                # LPC EOS (requires grid proxy)
 # eos    = "root://eosuser.cern.ch//eos/user/u/username/ntuples"                # CERN EOS
-# laptop = "~/data/ntuples"                                                     # this computer
+# laptop = "~/data/ntuples"                                                     # local disk
 
 [defaults]
-# Every sample has these unless it says otherwise.
+# Applied to every sample unless overridden below.
 tree = "Events"
-# events = 50_000     # read at most this many entries of every sample (rvr press --events overrides it)
+# events = 50_000     # read at most N entries per sample (overridden by `rvr press --events`)
 
 [eras]
-# [eras.UL18]         # a sample that lists eras = ["UL18", …] becomes one sample per era;
-# era = 3             # an era's values become metadata, and {era} is the era's name
+# [eras.UL18]         # expanding `eras = ["UL18", ...]` generates one sample per era, binding
+# era = 3             # era values into metadata and substituting {era} in paths
 
-# Each [[sample]] needs a name (letters, digits, _ and -) and its files = "…". label is what plots
-# show, and metadata = { … } what the .rvr carries of it, which a recipe reads as sample.KEY.
+# Each [[sample]] requires `name` (ASCII letters, digits, _, -) and `files`. `label` is used for
+# plot legends; `metadata = { ... }` values are accessible in recipes via `sample.<KEY>`.
 
 [[sample]]
 name = "GluGluToHToTauTau"
@@ -35,7 +36,7 @@ label = "VBF H to tau tau (CMS Open Data 2012)"
 files = "{opendata}/VBF_HToTauTau.root"
 metadata = { kind = "signal" }
 
-# Skims on EOS, one sample per era, the file named with a pattern (* and ? in the file name):
+# EOS skims across multiple eras using filename globs (* and ?):
 # [[sample]]
 # name = "ST_s-channel"
 # label = "ST s-channel"
@@ -44,7 +45,7 @@ metadata = { kind = "signal" }
 # tree = "KUAnalysis"
 # metadata = { kind = "background" }
 
-# A file on this computer:
+# Local ROOT file:
 # [[sample]]
 # name = "my_skim"
 # files = "{laptop}/my_skim.root"

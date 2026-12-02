@@ -93,6 +93,8 @@ class Pressed(unittest.TestCase):
 
     # SPEC 4.5.1, 7.8.1, 11.3, 11.7; FORMAT 5
     def test_the_file_says_what_it_holds(self):
+        self.assertIsInstance(rowver.__version__, str)
+        self.assertRegex(rowver.__version__, r"^\d+\.\d+\.\d+")
         f = self.file
         self.assertEqual((f.rows, len(f), f.samples), (4, 4, ["flat"]))
         self.assertEqual(f.columns, ["weight", "nJet", "Jet_pt", "isGood", "ht"])
@@ -133,7 +135,7 @@ class Pressed(unittest.TestCase):
         data[at] = ord("0") if data[at] != ord("0") else ord("1")
         changed = self.dir / "changed.rvr"
         changed.write_bytes(data)
-        with self.assertRaisesRegex(rowver.Error, r'derived\.columns\["ht_per_jet"\], worked out here, is not what'):
+        with self.assertRaisesRegex(rowver.Error, r'derived\.columns\["ht_per_jet"\], evaluated here, does not match'):
             rowver.validate(changed)
         changed.unlink()
 
@@ -288,9 +290,9 @@ class Pressed(unittest.TestCase):
             self.file["MET"]
         with self.assertRaisesRegex(rowver.Error, "samples.toml: .*not an .rvr file"):
             rowver.open(self.dir / "samples.toml")
-        with self.assertRaisesRegex(FileNotFoundError, "missing.rvr is not there"):
+        with self.assertRaisesRegex(FileNotFoundError, "missing.rvr not found: check the path"):
             rowver.open(self.dir / "missing.rvr")
-        with self.assertRaisesRegex(rowver.Error, "is a folder, not a file"):
+        with self.assertRaisesRegex(rowver.Error, "is a directory, not a file"):
             rowver.open(self.dir)
         self.assertEqual(rowver.Error.__module__, "rowver")
 
@@ -366,7 +368,7 @@ class Pressed(unittest.TestCase):
         try:
             f = rowver.open(copy)
             rowver.set_tool(copy, "my-tool", {"a": 1})
-            with self.assertRaisesRegex(rowver.Error, "header-changed.rvr changed while it was read \\(emptied, or written again\\): open it again"):
+            with self.assertRaisesRegex(rowver.Error, "header-changed.rvr ended unexpectedly \\(truncated or modified while being read\\): reopen or re-copy the file"):
                 f._file.header_text
         finally:
             copy.unlink()
@@ -381,7 +383,7 @@ class Pressed(unittest.TestCase):
             whole = copy.read_bytes()
             length = int.from_bytes(whole[-12:-8], "little")
             copy.write_bytes(whole[:8] + whole[-12 - length:])
-            with self.assertRaisesRegex(rowver.Error, "cut.rvr changed while it was read \\(emptied, or written again\\): open it again"):
+            with self.assertRaisesRegex(rowver.Error, "cut.rvr ended unexpectedly \\(truncated or modified while being read\\): reopen or re-copy the file"):
                 f["weight"]
         finally:
             copy.unlink()
@@ -401,7 +403,7 @@ class Pressed(unittest.TestCase):
             self.assertEqual((f.empty, self.file.empty, f.rows, f.columns), (True, False, self.file.rows, self.file.columns))
             self.assertIn(", empty>", repr(f))
             for read in [lambda: f["weight"], lambda: f.slice("weight", 0, 2), lambda: f.slice("weight", slice(None, None, 2))]:
-                with self.assertRaisesRegex(rowver.Error, "the file is empty: .*rvr refill"):
+                with self.assertRaisesRegex(rowver.Error, "file is empty .*rvr refill"):
                     read()
             # Asking for no columns gives none, whatever the file.
             self.assertEqual(f.read([]), {})
@@ -503,7 +505,7 @@ class Pressed(unittest.TestCase):
         stamps = (copy.stat().st_mtime_ns, self.dir.stat().st_mtime_ns)
         try:
             # Without one, two keeps it from opening still: neither the file nor its folder is touched.
-            with self.assertRaisesRegex(rowver.Error, "two\\.d\\[0\\].* is nested 65 arrays and objects deep"):
+            with self.assertRaisesRegex(rowver.Error, "two\\.d\\[0\\].* is nested 65 levels deep"):
                 rowver.drop_tool(copy, "one")
             self.assertEqual(copy.read_bytes(), broken)
             self.assertFalse(pathlib.Path(str(copy) + "-journal").exists())
@@ -537,11 +539,11 @@ class Pressed(unittest.TestCase):
             deep = {"d": functools.reduce(lambda inner, _: [inner], range(62), [])}
             for key, value, said in [
                 ("my-tool", [1], "^the value given for the tool key my-tool must be one JSON object"),
-                ("my-tool", {"a": "\ud800"}, "^the value given for the tool key my-tool is not JSON as docs/FORMAT.md §1 reads it"),
-                ("my-tool", deep, "^the value given for the tool key my-tool breaks docs/FORMAT.md §1: .* is nested 65 arrays"),
-                ("my-tool", {"n": {"$serde_json::private::Number": "12"}}, r'breaks docs/FORMAT.md §1: \["my-tool"\]\.n\["\$serde_json::private::Number"\] is a key no header holds'),
-                ("data", {}, "data is the format's own key, not a tool key"),
-                ("my tool", {}, "\"my tool\" is not a tool key's name"),
+                ("my-tool", {"a": "\ud800"}, r"^the value given for tool key my-tool is not valid JSON per docs/FORMAT\.md §1"),
+                ("my-tool", deep, r"^the value given for tool key my-tool violates docs/FORMAT\.md §1: .* is nested 65 levels deep"),
+                ("my-tool", {"n": {"$serde_json::private::Number": "12"}}, r'violates docs/FORMAT\.md §1: \["my-tool"\]\.n\["\$serde_json::private::Number"\] is reserved for JSON numeric representation'),
+                ("data", {}, '"data" is a reserved format key, not a tool key'),
+                ("my tool", {}, '"my tool" is not a valid tool key name'),
             ]:
                 with self.subTest(key=key, value=value), self.assertRaisesRegex(rowver.Error, said):
                     rowver.set_tool(copy, key, value)
@@ -592,7 +594,7 @@ class Pressed(unittest.TestCase):
                             try:
                                 call(copy)
                             except rowver.Error as e:
-                                refused[call] += "another of its threads holds its lock" in str(e)
+                                refused[call] += "already being updated by another thread" in str(e)
                 finally:
                     stop.set()
                     thread.join()
@@ -610,9 +612,9 @@ class Pressed(unittest.TestCase):
         beside = pathlib.Path(str(copy) + "-journal")
         try:
             beside.write_bytes(b"a change cut short")
-            with self.assertRaisesRegex(rowver.Error, "-journal is beside it\\): any rvr command on the file puts it back as it was"):
+            with self.assertRaisesRegex(rowver.Error, r"-journal behind: run any rvr command on the file to roll it back"):
                 rowver.open(copy)
-            with self.assertRaisesRegex(rowver.Error, "was cut short"):
+            with self.assertRaisesRegex(rowver.Error, "incomplete update"):
                 rowver.validate(copy)
             # A writer puts it back first: a journal that does not check out was written before the file was touched.
             rowver.set_tool(copy, "my-tool", {})
@@ -828,7 +830,7 @@ class Trusting(unittest.TestCase):
             path.write_bytes(swapped)
             with rowver.open(path) as f:
                 self.assertNotEqual(f["nlep"].tolist(), before)
-            with self.assertRaisesRegex(rowver.Error, "SHA-256 its chunk table states"):
+            with self.assertRaisesRegex(rowver.Error, "chunk data SHA-256 mismatch against chunk table"):
                 rowver.validate(path)
             damaged = bytearray(whole)
             damaged[start + first - 1] ^= 1

@@ -31,3 +31,10 @@ dist/
 /fuzz/artifacts/
 /fuzz/coverage/
 /fuzz/logs/
+
+# Local GitLab project avatar source & renders
+.avatar/
+
+# Local paper, slides, figures, and benchmark work
+/publication/
+

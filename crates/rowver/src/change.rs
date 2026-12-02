@@ -37,7 +37,7 @@ pub fn unwritable_said(kind: ErrorKind, path: &Path) -> (&'static str, String) {
     match kind {
         ErrorKind::ReadOnlyFilesystem => (
             "lies on a read-only filesystem",
-            "mount it to be written".to_owned(),
+            "mount it writable".to_owned(),
         ),
         _ => ("is read-only", format!("chmod u+w {}", path.display())),
     }
@@ -263,8 +263,8 @@ impl Locked {
             }
         }
         Err(invalid(match busy {
-            true => format!("{} is being changed by another program (it holds the file's lock): wait for it to finish, then try again", path.display()),
-            false => format!("{} was replaced each time it was opened, so another program is writing it: wait for it to finish, then try again", path.display()),
+            true => format!("{} is locked by another process: wait for it to finish, then try again", path.display()),
+            false => format!("{} was replaced concurrently on open, indicating another active writer: wait for it to finish, then try again", path.display()),
         }))
     }
 
@@ -285,7 +285,7 @@ impl Locked {
                 return Ok(());
             };
             let (is, fix) = unwritable_said(kind, &self.path);
-            Err(invalid(format!("{shown} has the journal of a change to it cut short, and {is}, so it cannot be put back: {fix}, then run any rvr command on it.")))
+            Err(invalid(format!("{shown} has an incomplete update journal and {is}, so it cannot be reverted: {fix}, then retry opening or updating the file.")))
         };
         let restored = put_back(&self.file, &self.path, can, false)?;
         Ok(match (restored, &self.lockless) {
@@ -468,9 +468,9 @@ fn claim(token: u64, id: (u64, u64), path: &Path) -> Result<()> {
         drop(held);
         let shown = path.display();
         if thread != here {
-            return Err(invalid(format!("{shown} is being changed by this program already (another of its threads holds its lock, or is waiting for it): wait for that change to finish")));
+            return Err(invalid(format!("{shown} is already being updated by another thread in this process: wait for that update to finish")));
         }
-        let bug = format!("a bug in rowver: {shown} was opened again while this program holds it locked; please report it");
+        let bug = format!("internal error in rowver: {shown} was locked twice by the same thread; please report this issue");
         #[cfg(debug_assertions)]
         panic!("{bug}");
         #[cfg(not(debug_assertions))]
@@ -854,7 +854,7 @@ impl<'a> Change<'a> {
     pub fn pack(&mut self, columns: Vec<(String, Source)>, workers: usize) -> Result<Vec<Value>> {
         let path = &self.locked.path;
         if self.empty {
-            return Err(invalid(format!("{} is empty: columns are added only to a file that holds its arrays (rvr refill gives them back)", path.display())));
+            return Err(invalid(format!("{} is empty: columns can only be added to a file that holds its arrays (run `rvr refill` to restore them)", path.display())));
         }
         // No columns, no arrays: the change writes only a header, and its journal says so.
         if columns.is_empty() {
@@ -883,7 +883,7 @@ impl<'a> Change<'a> {
         )
         .map_err(|e| crate::about(path, e))?;
         if end != self.end && !self.prepared {
-            return Err(invalid(format!("{}: a bug in rowver: columns of no rows would take bytes, and the change is not journaled to write them, so the file is as it was; please report it", path.display())));
+            return Err(invalid(format!("{}: internal error in rowver: zero-row columns unexpectedly wrote bytes without a journal, so the file is unchanged; please report this issue", path.display())));
         }
         self.end = end;
         Ok(records)
@@ -908,11 +908,11 @@ impl<'a> Change<'a> {
         let path = self.locked.path.clone();
         // A header every reader opens, or none: refused, the file put back.
         let shown = path.display();
-        let bytes = opening(header, crate::write::FEWER).map_err(|e| invalid(format!("{shown} is as it was: the header the change would write would not open ({e}), so it was not written")))?;
+        let bytes = opening(header, crate::write::FEWER).map_err(|e| invalid(format!("{shown} is unchanged: the new header cannot be parsed ({e}), so it was not written")))?;
         // Its records lay out exactly the arrays written (an empty file's, what its records did), or
-        // the change is a bug: refused, the file put back.
+        // the change is a bug: refused, the file is reverted.
         let bug = |why: String| {
-            invalid(format!("{}: a bug in rowver: the header it was about to write lays out other arrays than the file holds ({why}), so the file is put back as it was; please report it", path.display()))
+            invalid(format!("{}: internal error in rowver: the new header layout disagrees with written arrays ({why}), so the file has been reverted; please report this issue", path.display()))
         };
         let (end, spans) = crate::rvr::spans(header).map_err(|e| bug(e.to_string()))?;
         match self.empty {
@@ -950,7 +950,7 @@ impl<'a> Change<'a> {
                 // (one that adds arrays is never known finished): put back now, and said.
                 let journaled = journal(&path);
                 // One gone already (a delete NFS retried) is removed.
-                std::fs::remove_file(&journaled).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| invalid(format!("{} is as it was: the change was made, but its journal {} could not be removed ({}), so the change is put back: let files be removed from its folder, then try again", path.display(), journaled.display(), crate::described(&e))))?;
+                std::fs::remove_file(&journaled).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| invalid(format!("{} is unchanged: the update succeeded, but its journal {} could not be removed ({}), so the update has been reverted: make the directory writable, then try again", path.display(), journaled.display(), crate::described(&e))))?;
                 synced(&path);
             }
         }
@@ -1499,7 +1499,7 @@ mod tests {
                 assert!(super::unheld(file, &path)
                     .unwrap_err()
                     .to_string()
-                    .contains("another of its threads holds its lock"));
+                    .contains("already being updated by another thread"));
             }
             let kept = super::held()
                 .iter()
@@ -1588,7 +1588,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         let shown = path.display();
-        assert_eq!(said, format!("{shown} has the journal of a change to it cut short, and lies on a read-only filesystem, so it cannot be put back: mount it to be written, then run any rvr command on it."));
+        assert_eq!(said, format!("{shown} has an incomplete update journal and lies on a read-only filesystem, so it cannot be reverted: mount it writable, then retry opening or updating the file."));
         assert!(Locked::take(&path).is_ok());
         assert_eq!(
             (
@@ -1671,7 +1671,7 @@ mod tests {
         let said = Locked::taken(&path, open, held_once)
             .unwrap_err()
             .to_string();
-        assert_eq!(said, format!("{} was replaced each time it was opened, so another program is writing it: wait for it to finish, then try again", path.display()));
+        assert_eq!(said, format!("{} was replaced concurrently on open, indicating another active writer: wait for it to finish, then try again", path.display()));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&other).unwrap();
     }
@@ -1797,8 +1797,8 @@ mod tests {
         flag("nouappnd");
         let said = made.unwrap_err().to_string();
         assert!(
-            said.contains("is as it was: the change was made, but its journal")
-                && said.contains("so the change is put back"),
+            said.contains("is unchanged: the update succeeded, but its journal")
+                && said.contains("so the update has been reverted"),
             "{said}"
         );
         assert!(left, "the journal could not go");

@@ -248,21 +248,21 @@ fn a_folder_moved_away_or_a_file_or_folder_made_unreadable_mid_press_stops_it_an
             "folder moved",
             |d| std::fs::rename(d.join("b"), d.join("away")).unwrap(),
             |d| std::fs::rename(d.join("away"), d.join("b")).unwrap(),
-            "b/flat_a.root cannot be read: its folder is not there either (a disk not mounted?)",
+            "b/flat_a.root cannot be read: parent directory not found (check mount or path)",
             1,
         ),
         (
             "file unreadable",
             |d| mode(&d.join("b/flat_b.root"), 0o000),
             |d| mode(&d.join("b/flat_b.root"), 0o644),
-            "b/flat_b.root is not yours to read or write",
+            "b/flat_b.root: permission denied",
             2,
         ),
         (
             "folder unreadable",
             |d| mode(&d.join("b"), 0o000),
             |d| mode(&d.join("b"), 0o755),
-            "b/flat_a.root is not yours to read or write",
+            "b/flat_a.root: permission denied",
             1,
         ),
     ];
@@ -416,7 +416,7 @@ fn an_output_folder_that_may_not_be_written_stops_the_press_before_it_reads_or_a
     assert!(!out.join("x.rvr.partial").exists());
 }
 
-const BUSY: &str = "is being changed by another program (it holds the file's lock): wait for it to finish, then try again";
+const BUSY: &str = "is locked by another process: wait for it to finish, then try again";
 
 // SPEC 7.5.2, 8.12
 #[test]

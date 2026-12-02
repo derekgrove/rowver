@@ -90,7 +90,7 @@ fn run(
             // Only a relative path is read from the study folder.
             return Err(match Path::new(missing).is_relative() && !crate::samples::resolve::in_home(missing) {
                 true => format!("{missing}, which the lock names, is not in {}. The lock's relative paths are from the study folder: name it with --study FOLDER.", base.display()),
-                false => format!("{missing}, which the lock names, is not there ({}): put it back where the lock recorded it.", at.display()),
+                false => format!("{missing}, recorded in samples.lock, not found ({}): restore it at that path", at.display()),
             });
         }
     }

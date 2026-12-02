@@ -675,11 +675,13 @@ answers that https in plain HTTP is not asked again: its file is a hole, which n
 Location, as rvr reads only over https.
 
 **7.2.5** Before each run (§4.2.1) of a remote file, every basket of the run that the recipe reads is
-asked for in `multipart/byteranges` requests: at most 256 ranges a request, 6 requests at once,
-ranges within 16 KiB of each other joined. A `206` that answers every range asked in one part (its
-`Content-Range` covering them all, at most twice their bytes and 1 MiB more) is taken as it is. A
-storage that answers such a request with `400` or `416`, or otherwise not as the parts asked, is
-asked one range a request for the rest of that file, ranges within 512 KiB joined up to 32 MiB; how
+asked for in `multipart/byteranges` requests: up to 256 ranges a request, 6 requests at once,
+ranges within 16 KiB of each other joined. A storage that rejects a large batch with `400` or `416`
+steps down to smaller batch limits (64, then 16) before falling back to one range per request. A
+single-part `206` covering every range asked is accepted when its `Content-Range` spans at most
+twice their bytes plus 1 MiB; if wider, that batch falls back to one range per request without
+disabling multipart for later batches. A storage that does not answer `multipart/byteranges` is
+asked one range a request for the rest of that file, ranges within 64 KiB joined up to 32 MiB; how
 the ranges of the request answered so are joined when asked again is the program's own. The lines
 of a `multipart/byteranges` answer's boundaries and part headers may end in CRLF or in LF alone.
 

@@ -29,7 +29,7 @@ fn run(options: &Options) -> Result<(), String> {
                 Ok(samples) if crate::agree::stale(&samples, &lock) => println!("samples.toml has changed since samples.lock was written: these are the files of the lock ({}).", lock.resolved),
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("There is no samples.toml beside samples.lock to read: these are the files of the lock ({}).", lock.resolved),
-                Err(e) => println!("samples.toml beside samples.lock could not be read ({e}): these are the files of the lock ({}).", lock.resolved),
+                Err(e) => println!("samples.toml beside samples.lock could not be read ({}): showing branch list from lock ({}).", rowver::described(&e), lock.resolved),
             }
             let sample = &lock.samples[crate::open::sample_in(&lock, options.value("--sample"))?];
             let list = lock

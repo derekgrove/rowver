@@ -497,7 +497,7 @@ fn base(
             let file = match at.file() {
                 None => {
                     return Err(format!(
-                        "{} is not there: rvr press makes it, and --fill fills its holes",
+                        "{} does not exist yet: run `rvr press` to create it first, then use --fill for holes",
                         place.target.display()
                     ))
                 }
@@ -529,7 +529,7 @@ fn base(
 /// The Plan of a press, or every reason it cannot be made, one a line.
 pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, String> {
     let toolchain = crate::press::toolchain();
-    rowver::rvr::toolchain(&toolchain).map_err(|e| format!("this rvr cannot record what built it, as every file it writes does ({e}): build it again from a git checkout of its repository, or install a released rvr"))?;
+    rowver::rvr::toolchain(&toolchain).map_err(|e| format!("unable to record build provenance ({e}): rebuild from a git checkout or install a released rvr binary"))?;
     let checked = checked(&texts, &asked.choose)?;
     let signer = match asked.sign {
         true => crate::key::secret()?,
@@ -542,7 +542,7 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
     // Checked again on the file locked: another program's file moved there since is not written over.
     if let (Some(locked), At::Unopened(_)) = (&place.locked, &at) {
         let shown = place.target.display();
-        let head = locked.head().map_err(|e| format!("{shown}: its first bytes could not be read ({e}), so rvr press cannot tell it is an .rvr file, and it writes only over one: put right what keeps it from being read, or move it away, then press again"))?;
+        let head = locked.head().map_err(|e| format!("{shown}: failed to read file header ({e}), so rvr press cannot verify it is an .rvr file before overwriting: fix permissions or move the file aside, then re-press"))?;
         an_rvr(&place.target, &head)?;
     }
     let tools = match &at {

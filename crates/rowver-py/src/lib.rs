@@ -121,7 +121,7 @@ impl File {
             .collect()
     }
 
-    /// Whether the file is empty: its header alone, its columns let go by `rvr empty`.
+    /// Whether the file is empty: its header alone, with column data stripped by `rvr empty`.
     #[getter]
     fn empty(&self) -> bool {
         self.reader.empty()
@@ -149,8 +149,8 @@ impl File {
         self.reader.chunk_spans().map_err(|e| self.located(&e))
     }
 
-    /// The columns (or `sample`, `entry`) of these names: every chunk of the stored ones decoded in one pool of
-    /// threads, then the derived ones worked out together; `None` for a name the file holds no column of.
+    /// All rows of the named columns (or `sample`, `entry`): stored chunks are decoded in a thread
+    /// pool and derived columns are evaluated together; `None` for missing column names.
     fn columns<'py>(
         &self,
         py: Python<'py>,
@@ -237,6 +237,7 @@ fn quiet_on_closed_pipe() {
 
 #[pymodule]
 fn _rowver(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("__version__", env!("CARGO_PKG_VERSION"))?;
     module.add_class::<File>()?;
     module.add("Error", module.py().get_type::<Error>())?;
     module.add_function(wrap_pyfunction!(validate, module)?)?;

@@ -4,7 +4,7 @@
 use crate::held::Held;
 use crate::holes::{fault_of, Failed, Fault, Seen};
 use crate::samples::remote::{digest_seen, HttpsFile, Storage, Watch, READING};
-use crate::samples::resolve::{self, adler32_file};
+use crate::samples::resolve::{self, adler32_file_scanned};
 use hep_root::{ByteSource, RootFile, Tree};
 use rowver::rvr::grouped as count;
 use rowver::study::lock::{File, Lock};
@@ -14,6 +14,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Internal byte counters recorded during a press for `RVR_STATS`.
+#[derive(Default)]
+pub(crate) struct IoStats {
+    pub basket: Arc<AtomicU64>,
+    pub wire: Arc<AtomicU64>,
+    pub adler32: Arc<AtomicU64>,
+    pub fallbacks: Arc<AtomicU64>,
+}
 
 /// Where a study's files can be read from: its folder and its storage.
 pub(crate) struct Reach<'a> {
@@ -29,6 +38,8 @@ pub(crate) struct Reach<'a> {
     pub whole: bool,
     /// Where every file counts the bytes it reads (the bars').
     pub read: Arc<AtomicU64>,
+    /// Internal byte and fallback counters for `RVR_STATS`.
+    pub stats: Arc<IoStats>,
 }
 
 /// The branches of one open tree over the entries in hand, read when an expression first names them.
@@ -155,7 +166,7 @@ pub(crate) fn open(
         let folder = path.parent().is_none_or(Path::exists);
         let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound if !folder => Failed::new(Fault::Save, format!(
-                "{at} cannot be read: its folder is not there either (a disk not mounted?)"
+                "{at} cannot be read: parent directory not found (check mount or path)"
             )),
             std::io::ErrorKind::NotFound => Failed::new(Fault::Gone, format!(
                 "{at} no longer exists: put it back and {then} (if it moved, run rvr samples resolve samples.toml again, then {command})."
@@ -168,16 +179,31 @@ pub(crate) fn open(
         // Read whole for its adler32 only when the lock has one to compare with, and a press asks.
         let adler32 = match file.adler32 {
             Some(_) if reach.whole => {
-                let adler32 = adler32_file(&path).map_err(unreadable)?;
-                reach.read.fetch_add(meta.len(), Ordering::Relaxed);
+                let (adler32, scanned) = adler32_file_scanned(&path).map_err(unreadable)?;
+                if scanned {
+                    reach.read.fetch_add(meta.len(), Ordering::Relaxed);
+                    reach.stats.adler32.fetch_add(meta.len(), Ordering::Relaxed);
+                }
                 Some(adler32)
             }
             _ => None,
         };
         changed(file, Some(meta.len()), adler32)?;
-        let local = hep_root::LocalFile::open(&path)
-            .map_err(|e| Failed::new(fault_of(&e, None), format!("{at}: {e}")))?;
-        return opened(file, Box::new(local), None, None, &reach.read);
+        let local = hep_root::LocalFile::open(&path).map_err(|e| {
+            let fault = fault_of(&e, None);
+            match &e {
+                hep_root::Error::Io(io) => Failed::new(fault, rowver::plain_io(at, io)),
+                _ => Failed::new(fault, format!("{at}: {e}")),
+            }
+        })?;
+        return opened(
+            file,
+            Box::new(local),
+            None,
+            None,
+            &reach.read,
+            &reach.stats.basket,
+        );
     }
     let storage = reach.storage.ok_or_else(offline)?;
     let https = read_at;
@@ -196,13 +222,15 @@ pub(crate) fn open(
             )
         });
         let seen = Arc::new(Seen::default());
-        let remote = HttpsFile::reading(storage, at, https, file.bytes);
+        let remote = HttpsFile::reading(storage, at, https, file.bytes)
+            .counting(&reach.stats.wire, &reach.stats.fallbacks);
         let root = opened(
             file,
             Box::new(remote.seeing(&seen)),
             again,
             Some(seen),
             &reach.read,
+            &reach.stats.basket,
         );
         let (bytes, adler32) = digest.join().map_err(|_| {
             Failed::new(
@@ -260,6 +288,7 @@ pub(crate) fn first_readable<'a>(
         watch,
         whole: false,
         read,
+        stats: Default::default(),
     };
     let url = match file.at.contains("://") {
         true => crate::samples::remote::https(&file.at)?,
@@ -270,14 +299,15 @@ pub(crate) fn first_readable<'a>(
         .map_err(|failed| failed.why)
 }
 
-/// Open a checked input and refuse one whose ROOT UUID is not the lock's; `again`, `seen` and
-/// `bytes` as `Held`'s.
+/// Open a checked input and refuse one whose ROOT UUID is not the lock's; `again`, `seen`,
+/// `bytes` and `basket` as `Held`'s.
 pub(crate) fn opened(
     file: &File,
     source: Box<dyn ByteSource>,
     again: Option<(&'static [u64], Arc<Watch>)>,
     seen: Option<Arc<Seen>>,
     bytes: &Arc<AtomicU64>,
+    basket: &Arc<AtomicU64>,
 ) -> Result<RootFile<Held>, Failed> {
     let at = &file.at;
     let source = Held {
@@ -287,14 +317,19 @@ pub(crate) fn opened(
         again,
         seen: seen.clone(),
         bytes: bytes.clone(),
+        basket: basket.clone(),
     };
     let root = RootFile::open(source).map_err(|e| {
         let fault = fault_of(&e, seen.as_deref());
-        match e {
-            hep_root::Error::Remote(_)
-            | hep_root::Error::SourceChanged(_)
-            | hep_root::Error::Io(_) => Failed::new(fault, format!("{at} could not be read: {e}")),
-            e => Failed::new(
+        match &e {
+            hep_root::Error::Io(io) => Failed::new(
+                fault,
+                format!("{at} could not be read: {}", rowver::plain_it(io)),
+            ),
+            hep_root::Error::Remote(_) | hep_root::Error::SourceChanged(_) => {
+                Failed::new(fault, format!("{at} could not be read: {e}"))
+            }
+            _ => Failed::new(
                 fault,
                 format!("{at} is not a ROOT file this reader can open: {e}"),
             ),
