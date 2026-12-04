@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "rowver"
-version = "15.0.2"
+version = "15.0.3"
 dependencies = [
  "ed25519-dalek",
  "libm",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "rowver-py"
-version = "15.0.2"
+version = "15.0.3"
 dependencies = [
  "numpy",
  "pyo3",
@@ -969,7 +969,7 @@ dependencies = [
 
 [[package]]
 name = "rvr"
-version = "15.0.2"
+version = "15.0.3"
 dependencies = [
  "grid-trust",
  "hep-root",
@@ -985,7 +985,7 @@ dependencies = [
 
 [[package]]
 name = "rvr-recipe"
-version = "15.0.2"
+version = "15.0.3"
 dependencies = [
  "hep-columns",
  "libm",
