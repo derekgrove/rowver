@@ -907,6 +907,31 @@ fn mass_preserves_nan_instead_of_clipping_it_to_zero() {
     assert!((masses.number(3) - 4.0).abs() < 1e-12);
 }
 
+/// Spacelike negative masses clamp `E² = p² + m|m|` to 0 (matching `vector` and `coffea`),
+/// while `NaN` masses still propagate `NaN`.
+// RECIPE angles-and-kinematics, functions-exactly
+#[test]
+fn spacelike_negative_mass_clamps_energy_to_zero() {
+    let lists = |values| Array::object(&[1, 1, 1], Values::float(Kind::F8, values)).unwrap();
+    let held = Held(BTreeMap::from([
+        ("pt".to_owned(), lists(vec![0.0, 3.0, 1.0])),
+        ("eta".to_owned(), lists(vec![0.0, 0.0, 0.0])),
+        ("phi".to_owned(), lists(vec![0.0, 0.0, 0.0])),
+        ("m".to_owned(), lists(vec![-3.0, -5.0, f64::NAN])),
+    ]));
+    let (sample, defines) = (BTreeMap::new(), BTreeMap::new());
+    let scope = Scope::new(&held, &sample, &defines);
+    let Array::Event(masses) = scope
+        .evaluate(&parse("mass(pt, eta, phi, m)").unwrap())
+        .unwrap()
+    else {
+        panic!("mass must give one value per event")
+    };
+    assert_eq!(masses.number(0), 0.0);
+    assert!((masses.number(1) - (-3.0)).abs() < 1e-12);
+    assert!(masses.number(2).is_nan());
+}
+
 /// `[totals]` sums an expression over every event read, before the cuts, or over another tree of
 /// each file; only a derived column may use one, as `sample.NAME`.
 // RECIPE the-keys-exactly, the-parts-of-a-recipe; SPEC 4.1.2, 4.1.3, 4.6.2

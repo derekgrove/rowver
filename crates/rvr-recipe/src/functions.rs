@@ -404,9 +404,11 @@ fn float_kind(arrays: &[&Values]) -> Kind {
 pub(crate) fn extreme(array: &Array, otherwise: &Array, greatest: bool) -> Result<Array> {
     let what = if greatest { "greatest" } else { "least" };
     let (offsets, values) = lists(array, what)?;
-    let places = in_own_numbers!(values, |held| hep_columns::lists::extreme_at(
-        offsets, held, greatest
-    ));
+    let places = in_own_numbers!(values, |held| if greatest {
+        hep_columns::reduce::argmax(offsets, held)
+    } else {
+        hep_columns::reduce::argmin(offsets, held)
+    });
     let picks: Vec<Option<usize>> = places
         .iter()
         .zip(offsets.iter())
@@ -548,23 +550,35 @@ pub(crate) fn ranked(
 ) -> Result<Array> {
     let [(offsets, eta), (_, phi), (others, other_eta), (_, other_phi)] =
         two_lists(arguments, what)?;
-    let found = hep_columns::tables::ranked_by_distance(
-        offsets,
-        &eta.numbers(),
-        &phi.numbers(),
-        others,
-        &other_eta.numbers(),
-        &other_phi.numbers(),
-        rank,
-        farthest,
-    );
+    let found = if farthest {
+        hep_columns::tables::ranked_farthest(
+            offsets,
+            &eta.numbers(),
+            &phi.numbers(),
+            others,
+            &other_eta.numbers(),
+            &other_phi.numbers(),
+            rank,
+        )
+    } else {
+        hep_columns::tables::ranked_nearest(
+            offsets,
+            &eta.numbers(),
+            &phi.numbers(),
+            others,
+            &other_eta.numbers(),
+            &other_phi.numbers(),
+            rank,
+        )
+    };
     let values = if position {
-        let picks: Vec<Option<usize>> = found.iter().map(|f| f.map(|(at, _)| at)).collect();
+        let picks: Vec<Option<usize>> = found.values.iter().map(|f| f.map(|m| m.index)).collect();
         let otherwise = Array::Constant(Constant::Whole(-1));
         positions_or(&picks, arguments.get(4).unwrap_or(&otherwise), what)?
     } else {
         let kind = float_kind(&[eta, phi, other_eta, other_phi]);
-        let distances: Vec<Option<f64>> = found.iter().map(|f| f.map(|(_, d)| d)).collect();
+        let distances: Vec<Option<f64>> =
+            found.values.iter().map(|f| f.map(|m| m.delta_r)).collect();
         let otherwise = Array::Constant(Constant::Float(f64::INFINITY));
         floats_or(
             &distances,
@@ -639,7 +653,7 @@ fn run_pairs() -> usize {
 /// The pairs of each event's list as positions into its values; an event whose list would make
 /// more than `MOST_PAIRS` is a data error, and events making more than `RUN_PAIRS` together are
 /// too many to work on at once.
-fn pairs_of(offsets: &[usize], what: &str) -> Result<(hep_columns::Jagged<usize>, Vec<usize>)> {
+fn pairs_of(offsets: &[usize], what: &str) -> Result<hep_columns::Pairs> {
     let made = |members: usize| members * members.saturating_sub(1) / 2;
     if let Some(event) =
         (0..offsets.len() - 1).find(|&e| made(offsets[e + 1] - offsets[e]) > MOST_PAIRS)
@@ -665,10 +679,10 @@ fn pairs_of(offsets: &[usize], what: &str) -> Result<(hep_columns::Jagged<usize>
 pub(crate) fn pair_member(array: &Array, second: bool) -> Result<Array> {
     let what = if second { "pair_second" } else { "pair_first" };
     let (offsets, values) = lists(array, what)?;
-    let (first, other) = pairs_of(offsets, what)?;
-    let positions = if second { &other } else { &first.values };
+    let pairs = pairs_of(offsets, what)?;
+    let positions = if second { &pairs.second } else { &pairs.first };
     Ok(Array::Object {
-        offsets: Arc::new(first.offsets),
+        offsets: Arc::new(pairs.offsets),
         values: values.take(positions),
     })
 }
@@ -680,20 +694,20 @@ pub(crate) fn pair_summed(
     of: fn(Momentum) -> f64,
 ) -> Result<Array> {
     let (offsets, held) = particles(arguments, name)?;
-    let (first, second) = pairs_of(offsets, name)?;
+    let pairs = pairs_of(offsets, name)?;
     let kind = float_kind(&held);
     let numbers: Vec<Vec<f64>> = held.iter().map(|values| values.numbers()).collect();
     let mass = numbers.get(3).map(Vec::as_slice);
     let sums = hep_columns::vectors::pair_sum(
-        &first.values,
-        &second,
+        &pairs.first,
+        &pairs.second,
         &numbers[0],
         &numbers[1],
         &numbers[2],
         mass,
     );
     Ok(Array::Object {
-        offsets: Arc::new(first.offsets),
+        offsets: Arc::new(pairs.offsets),
         values: Values::float(kind, sums.map(|sum| kind.round(of(sum))).collect()),
     })
 }
@@ -709,16 +723,16 @@ pub(crate) fn pair_dr(eta: &Array, phi: &Array) -> Result<Array> {
             "pair_dr needs the eta and phi of one list, member by member",
         ));
     }
-    let (first, second) = pairs_of(offsets, "pair_dr")?;
+    let pairs = pairs_of(offsets, "pair_dr")?;
     let kind = float_kind(&[eta, phi]);
     let (eta, phi) = (eta.numbers(), phi.numbers());
-    let distances = first.values.iter().zip(&second).map(|(a, b)| {
+    let distances = pairs.first.iter().zip(&pairs.second).map(|(a, b)| {
         kind.round(hep_columns::angles::delta_r(
             eta[*a], phi[*a], eta[*b], phi[*b],
         ))
     });
     Ok(Array::Object {
-        offsets: Arc::new(first.offsets),
+        offsets: Arc::new(pairs.offsets),
         values: Values::float(kind, distances.collect()),
     })
 }
@@ -732,9 +746,11 @@ pub(crate) fn extreme_at(array: &Array, otherwise: &Array, greatest: bool) -> Re
         "least_index"
     };
     let (offsets, values) = lists(array, what)?;
-    let picks = in_own_numbers!(values, |held| hep_columns::lists::extreme_at(
-        offsets, held, greatest
-    ));
+    let picks = in_own_numbers!(values, |held| if greatest {
+        hep_columns::reduce::argmax(offsets, held)
+    } else {
+        hep_columns::reduce::argmin(offsets, held)
+    });
     Ok(Array::Event(positions_or(&picks, otherwise, what)?))
 }
 
@@ -743,11 +759,13 @@ pub(crate) fn extreme_at(array: &Array, otherwise: &Array, greatest: bool) -> Re
 pub(crate) fn order(array: &Array, descending: bool, positions: bool) -> Result<Array> {
     let what = if positions { "order" } else { "sorted" };
     let (offsets, values) = lists(array, what)?;
-    let ordered = in_own_numbers!(values, |held| hep_columns::lists::order(
-        offsets, held, descending
-    ));
+    let ordered = in_own_numbers!(values, |held| if descending {
+        hep_columns::lists::argsort_desc(offsets, held)
+    } else {
+        hep_columns::lists::argsort_asc(offsets, held)
+    });
     let values = if positions {
-        let positions = ordered.values.iter().map(|at| *at as i64);
+        let positions = ordered.local_indices.iter().map(|at| *at as i64);
         Values::whole(Kind::I8, positions.collect())
     } else {
         // The positions count from the start of each list; the values are laid end to end.
@@ -755,7 +773,7 @@ pub(crate) fn order(array: &Array, descending: bool, positions: bool) -> Result<
             .windows(2)
             .zip(ordered.offsets.windows(2))
             .flat_map(|(list, own)| {
-                ordered.values[own[0]..own[1]]
+                ordered.local_indices[own[0]..own[1]]
                     .iter()
                     .map(move |at| list[0] + at)
             })
@@ -780,7 +798,7 @@ pub(crate) fn take(array: &Array, positions: &Array, otherwise: &Array) -> Resul
     }
     // A u8 position past the largest i8 is held as a negative number: past the end either way.
     let held = whole_positions(wanted, "take")?;
-    let taken = hep_columns::lists::take(offsets, position_offsets, held);
+    let taken = hep_columns::lists::take_indices(offsets, position_offsets, held);
     Ok(Array::Object {
         offsets: position_offsets.clone(),
         values: filled(values, &taken.values, otherwise, "take")?,

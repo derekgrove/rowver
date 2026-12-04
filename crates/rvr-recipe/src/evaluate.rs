@@ -453,7 +453,12 @@ impl<'a> Scope<'a> {
                     ));
                 }
                 f::bits(&arrays[0], &arrays[1], "shift_right", |v, n, unsigned| {
-                    hep_columns::bits::shift_right(v, n.min(64) as u32, unsigned)
+                    let places = n.min(64) as u32;
+                    if unsigned {
+                        hep_columns::bits::shift_right(v as u64, places) as i64
+                    } else {
+                        hep_columns::bits::shift_right(v, places)
+                    }
                 })?
             }
             "least_index" => f::extreme_at(&arrays[0], &arrays[1], false)?,
