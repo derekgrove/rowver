@@ -416,15 +416,13 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
         .filter(|(i, _)| *i != at)
         .map(|(_, a)| *a)
         .collect();
-    if args[at] == "help" && !rest.is_empty() {
-        if rest.len() == 1 {
-            if let Some(cmd) = COMMANDS
-                .iter()
-                .find(|c| c.name == rest[0] || c.name.starts_with(&format!("{} ", rest[0])))
-            {
-                println!("{}", cmd.usage);
-                return Err(0);
-            }
+    if args[at] == "help" && rest.len() == 1 {
+        if let Some(cmd) = COMMANDS
+            .iter()
+            .find(|c| c.name == rest[0] || c.name.starts_with(&format!("{} ", rest[0])))
+        {
+            println!("{}", cmd.usage);
+            return Err(0);
         }
     }
     let mut name = args[at].to_owned();
@@ -478,8 +476,8 @@ pub mod fuzzing {
 
     /// Read `answer` as rvr reads a server's answer of this content type to a request for `asked` bytes.
     pub fn multipart(content_type: &str, answer: &[u8], asked: u64) {
-        if let Some(boundary) = crate::samples::multipart::boundary(content_type) {
-            let _ = crate::samples::multipart::parts(answer, &boundary, asked);
+        if let Some(boundary) = hep_root::remote::multipart::parse_boundary(content_type) {
+            let _ = hep_root::remote::multipart::parse_parts(answer, &boundary, asked);
         }
     }
 }

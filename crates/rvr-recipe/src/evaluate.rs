@@ -429,15 +429,8 @@ impl<'a> Scope<'a> {
                 let position = name.ends_with("_index");
                 f::ranked(arrays, rank, farthest, position, name)?
             }
-            "delta_phi" => f::formula(&[&arrays[0], &arrays[1]], "delta_phi", |v| {
-                hep_columns::angles::delta_phi(v[0], v[1])
-            })?,
-            "delta_r" => {
-                let parts = [&arrays[0], &arrays[1], &arrays[2], &arrays[3]];
-                f::formula(&parts, "delta_r", |v| {
-                    hep_columns::angles::delta_r(v[0], v[1], v[2], v[3])
-                })?
-            }
+            "delta_phi" => f::delta_phi(&arrays[0], &arrays[1])?,
+            "delta_r" => f::delta_r(&arrays[0], &arrays[1], &arrays[2], &arrays[3])?,
             "clip" => {
                 let floor = f::pairwise(&arrays[0], &arrays[1], true)?;
                 f::pairwise(&floor, &arrays[2], false)?
@@ -479,7 +472,7 @@ impl<'a> Scope<'a> {
             "pair_first" => one(|array| f::pair_member(array, false))?,
             "pair_second" => one(|array| f::pair_member(array, true))?,
             "pair_dr" => f::pair_dr(&arrays[0], &arrays[1])?,
-            "pair_mass" => kinematic(Momentum::mass, true)?,
+            "pair_mass" => f::pair_mass(arrays)?,
             "pair_pt" => kinematic(Momentum::pt, true)?,
             "pair_eta" => kinematic(Momentum::eta, true)?,
             "pair_phi" => kinematic(Momentum::phi, true)?,
@@ -499,7 +492,7 @@ impl<'a> Scope<'a> {
                     };
                 Array::Constant(crate::Constant::Truth(found))
             }
-            "mass" => kinematic(Momentum::mass, false)?,
+            "mass" => f::summed_mass(arrays)?,
             "pt" => kinematic(Momentum::pt, false)?,
             "eta" => kinematic(Momentum::eta, false)?,
             "phi" => kinematic(Momentum::phi, false)?,

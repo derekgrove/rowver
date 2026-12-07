@@ -233,19 +233,34 @@ pub fn branches_named(tree: &hep_root::Tree, wanted: impl Fn(&str) -> bool) -> V
         .zip(tree.walk())
         .filter(|(info, _)| wanted(&info.path) && seen.insert(info.path.clone()))
         .map(|(info, (_, branch))| {
-            let kind = match &info.shape {
+            let kind_and_shape = match &info.shape {
+                Shape::Scalar => Kind::of(branch)
+                    .map(|k| (k, lock::Shape::Flat))
+                    .map_err(|e| e.to_string()),
+                Shape::Fixed(n) => Kind::of(branch)
+                    .map(|k| (k, lock::Shape::Fixed(*n as u64)))
+                    .map_err(|e| e.to_string()),
+                Shape::Jagged { .. } => Kind::of(branch)
+                    .map(|k| (k, lock::Shape::Jagged))
+                    .map_err(|e| e.to_string()),
+                Shape::JaggedFixed { len, .. } => Kind::of(branch)
+                    .map(|k| (k, lock::Shape::JaggedFixed(*len as u64)))
+                    .map_err(|e| e.to_string()),
+                Shape::Vector(kind) => Ok((*kind, lock::Shape::Jagged)),
+                Shape::String => Err("string: strings are not read".into()),
+                Shape::VectorString => Err("vector of strings: strings are not read".into()),
+                Shape::NestedVector { depth, .. } => Err(format!(
+                    "nested vector (depth {depth}): nested vectors are not read"
+                )),
+                Shape::Object { class } => Err(format!("{class}: unsplit objects are not read")),
+                Shape::VectorObject { class } => Err(format!(
+                    "vector<{class}>: vectors of unsplit objects are not read"
+                )),
                 Shape::Unreadable { reason } => Err(reason.clone()),
-                Shape::Vector(kind) => Ok(*kind),
-                _ => Kind::of(branch).map_err(|e| e.to_string()),
+                _ => Err("unsupported ROOT branch layout".into()),
             };
-            let shape = match info.shape {
-                Shape::Scalar => lock::Shape::Flat,
-                Shape::Fixed(n) => lock::Shape::Fixed(n as u64),
-                Shape::JaggedFixed { len, .. } => lock::Shape::JaggedFixed(len as u64),
-                _ => lock::Shape::Jagged,
-            };
-            match kind {
-                Ok(kind) => Branch {
+            match kind_and_shape {
+                Ok((kind, shape)) => Branch {
                     name: info.path,
                     kind: kind_name(kind).into(),
                     shape,
@@ -312,6 +327,7 @@ fn root_identity<S: hep_root::ByteSource>(
         e @ (hep_root::Error::Remote(_) | hep_root::Error::SourceChanged(_) | hep_root::Error::Io(_)) => format!("{shown} could not be read: {e}"),
         e => format!("{shown} is not a ROOT file this reader can open: {e}"),
     })?;
+    file.set_decompression_threads(1);
     let uuid = file.header().uuid_string();
     let found = match listed {
         true => file

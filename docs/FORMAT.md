@@ -671,10 +671,11 @@ else the first of that name, depth first), else by the names from the top down t
 a later branch of a name or path already given is left out. A branch's kind is its one leaf's (a
 branch of more leaves or none cannot be read): `TLeafO` `b1`; `TLeafB`, `TLeafS`, `TLeafI` and
 `TLeafL` `i1`, `i2`, `i4` and `i8`, or `u1`, `u2`, `u4` and `u8` when the leaf is unsigned; `TLeafF`
-`f4`; `TLeafD` `f8`; a `TLeafElement` by its streamer type, less 20 when it is from 21 to 39 (a
-fixed-size array): 1, 2, 3 or 6, and 4 or 16 `i1`, `i2`, `i4` and `i8`; 11, 12, 13 or 15, and 14 or 17
-`u1`, `u2`, `u4` and `u8`; 5, and 9 (a `Double32_t`), `f4`; 8 `f8`; 18 `b1`. No other leaf class
-(`TLeafC`, `TLeafG`, `TLeafF16`, `TLeafD32`, …) or streamer type can be read. A `TBranchElement`
+and `TLeafF16` `f4`; `TLeafD` and `TLeafD32` `f8`; a `TLeafElement` by its streamer type, less 20
+when it is from 21 to 39 (a fixed-size array): 1, 2, 3 or 6, and 4 or 16 `i1`, `i2`, `i4` and `i8`;
+11, 12, 13 or 15, and 14 or 17 `u1`, `u2`, `u4` and `u8`; 5, and 19 (a `Float16_t`), `f4`; 8, and 9
+(a `Double32_t`), `f8`; 18 `b1`. No other leaf class (`TLeafC`, `TLeafG`, …) or streamer type can be
+read. A `TBranchElement`
 that is the top branch of a split `TClonesArray` or STL collection (element type 3 or 4) is `i4`,
 flat: its element count. One that holds a whole object an entry (element type 0 or -1, streamer
 type -1) is read only when its class is `vector<T>` or `std::vector<T>` of a basic `T`, as

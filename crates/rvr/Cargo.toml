@@ -19,9 +19,9 @@ wlcg-doors.workspace = true
 voms-proxy.workspace = true
 grid-trust.workspace = true
 serde_json.workspace = true
-ureq.workspace = true
 toml.workspace = true
-# What grid_trust::tls_error hands back: a handshake to a server that speaks no TLS is told apart.
+
+[dev-dependencies]
 rustls.workspace = true
 
 [build-dependencies]

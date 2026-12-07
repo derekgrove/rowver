@@ -113,11 +113,10 @@ fn init(hours: u32) -> Result<bool, String> {
                     )
                 })?
         }
-        false => String::new(),
+        false => voms_proxy::user::Passphrase::from(String::new()),
     };
-    let user = source.read(&passphrase);
-    voms_proxy::wipe(&mut passphrase.into_bytes());
-    let user = user?;
+    let user = source.read(passphrase.as_str())?;
+    drop(passphrase);
     let seconds = i64::from(hours) * 3600;
     let server = voms_proxy::server::SERVERS
         .iter()

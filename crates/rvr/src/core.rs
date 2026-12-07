@@ -4,7 +4,7 @@
 
 use crate::holes::{passing, Failed, Fault};
 use crate::journal::Staged;
-use crate::open::{connect, IoStats, Reach};
+use crate::open::{connect, decompression_threads, IoStats, Reach};
 use crate::plan::{Base, Input, Plan};
 use crate::samples::remote::{second, Watch, AGAIN, QUIET};
 use crate::samples::some;
@@ -64,6 +64,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
     let display =
         crate::progress::Display::start(bars, resumed.values().map(|t| t.rows as u64).sum(), holed);
     let stats = Arc::new(IoStats::default());
+    let decompression_threads = decompression_threads(plan.workers, files.len());
     let reach = Reach {
         storage: storage.as_ref(),
         offline: &offline,
@@ -72,6 +73,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
         whole: true,
         read: display.counts.bytes.clone(),
         stats: stats.clone(),
+        decompression_threads,
     };
     let shared = Shared {
         recipe: &plan.reader,

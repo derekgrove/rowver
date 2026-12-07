@@ -327,9 +327,9 @@ dependencies = [
 
 [[package]]
 name = "grid-trust"
-version = "0.1.3"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dd34f3018d4b10588adf36c0eed027e815de933738f9316e987bfb8e8afefe7"
+checksum = "cca23a94da3d60a6090027cb99de42c712259eee33d22b6753544d3352ad7e28"
 dependencies = [
  "rustls",
  "rustls-pemfile",
@@ -353,16 +353,21 @@ checksum = "7477b267bb19d2e0c7ac53d7b0d32b9bd1ea0ef2e364ceecbb49ce9f0c013d44"
 
 [[package]]
 name = "hep-root"
-version = "0.4.1"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fae463e3facdf4f86803c9db5df932f48fcb65dea1f9b624a3c0168e9efa8baf"
+checksum = "a266299abf2515b267d171b0c79fd175e5e7ad985be778793054bfcb63872018"
 dependencies = [
  "flate2",
+ "grid-trust",
  "lz4_flex",
+ "rustls",
  "ruzstd",
  "serde_json",
  "sha2 0.10.9",
  "thiserror",
+ "ureq",
+ "voms-proxy",
+ "wlcg-doors",
  "xxhash-rust",
  "xz4rust",
 ]
@@ -858,11 +863,9 @@ dependencies = [
  "grid-trust",
  "hep-root",
  "rowver",
- "rustls",
  "rvr-recipe",
  "serde_json",
  "toml",
- "ureq",
  "voms-proxy",
  "wlcg-doors",
 ]
@@ -1194,9 +1197,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voms-proxy"
-version = "0.1.2"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1cfb5f2dcd6655204c6cc2bda9612eddfca4933873d24ccc1689fba97c73830"
+checksum = "274f802930f7ee84bb1551f5d82819e301fd5e2beba64c0437e8002d812c1b23"
 dependencies = [
  "aes",
  "cbc",
@@ -1210,6 +1213,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -1320,9 +1324,9 @@ dependencies = [
 
 [[package]]
 name = "wlcg-doors"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b2b6100a89d2105f21b3327f19dabbffc7d391fabe52ef7caa9ddb75107399f"
+checksum = "5649b23678ac956eba62fe705f657500769a44ec5c425f382a466b5a1a160149"
 dependencies = [
  "serde",
  "serde_json",

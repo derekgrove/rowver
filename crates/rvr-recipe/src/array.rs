@@ -273,6 +273,14 @@ impl Values {
         (0..self.len()).map(|index| self.number(index)).collect()
     }
 
+    /// Borrow the values as floats when already stored as floats, or convert once otherwise.
+    pub(crate) fn as_floats(&self) -> std::borrow::Cow<'_, [f64]> {
+        match &self.store {
+            Store::Float(held) => std::borrow::Cow::Borrowed(held),
+            Store::Whole(_) => std::borrow::Cow::Owned(self.numbers()),
+        }
+    }
+
     /// The truth values of a `b1` column, or a refusal naming what was asked of it.
     pub(crate) fn truths(&self, what: &str) -> Result<&[i64]> {
         match (&self.store, self.kind) {

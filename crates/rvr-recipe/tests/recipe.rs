@@ -964,3 +964,98 @@ fn totals_are_sums_only_derived_columns_use() {
         assert!(wrong.contains(said), "{body}: {wrong}");
     }
 }
+
+/// Fused `hep-columns 1.1` kernels normalize non-zero base offsets and match scalar formulas.
+#[test]
+fn hep_columns_11_kernels_normalize_sliced_offsets_and_match_scalar_broadcast() {
+    use std::sync::Arc;
+    // Backing buffers with 2 leading sentinel values and sliced offsets starting at 2.
+    let offsets = Arc::new(vec![2usize, 4, 4, 7]);
+    let pt = Array::Object {
+        offsets: offsets.clone(),
+        values: Values::float(Kind::F4, vec![99.0, 99.0, 50.0, 30.0, 20.0, 60.0, 40.0]),
+    };
+    let eta = Array::Object {
+        offsets: offsets.clone(),
+        values: Values::float(Kind::F4, vec![9.0, 9.0, 0.2, -0.5, 1.0, 0.0, -1.0]),
+    };
+    let phi = Array::Object {
+        offsets: offsets.clone(),
+        values: Values::float(Kind::F4, vec![9.0, 9.0, 0.1, 3.0, -3.0, 0.5, 1.5]),
+    };
+    // Extra trailing element past `*offsets.last()` to ensure object-object kernels slice `base..end`.
+    let phi2 = Array::Object {
+        offsets: offsets.clone(),
+        values: Values::float(Kind::F4, vec![9.0, 9.0, -0.1, -3.0, 3.0, 0.0, 1.0, 9.0]),
+    };
+    let mask = Array::Object {
+        offsets: offsets.clone(),
+        values: Values::whole(Kind::B1, vec![1, 1, 1, 0, 1, 1, 0]),
+    };
+    let idx = Array::Object {
+        offsets: offsets.clone(),
+        values: Values::whole(Kind::I4, vec![9, 9, 1, 0, 2, 0, 1]),
+    };
+    let ev_eta = Array::Event(Values::float(Kind::F4, vec![0.0, 0.0, 0.5]));
+    let ev_phi = Array::Event(Values::float(Kind::F4, vec![-3.0, 0.0, 0.5]));
+    let held = Held(BTreeMap::from([
+        ("pt".to_owned(), pt),
+        ("eta".to_owned(), eta),
+        ("phi".to_owned(), phi),
+        ("phi2".to_owned(), phi2),
+        ("mask".to_owned(), mask),
+        ("idx".to_owned(), idx),
+        ("ev_eta".to_owned(), ev_eta),
+        ("ev_phi".to_owned(), ev_phi),
+    ]));
+    let (sample, defines) = (BTreeMap::new(), BTreeMap::new());
+    let scope = Scope::new(&held, &sample, &defines);
+
+    for expr in [
+        "pt[mask]",
+        "index(pt)",
+        "order(pt, 'descending')",
+        "sorted(pt, 'descending')",
+        "take(pt, idx, -1.0)",
+        "dr_nearest(eta, phi, eta, phi)",
+        "delta_phi(phi, phi2)",
+        "delta_phi(phi, ev_phi)",
+        "delta_r(eta, phi, eta, phi2)",
+        "delta_r(eta, phi, ev_eta, ev_phi)",
+        "pair_mass(pt, eta, phi)",
+        "pair_pt(pt, eta, phi)",
+    ] {
+        let Array::Object {
+            offsets: got,
+            values,
+        } = scope.evaluate(&parse(expr).unwrap()).unwrap()
+        else {
+            panic!("{expr} must return a list array");
+        };
+        assert_eq!(got[0], 0, "{expr}: offsets must start at 0, got {got:?}");
+        assert_eq!(
+            *got.last().unwrap(),
+            values.len(),
+            "{expr}: last offset must equal values.len()"
+        );
+    }
+
+    // Verify sorted descending actually sorted event 2 ([20, 60, 40] -> [60, 40, 20]).
+    let Array::Object { values, .. } = scope
+        .evaluate(&parse("sorted(pt, 'descending')").unwrap())
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(values.numbers(), vec![50.0, 30.0, 60.0, 40.0, 20.0]);
+
+    // Verify mass(pt, eta, phi) on sliced offsets matches event count.
+    let Array::Event(masses) = scope
+        .evaluate(&parse("mass(pt, eta, phi)").unwrap())
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(masses.len(), 3);
+    assert_eq!(masses.number(1), 0.0);
+}

@@ -3,7 +3,7 @@
 
 use crate::held::Held;
 use crate::holes::{fault_of, Failed, Fault, Seen};
-use crate::samples::remote::{digest_seen, HttpsFile, Storage, Watch, READING};
+use crate::samples::remote::{HttpsFile, Storage, Watch, READING};
 use crate::samples::resolve::{self, adler32_file_scanned};
 use hep_root::{ByteSource, RootFile, Tree};
 use rowver::rvr::grouped as count;
@@ -40,6 +40,14 @@ pub(crate) struct Reach<'a> {
     pub read: Arc<AtomicU64>,
     /// Internal byte and fallback counters for `RVR_STATS`.
     pub stats: Arc<IoStats>,
+    /// Per-file basket decompression thread budget for `hep-root`.
+    pub decompression_threads: usize,
+}
+
+/// Basket decompression threads per open file so total threads stay within `workers`.
+pub(crate) fn decompression_threads(workers: usize, files: usize) -> usize {
+    let active_files = workers.min(files).max(1);
+    (workers / active_files).max(1)
 }
 
 /// The branches of one open tree over the entries in hand, read when an expression first names them.
@@ -203,6 +211,7 @@ pub(crate) fn open(
             None,
             &reach.read,
             &reach.stats.basket,
+            reach.decompression_threads,
         );
     }
     let storage = reach.storage.ok_or_else(offline)?;
@@ -210,19 +219,10 @@ pub(crate) fn open(
     // The storage's size and adler32 are asked while the file is opened at the size the lock
     // gives; a changed file is reported before anything the opening found.
     std::thread::scope(|scope| {
-        let agent = storage.agent();
-        let digest = scope.spawn(move || {
-            digest_seen(
-                &agent,
-                at,
-                https,
-                storage.waits,
-                storage.proxy.is_some(),
-                &storage.watch,
-            )
-        });
+        let digest = scope.spawn(|| storage.digest_at(at, https));
         let seen = Arc::new(Seen::default());
         let remote = HttpsFile::reading(storage, at, https, file.bytes)
+            .map_err(|why| Failed::new(Fault::Unreachable, why))?
             .counting(&reach.stats.wire, &reach.stats.fallbacks);
         let root = opened(
             file,
@@ -231,6 +231,7 @@ pub(crate) fn open(
             Some(seen),
             &reach.read,
             &reach.stats.basket,
+            reach.decompression_threads,
         );
         let (bytes, adler32) = digest.join().map_err(|_| {
             Failed::new(
@@ -289,6 +290,7 @@ pub(crate) fn first_readable<'a>(
         whole: false,
         read,
         stats: Default::default(),
+        decompression_threads: 1,
     };
     let url = match file.at.contains("://") {
         true => crate::samples::remote::https(&file.at)?,
@@ -308,6 +310,7 @@ pub(crate) fn opened(
     seen: Option<Arc<Seen>>,
     bytes: &Arc<AtomicU64>,
     basket: &Arc<AtomicU64>,
+    decompression_threads: usize,
 ) -> Result<RootFile<Held>, Failed> {
     let at = &file.at;
     let source = Held {
@@ -335,6 +338,7 @@ pub(crate) fn opened(
             ),
         }
     })?;
+    root.set_decompression_threads(decompression_threads.max(1));
     let uuid = root.header().uuid_string();
     if file.uuid != uuid {
         return Err(Failed::new(Fault::Changed, format!("{at} is not the file samples.lock recorded: its ROOT UUID was {}, it is now {uuid}. Run rvr samples resolve samples.toml and review the new lock.", file.uuid)));
@@ -383,12 +387,13 @@ pub(crate) fn connect(files: &[(usize, &File)], watch: &Arc<Watch>) -> (Option<S
     }
     let proxy = crate::samples::proxy();
     proxy.say();
-    match Storage::new(proxy.path.as_deref(), proxy.ca.as_deref()) {
-        Ok(mut storage) => {
-            storage.waits = READING;
-            storage.watch = watch.clone();
-            (Some(storage), String::new())
-        }
+    match Storage::with_watch(
+        proxy.path.as_deref(),
+        proxy.ca.as_deref(),
+        READING,
+        watch.clone(),
+    ) {
+        Ok(storage) => (Some(storage), String::new()),
         Err(why) => (None, why),
     }
 }
@@ -416,5 +421,16 @@ mod tests {
         assert!(changed(&file(Some("0a1b2c3d")), Some(11), Some("0a1b2c3d".into())).is_err());
         // A storage that gives no size is not taken to say 0 bytes.
         assert!(changed(&file(Some("0a1b2c3d")), None, Some("0a1b2c3d".into())).is_ok());
+    }
+
+    #[test]
+    fn decompression_threads_respects_worker_budget() {
+        assert_eq!(decompression_threads(1, 1), 1);
+        assert_eq!(decompression_threads(1, 100), 1);
+        assert_eq!(decompression_threads(8, 100), 1);
+        assert_eq!(decompression_threads(8, 1), 8);
+        assert_eq!(decompression_threads(8, 2), 4);
+        assert_eq!(decompression_threads(8, 3), 2);
+        assert_eq!(decompression_threads(8, 0), 8);
     }
 }
