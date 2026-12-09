@@ -621,7 +621,7 @@ presses as HTCondor batch jobs on a disk with room for both the spool and output
 
 ```sh
 mkdir -p ~/bin && cd ~/bin
-curl -sL https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.1.0/rvr-15.1.0-x86_64-linux.tar.gz | tar xz
+curl -sL https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.1.1/rvr-15.1.1-x86_64-linux.tar.gz | tar xz
 ~/bin/rvr proxy init                 # reads ~/.globus there, as on a laptop
 cd ~/nobackup/zmumu                  # the study folder, copied there
 ~/bin/rvr press --events 100000 --workers 4   # quick login-node check; use HTCondor for --events all
