@@ -282,7 +282,7 @@ later key replacing an earlier one.
 
 An `https://` or `davs://` entry holding a query (a `?` followed later by `=`) is refused: rvr
 names a storage file by its path, and storage access goes by the grid proxy. The WLCG door list is
-the snapshot of the WLCG registry in the `wlcg-doors` crate rvr is built with (0.1.2, taken
+the snapshot of the WLCG registry in the `wlcg-doors` crate rvr is built with (0.1.3, taken
 2026-10-07: its `doors.json`), which a refusal of a host not on it dates; another program reads
 `root://` through the same list (a door the list names twice, the first it names).
 

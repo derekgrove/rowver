@@ -19,11 +19,11 @@ rowver = { path = "crates/rowver", version = "15.1.0" }
 rvr-recipe = { path = "crates/rvr-recipe", version = "15.1.0" }
 rvr = { path = "crates/rvr", version = "15.1.0" }
 # The shared HEP crates, from crates.io (each in its own repository, gitlab.cern.ch/dgrove/<crate>).
-hep-columns = "1.1"
-hep-root = { version = "0.7.1", features = ["remote"] }
+hep-columns = "3.0"
+hep-root = { version = "0.8", features = ["remote"] }
 grid-trust = "0.1.4"
 voms-proxy = "0.2.1"
-wlcg-doors = "0.1.2"
+wlcg-doors = "0.1.3"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,7 +31,7 @@ sha2 = "0.11"
 # Arrays are zstd frames, written and read by the reference library (C, built in).
 zstd = { version = "0.14", default-features = false }
 # A second zstd, pure Rust, the tests write frames with (the version hep-root reads ROOT baskets with).
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 # Signed files.
 ed25519-dalek = "3"
 toml = { version = "0.8", features = ["preserve_order"] }

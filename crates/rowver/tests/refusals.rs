@@ -697,7 +697,7 @@ fn opening() -> Vec<Row> {
             let values: Vec<u8> = [20_f32, 0., 40., 30., 10.].iter().flat_map(|v| v.to_le_bytes()).collect();
             a[3] = laid(&[chunk(&values, 4)]);
             h["data"]["cols"][1]["sha256"] = joined(&[Sha256::digest(&values).as_slice()]).into();
-        }), "data.cols[\"MET\"].size is 136, and its 2 chunks take at least 232 bytes"),
+        }), "data.cols[\"MET\"].size is 128, and its 2 chunks take at least 232 bytes"),
         ("§1", "the header's length within the file", Bytes(|b| { let n = b.len(); b[n - 12..n - 8].copy_from_slice(&u32::MAX.to_le_bytes()) }), "exceeds available file size"),
         ("§1", "the file ends in the magic", Bytes(|b| { let n = b.len(); b[n - 1] ^= 1 }), "missing trailing .rvr magic bytes: the file or an in-place update was truncated"),
         ("§1", "the file ends in the magic: nothing after it", Bytes(|b| b.push(0)), "missing trailing .rvr magic bytes"),

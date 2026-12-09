@@ -347,25 +347,25 @@ checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 
 [[package]]
 name = "hep-columns"
-version = "1.1.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7477b267bb19d2e0c7ac53d7b0d32b9bd1ea0ef2e364ceecbb49ce9f0c013d44"
+checksum = "3a0c3d0c833753d322dbf2ff9174e581a5b6f5fd39e38cf3a9dac577111ae5d3"
 
 [[package]]
 name = "hep-root"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a266299abf2515b267d171b0c79fd175e5e7ad985be778793054bfcb63872018"
+checksum = "2916c1b5dc9d51b911a90e2cea4f633f1584ba8b9bb6148b224ad93d33666c77"
 dependencies = [
  "flate2",
  "grid-trust",
  "lz4_flex",
  "rustls",
  "ruzstd",
- "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "ureq",
+ "url",
  "voms-proxy",
  "wlcg-doors",
  "xxhash-rust",
@@ -849,9 +849,9 @@ dependencies = [
 
 [[package]]
 name = "ruzstd"
-version = "0.8.3"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
 dependencies = [
  "twox-hash",
 ]
@@ -1324,9 +1324,9 @@ dependencies = [
 
 [[package]]
 name = "wlcg-doors"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5649b23678ac956eba62fe705f657500769a44ec5c425f382a466b5a1a160149"
+checksum = "a40f6ee40a3fa5663fa1cece3eb71b6fc2f697a3a851ecbcb07bfd8493744ec2"
 dependencies = [
  "serde",
  "serde_json",

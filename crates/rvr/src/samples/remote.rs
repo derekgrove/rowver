@@ -856,6 +856,7 @@ impl Storage {
         });
 
         let mut options = RemoteOptions::new()
+            .with_max_ranges_per_request(256)
             .with_retry_delays(Vec::new())
             .with_observer(observer);
         options = match proxy {
