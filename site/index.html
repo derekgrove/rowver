@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RowVer — Columnar HEP Container &amp; Presser (v15.1.1)</title>
+  <meta name="description" content="RowVer turns ROOT ntuples into one compact, self-describing, checksummed .rvr file you can read in milliseconds from Python or Rust." />
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Newsreader:ital,opsz,wght@0,6..72,400..600;1,6..72,400..600&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="./src/style.css" />
+</head>
+<body>
+  <!-- Far-left Subtle Section Index Rail (8 down to 1) -->
+  <nav class="rank-rail" aria-label="Page sections">
+    <a href="#rank-8" class="is-active" title="Overview &amp; Live .rvr Demo">8</a>
+    <a href="#rank-7" title="Why .rvr">7</a>
+    <a href="#rank-6" title="Inside a .rvr file">6</a>
+    <a href="#rank-5" title="Five-minute tutorial">5</a>
+    <a href="#rank-4" title="Benchmarks">4</a>
+    <a href="#rank-3" title="Capabilities">3</a>
+    <a href="#rank-2" title="Install &amp; CLI">2</a>
+    <a href="#rank-1" title="Links &amp; Colophon">1</a>
+  </nav>
+
+  <!-- Broadsheet Masthead -->
+  <header class="masthead">
+    <div class="wrap">
+      <div class="masthead-bar">
+        <a class="masthead-brand" href="#rank-8">
+          <img class="brand-mark" src="./assets/rowver-mark.svg" alt="RowVer emblem" width="28" height="28" />
+          <span class="brand-word">RowVer</span>
+          <span class="brand-issue">v15.1.1</span>
+        </a>
+
+        <div class="masthead-colophon">Columnar container for high-energy physics · Format 15 · MIT</div>
+
+        <nav class="masthead-nav" aria-label="Primary navigation">
+          <a href="#rank-6">Format</a>
+          <a href="#rank-5">Tutorial</a>
+          <a href="#rank-4">Benchmarks</a>
+          <a href="#rank-2">Install</a>
+          <a href="https://gitlab.cern.ch/dgrove/rowver" target="_blank" rel="noopener">GitLab ↗</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <!-- Rank 8 · Hero Spread + Architectural .rvr Diagram + Collapsible Live Demo -->
+    <section class="hero-spread" id="rank-8">
+      <div class="wrap">
+        <div class="hero-grid">
+          <div class="hero-editorial">
+            <div class="hero-meta-row">
+              <span class="catalogue-stamp">RowVer 15 · MIT</span>
+              <span class="hero-dateline">PYTHON 3.11+ · RUST · LINUX &amp; MACOS</span>
+            </div>
+
+            <h1>
+              Read ROOT <em>once.</em><br />
+              Analyse in <em>milliseconds.</em>
+            </h1>
+
+            <p class="hero-prose">
+              RowVer turns distributed ROOT ntuples into one compact, self-describing <code>.rvr</code> file: the events your selection keeps, the columns you store, and the exact recipe and input lock that made it. Open one file on your laptop and read columns as NumPy or Awkward arrays — no file loop, no batch queue.
+            </p>
+
+            <div class="install-ledger">
+              <code><span class="prompt">$</span>pip install "rowver[all]"</code>
+              <button type="button" class="stamp-copy" data-copy='pip install "rowver[all]"'>
+                <span class="copy-label">Copy</span>
+              </button>
+            </div>
+
+            <div class="editorial-links">
+              <a class="editorial-link" href="#rank-5">Five-minute tutorial ↓</a>
+              <a class="editorial-link is-quiet" href="#rank-2">Binaries &amp; lxplus ↓</a>
+              <a class="editorial-link is-quiet" href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/docs/SPEC.md" target="_blank" rel="noopener">Specification ↗</a>
+            </div>
+          </div>
+
+          <!-- Clean Architectural .rvr File Cross-Section Diagram (0 extra bytes) -->
+          <figure class="hero-diagram-col" style="margin:0;">
+            <div class="rvr-plate-static">
+              <div class="rvr-plate-head">
+                <span>study.rvr</span>
+                <span>Format 15 · 5-part layout</span>
+              </div>
+              <svg class="rvr-anatomy-svg" viewBox="0 0 420 296" role="img" aria-label="Cross-section of a .rvr file showing opening magic, flat and jagged byte-shuffled zstd columns, trailing JSON header, length, and closing magic">
+                <!-- Opening magic -->
+                <rect x="14" y="12" width="392" height="24" rx="2" fill="#0d2219" stroke="rgba(217,180,111,0.42)" />
+                <text x="24" y="27" fill="#d9b46f" font-family="IBM Plex Mono, monospace" font-size="10">magic · 8 B</text>
+                <text x="396" y="27" fill="rgba(246,241,231,0.68)" font-family="IBM Plex Mono, monospace" font-size="9.5" text-anchor="end">89 52 56 52 0D 0A 1A 0A</text>
+
+                <!-- Columnar Arrays Container -->
+                <rect x="14" y="44" width="392" height="148" rx="2" fill="rgba(8,22,16,0.52)" stroke="rgba(217,180,111,0.28)" />
+                <text x="24" y="61" fill="rgba(217,180,111,0.8)" font-family="IBM Plex Mono, monospace" font-size="9" letter-spacing="0.06em">COMPRESSED COLUMNAR ARRAYS (BYTE-SHUFFLED ZSTD)</text>
+
+                <!-- Flat row: sample / entry -->
+                <text x="24" y="84" fill="#b8cbbd" font-family="IBM Plex Mono, monospace" font-size="9.5">sample, entry</text>
+                <g fill="#5ea886">
+                  <rect x="122" y="73" width="22" height="14" rx="2" opacity="0.55" />
+                  <rect x="149" y="73" width="22" height="14" rx="2" opacity="0.68" />
+                  <rect x="176" y="73" width="22" height="14" rx="2" opacity="0.82" />
+                  <rect x="203" y="73" width="22" height="14" rx="2" opacity="0.95" />
+                </g>
+                <text x="396" y="84" fill="rgba(184,203,189,0.7)" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="end">i4 / i8</text>
+
+                <!-- Flat row: MET_pt / mass -->
+                <text x="24" y="110" fill="#f4efe4" font-family="IBM Plex Mono, monospace" font-size="9.5">mass, MET_pt</text>
+                <g fill="#88c9a8">
+                  <rect x="122" y="99" width="22" height="14" rx="2" opacity="0.55" />
+                  <rect x="149" y="99" width="22" height="14" rx="2" opacity="0.66" />
+                  <rect x="176" y="99" width="22" height="14" rx="2" opacity="0.77" />
+                  <rect x="203" y="99" width="22" height="14" rx="2" opacity="0.88" />
+                  <rect x="230" y="99" width="22" height="14" rx="2" opacity="0.95" />
+                  <rect x="257" y="99" width="22" height="14" rx="2" fill="#f4efe4" opacity="0.9" />
+                </g>
+                <text x="396" y="110" fill="rgba(184,203,189,0.7)" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="end">flat f4</text>
+
+                <!-- Jagged row: Muon_pt / Jet_pt -->
+                <text x="24" y="136" fill="#d9b46f" font-family="IBM Plex Mono, monospace" font-size="9.5">Muon_pt, Jet</text>
+                <g fill="#d9b46f">
+                  <rect x="122" y="125" width="46" height="14" rx="2" opacity="0.72" />
+                  <rect x="174" y="125" width="7" height="14" rx="2" opacity="0.95" />
+                  <rect x="187" y="125" width="22" height="14" rx="2" opacity="0.84" />
+                  <rect x="215" y="125" width="66" height="14" rx="2" opacity="0.95" />
+                  <rect x="287" y="125" width="38" height="14" rx="2" fill="#f4efe4" opacity="0.88" />
+                </g>
+                <text x="396" y="136" fill="rgba(217,180,111,0.8)" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="end">jagged</text>
+
+                <!-- Derived row: 0 B expression -->
+                <text x="24" y="162" fill="#a8d8bd" font-family="IBM Plex Mono, monospace" font-size="9.5">[derived]</text>
+                <rect x="122" y="151" width="222" height="14" rx="2" fill="none" stroke="#a8d8bd" stroke-dasharray="4 3" opacity="0.75" />
+                <text x="130" y="161" fill="#a8d8bd" font-family="IBM Plex Mono, monospace" font-size="8.5">expr evaluated on read · 0 B stored</text>
+                <text x="396" y="162" fill="rgba(168,216,189,0.8)" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="end">libm</text>
+
+                <!-- Chunk alignment rule -->
+                <line x1="24" y1="181" x2="396" y2="181" stroke="rgba(217,180,111,0.2)" stroke-dasharray="2 3" />
+
+                <!-- Trailing JSON Header -->
+                <rect x="14" y="200" width="392" height="52" rx="2" fill="#10291e" stroke="rgba(217,180,111,0.52)" />
+                <text x="24" y="218" fill="#d9b46f" font-family="IBM Plex Mono, monospace" font-size="10">JSON header · L bytes (plain UTF-8)</text>
+                <text x="24" y="238" fill="#f4efe4" font-family="IBM Plex Mono, monospace" font-size="9.5">{ "data": offsets+sha256, "made": recipe+lock, "&lt;tool&gt;" }</text>
+
+                <!-- Length + Closing Magic -->
+                <rect x="14" y="260" width="144" height="24" rx="2" fill="#0d2219" stroke="rgba(217,180,111,0.38)" />
+                <text x="24" y="275" fill="#b8cbbd" font-family="IBM Plex Mono, monospace" font-size="9.5">length L · u32 LE</text>
+                <rect x="164" y="260" width="242" height="24" rx="2" fill="#0d2219" stroke="rgba(217,180,111,0.42)" />
+                <text x="174" y="275" fill="#d9b46f" font-family="IBM Plex Mono, monospace" font-size="9.5">magic · 8 B</text>
+                <text x="396" y="275" fill="rgba(246,241,231,0.68)" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="end">O(1) tail seek</text>
+              </svg>
+            </div>
+            <figcaption class="plate-caption">
+              <strong>One study, one file.</strong> Every column compresses independently in sample-aligned chunks; the plain JSON tail embeds <code>recipe.toml</code>, <code>samples.toml</code>, <code>samples.lock</code>, and SHA-256 digests.
+            </figcaption>
+          </figure>
+        </div>
+
+        <!-- Collapsible Live In-Browser .rvr Demo Drawer (Hidden Until Expanded) -->
+        <div class="demo-drawer" id="demo-drawer">
+          <button type="button" class="demo-toggle-bar" id="demo-toggle-bar" aria-expanded="false" aria-controls="demo-drawer-panel">
+            <span class="demo-toggle-left">
+              <span class="demo-chevron" aria-hidden="true">▸</span>
+              <span class="demo-toggle-kicker">Live browser demo</span>
+              <span class="demo-toggle-text">
+                Open <code>dimuon.rvr</code> (10.4 MB · <strong>1,006,998 CMS dimuon events</strong>) in your browser — plot resonances and toggle OS/SS or kinematic cuts
+              </span>
+            </span>
+            <span class="demo-toggle-cta" data-role="toggle-label">Open live demo →</span>
+          </button>
+
+          <div class="demo-drawer-panel" id="demo-drawer-panel" hidden>
+            <div class="plate-frame plate-frame-wide" id="plate-frame"></div>
+            <p class="plate-caption" style="margin-top:10px;">
+              <strong>Running locally in your browser on a real <code>.rvr</code> file.</strong> <code>dimuon.rvr</code> holds <strong>1,006,998 real CMS 2012 dimuon events</strong> in 10.4 MB (pressed from a 2.2 GB ROOT file). Everything runs client-side on the columns you touch — toggle opposite-sign vs. same-sign pairs, switch between Log and Linear Y, sweep <code>lead_pt</code> or <code>max |η|</code>, or download the file and run <code>rvr validate</code> yourself.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Rank 7 · Why .rvr (Merge Instead of Split) -->
+    <section class="band" id="rank-7">
+      <div class="wrap">
+        <div class="rank-kicker" data-rank="7">Why .rvr</div>
+        <h2>Merge instead of <em>split.</em></h2>
+
+        <div class="tufte-grid">
+          <div class="tufte-main">
+            <p class="lead-drop">
+              Most of the wall time of a HEP analysis goes into opening and reading <code>.root</code> files. Splitting datasets into more batch chunks spreads that cost across workers, yet every new binning, cut, or plot still opens, decompresses, and closes the same files again.
+            </p>
+            <p>
+              RowVer sits as a Layer-2 columnar container on top of your existing NanoAODs or group skims. Describe your study in two small TOML files — <code>samples.toml</code> and <code>recipe.toml</code> — and <code>rvr press</code> reads only the branches you use once, merging dozens of samples into one local <code>.rvr</code> file.<sup class="fn-ref">[2]</sup>
+            </p>
+
+            <!-- Proportional Consolidation Graphic -->
+            <div class="shrink-figure">
+              <div class="shrink-head">
+                <span><strong>50 Run 3 MC samples on Fermilab LPC EOS</strong> · <code>.root</code> vs. pressed <code>.rvr</code></span>
+                <span>583× smaller on disk</span>
+              </div>
+              <div class="shrink-row">
+                <div class="shrink-label">
+                  <span>Layer 1 · 50 distributed <code>.root</code> files</span>
+                  <code>34.30 GB · 10–18 s open</code>
+                </div>
+                <div class="shrink-track"><div class="shrink-bar-root"></div></div>
+              </div>
+              <div class="shrink-row">
+                <div class="shrink-label">
+                  <span>Layer 2 · 1 consolidated <code>.rvr</code> file (32 stored + 2 derived cols)</span>
+                  <code>58.86 MB · 3.40 ms open</code>
+                </div>
+                <div class="shrink-track">
+                  <div class="shrink-bar-rvr"></div>
+                  <span class="shrink-callout">0.17% of input size · single-sample slice in 11.3 ms</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Ruled Measured Summary Table -->
+            <table class="ledger-table" aria-label="Measured RowVer performance summary">
+              <thead>
+                <tr>
+                  <th>Measured</th>
+                  <th>What it is</th>
+                  <th>Workload &amp; baseline</th>
+                </tr>
+              </thead>
+              <tbody id="ledger-body"></tbody>
+            </table>
+          </div>
+
+          <aside class="tufte-margin" aria-label="Measurement footnotes">
+            <div class="margin-note">
+              <strong>[1]</strong> Warm median of 10 runs on Apple M5 NVMe (8 threads) at commit <code>9f4d1dc</code>, with exact cross-format physics checksums checked against <code>uproot</code>, Parquet, and Arrow IPC.
+            </div>
+            <div class="margin-note">
+              <strong>[2]</strong> Every row keeps its <code>sample</code> index and source-tree <code>entry</code> number, so adding a column later reads only the new branch for already-kept events (137.8 ms vs. 1.62 s full press).
+            </div>
+            <div class="margin-note">
+              <strong>[3]</strong> Over <code>davs://</code> WebDAV, <code>rvr</code> batches ROOT basket reads into HTTP <code>multipart/byteranges</code> (zero fallbacks across a 184.8 GB Run 2 study).
+            </div>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- Rank 6 · Inside a .rvr file -->
+    <section class="band band-baize" id="rank-6">
+      <div class="wrap">
+        <div class="rank-kicker" data-rank="6">Format 15</div>
+        <h2>Inside a <em>.rvr</em> file.</h2>
+        <p class="band-intro">
+          A <code>.rvr</code> file is five parts laid end to end. Because the plain UTF-8 JSON header comes last, opening a file takes one 12-byte tail read, and adding columns, derived expressions, or tool keys updates the file in place without copying existing arrays.
+        </p>
+
+        <div id="format-explorer"></div>
+      </div>
+    </section>
+
+    <!-- Rank 5 · Five-Minute Tutorial -->
+    <section class="band" id="rank-5">
+      <div class="wrap">
+        <div class="rank-kicker" data-rank="5">Five-minute tutorial</div>
+        <h2>From nothing to a <em>verified</em> file.</h2>
+        <p style="margin:0 0 32px; color:var(--ink-2); max-width:56ch;">
+          Uses two public CMS Open Data Higgs→ττ samples, so no grid proxy is required. Every output below is from a real run.
+        </p>
+
+        <div class="scoresheet-layout" id="workflow-stepper"></div>
+      </div>
+    </section>
+
+    <!-- Rank 4 · Benchmarks & Candid Scope Boundaries -->
+    <section class="band" id="rank-4">
+      <div class="wrap">
+        <div class="rank-kicker" data-rank="4">Benchmarks</div>
+        <h2>Measured against <em>uproot,</em> Parquet, Arrow, and C++ ROOT.</h2>
+
+        <div class="bench-asymmetric">
+          <div class="bench-plate" id="benchmarks-widget"></div>
+
+          <aside class="scope-note">
+            <h3>Where <code>.rvr</code> is <em>not</em> the right tool</h3>
+            <p>
+              RowVer is built for iterative post-skim analysis — not to replace experiment-wide Tier-0 storage or single-pass streaming.
+            </p>
+            <ul class="scope-list">
+              <li><strong>One-off full-width scans (k = 1):</strong> Pressing and reading once (5.13 s) is slower than streaming straight with <code>uproot</code> (3.29 s). Speedups start on iteration 2.</li>
+              <li><strong>Multi-TB unskimmed archives:</strong> Datasets larger than workstation NVMe stay in Layer-1 <code>.root</code> or <code>RNTuple</code> on EOS / dCache.</li>
+              <li><strong>Changing <code>[keep]</code> cuts:</strong> Adding stored columns (138 ms) or derived columns (33 ms) is incremental; changing event selection cuts requires re-pressing from Layer 1.</li>
+              <li><strong>Object kinematic shifts (JEC/JER):</strong> Weight systematics fit naturally (100 cols / 325 histograms in 181 ms); object shifts across cut edges need a looser union pre-selection.</li>
+            </ul>
+          </aside>
+        </div>
+      </div>
+    </section>
+
+    <!-- Rank 3 · Capabilities -->
+    <section class="band" id="rank-3">
+      <div class="wrap">
+        <div class="rank-kicker" data-rank="3">Capabilities</div>
+        <h2>What a <em>.rvr</em> file gives you.</h2>
+        <div class="roman-index" id="roman-index"></div>
+      </div>
+    </section>
+
+    <!-- Rank 2 · Installation & CLI Reference -->
+    <section class="band" id="rank-2">
+      <div class="wrap">
+        <div class="rank-kicker" data-rank="2">Install</div>
+        <h2>Install on <em>macOS, Linux, lxplus, or the LPC.</em></h2>
+
+        <div class="install-asymmetric">
+          <div id="install-matrix"></div>
+
+          <aside class="pocket-card" aria-label="rvr command reference">
+            <div class="pocket-card-head">
+              <h3><code>rvr</code> Command Reference</h3>
+              <span>v15.1.1</span>
+            </div>
+            <div class="cli-list" id="cli-list"></div>
+          </aside>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Rank 1 · Colophon Footer -->
+  <footer class="colophon" id="rank-1">
+    <div class="wrap">
+      <div class="colophon-rule" aria-hidden="true"></div>
+      <div class="colophon-top">
+        <div class="colophon-id">
+          <a class="masthead-brand" href="#rank-8">
+            <img class="brand-mark" src="./assets/rowver-mark.svg" alt="RowVer emblem" width="26" height="26" />
+            <span class="brand-word">RowVer</span>
+            <span class="brand-issue">v15.1.1</span>
+          </a>
+          <p>
+            Self-describing columnar format (<code>.rvr</code> v15), Rust presser CLI, and Python/Rust readers. Consumer-agnostic and MIT licensed.
+          </p>
+        </div>
+
+        <div class="colophon-links">
+          <div class="colophon-group">
+            <h4>Documentation</h4>
+            <ul>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/docs/INTRO.md" target="_blank" rel="noopener">Introduction</a></li>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/docs/SETUP.md" target="_blank" rel="noopener">Setup &amp; Grid Proxy</a></li>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/docs/examples/README.md" target="_blank" rel="noopener">Worked Examples</a></li>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/crates/rvr-recipe/README.md" target="_blank" rel="noopener">Recipe Language</a></li>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/docs/FORMAT.md" target="_blank" rel="noopener">Format Spec</a></li>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/blob/v15.1.1/docs/SPEC.md" target="_blank" rel="noopener">Full Spec</a></li>
+            </ul>
+          </div>
+
+          <div class="colophon-group">
+            <h4>Packages</h4>
+            <ul>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver" target="_blank" rel="noopener">CERN GitLab</a></li>
+              <li><a href="https://gitlab.cern.ch/dgrove/rowver/-/releases" target="_blank" rel="noopener">Release Binaries</a></li>
+              <li><a href="https://pypi.org/project/rowver/" target="_blank" rel="noopener">PyPI · rowver</a></li>
+              <li><a href="https://crates.io/crates/rowver" target="_blank" rel="noopener">crates.io · rowver</a></li>
+              <li><a href="https://crates.io/crates/rvr" target="_blank" rel="noopener">crates.io · rvr</a></li>
+              <li><a href="https://crates.io/crates/rvr-recipe" target="_blank" rel="noopener">crates.io · rvr-recipe</a></li>
+            </ul>
+          </div>
+
+          <div class="colophon-group">
+            <h4>HEP Rust Stack</h4>
+            <ul id="hep-crates-list"></ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="colophon-bottom">
+        <span>RowVer 15.1.1 · Format 15 · MIT License</span>
+        <span>Hosted at CERN · Open columnar format</span>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

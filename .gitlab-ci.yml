@@ -26,4 +26,18 @@ python:
     - python3 -m unittest discover tests
     - python3 ../rvr-recipe/tests/readme_python.py  # the Awkward side of the recipe README's translations
 
+# Static official RowVer website published to CERN GitLab Pages (rowver.web.cern.ch).
+# Uses CERN's registry mirror to avoid Docker Hub rate limits.
+pages:
+  image: registry.cern.ch/docker.io/library/alpine:latest
+  script:
+    - mkdir -p public
+    - cp site/index.html public/
+    - cp -r site/src site/assets site/vendor public/
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
 # Releases are made from the GitHub mirror, where macOS builds: .github/workflows/release.yml.
