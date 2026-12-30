@@ -1,8 +1,8 @@
-// Verified RowVer 15.1.2 technical content, real CLI outputs, binary layout,
+// Verified RowVer 15.1.3 technical content, real CLI outputs, binary layout,
 // and benchmark numbers — written in plain, direct language matching README & docs.
 
 export const RELEASE = Object.freeze({
-  version: '15.1.2',
+  version: '15.1.3',
   format: 15,
   license: 'MIT',
   links: {
@@ -12,8 +12,8 @@ export const RELEASE = Object.freeze({
     cratesRowver: 'https://crates.io/crates/rowver',
     cratesRvr: 'https://crates.io/crates/rvr',
     cratesRecipe: 'https://crates.io/crates/rvr-recipe',
-    linuxTarball: 'https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.1.2/rvr-15.1.2-x86_64-linux.tar.gz',
-    macosTarball: 'https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.1.2/rvr-15.1.2-macos.tar.gz',
+    linuxTarball: 'https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.1.3/rvr-15.1.3-x86_64-linux.tar.gz',
+    macosTarball: 'https://gitlab.cern.ch/api/v4/projects/dgrove%2Frowver/packages/generic/rvr/15.1.3/rvr-15.1.3-macos.tar.gz',
   },
   hepCrates: [
     { name: 'hep-root', url: 'https://crates.io/crates/hep-root' },
@@ -202,9 +202,9 @@ export const HEADER_KEYS = Object.freeze([
     snippet: `"made": {
   "study": "higgs_tautau",
   "built": "2026-11-04T17:59:21Z",
-  "by": "rvr 15.1.2",
+  "by": "rvr 15.1.3",
   "toolchain": {
-    "program": "rvr", "version": "15.1.2", "rowver": "15"
+    "program": "rvr", "version": "15.1.3", "rowver": "15"
   },
   "recipe":  {"sha256": "fcc933cd…", "text": "…recipe.toml…"},
   "samples": {"sha256": "…",         "text": "…samples.toml…"},
