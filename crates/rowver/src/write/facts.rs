@@ -52,31 +52,31 @@ impl Facts {
     /// See the next values, as little-endian bytes. NaN and infinities are passed over.
     pub(crate) fn add(&mut self, bytes: &[u8]) -> Result<()> {
         self.bytes += bytes.len();
+        // The ends are kept in locals while the values are gone through, which is faster than
+        // writing them to `self` at each value.
         if !self.whole {
-            let (low, high) = (&mut self.low, &mut self.high);
+            let (mut low, mut high) = (self.low, self.high);
             each_float(&self.kind, bytes, |value| {
                 if value.is_finite() {
-                    *low = if value < *low { value } else { *low };
-                    *high = if value > *high { value } else { *high };
+                    low = if value < low { value } else { low };
+                    high = if value > high { value } else { high };
                 }
             });
+            (self.low, self.high) = (low, high);
             return Ok(());
         }
-        let (lo, hi, distinct, last) = (
-            &mut self.lo,
-            &mut self.hi,
-            &mut self.distinct,
-            &mut self.last,
-        );
+        let (mut lo, mut hi, mut last) = (self.lo, self.hi, self.last);
         // Rows of a sample often repeat a value; only a change can add to the set.
         each_integer(&self.kind, bytes, |value| {
-            *lo = (*lo).min(value);
-            *hi = (*hi).max(value);
-            if *last != Some(value) && distinct.len() <= FEW {
-                distinct.insert(value);
+            lo = lo.min(value);
+            hi = hi.max(value);
+            if last != Some(value) && self.distinct.len() <= FEW {
+                self.distinct.insert(value);
             }
-            *last = Some(value);
-        })
+            last = Some(value);
+        })?;
+        (self.lo, self.hi, self.last) = (lo, hi, last);
+        Ok(())
     }
 
     /// Take in the facts of the values after these, seen apart: one pass over both, in row order.
