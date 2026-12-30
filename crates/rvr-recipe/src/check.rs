@@ -117,17 +117,9 @@ impl Checks<'_> {
                     );
                 }
                 let sort = self.sort(mask);
-                let position = match &**mask {
-                    Expression::Constant(Constant::Whole(n)) => Some(*n),
-                    Expression::Negate(inner) => match &**inner {
-                        Expression::Constant(Constant::Whole(n)) => Some(-n),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                match position {
-                    Some(n) if n >= 0 => self.said.push(format!("A mask keeps the members where it is true, and takes no position: nth(…, {n}, OTHERWISE) takes the member at position {n}, and first(…, OTHERWISE) the first")),
-                    Some(_) => self.said.push("A mask keeps the members where it is true, and takes no position: nth(…, N, OTHERWISE) takes the member at position N, counting from 0".into()),
+                match literal(mask) {
+                    Some(Constant::Whole(n)) if n >= 0 => self.said.push(format!("A mask keeps the members where it is true, and takes no position: nth(…, {n}, OTHERWISE) takes the member at position {n}, and first(…, OTHERWISE) the first")),
+                    Some(Constant::Whole(_)) => self.said.push("A mask keeps the members where it is true, and takes no position: nth(…, N, OTHERWISE) takes the member at position N, counting from 0".into()),
                     _ => self.said.extend(untrue(sort, "A mask")),
                 }
                 self.sort(values)
@@ -195,15 +187,7 @@ impl Checks<'_> {
                     .push(format!("{name} needs a list per event, not a fixed value"));
             }
         }
-        let literal = |at: usize| match arguments.get(at) {
-            Some(Expression::Constant(constant)) => Some(constant.clone()),
-            Some(Expression::Negate(inner)) => match &**inner {
-                Expression::Constant(Constant::Whole(value)) => Some(Constant::Whole(-value)),
-                Expression::Constant(Constant::Float(value)) => Some(Constant::Float(-value)),
-                _ => None,
-            },
-            _ => None,
-        };
+        let literal = |at: usize| arguments.get(at).and_then(literal);
         // A direction or a kind written bare, as a name no [define] gives, is meant as text.
         let bare = match arguments.get(1) {
             Some(Expression::Name(word)) if !self.sorts.contains_key(word.as_str()) => {
@@ -283,6 +267,19 @@ impl Checks<'_> {
             },
             _ => Number,
         }
+    }
+}
+
+/// The value an expression writes in, a number with a `-` before it among them.
+fn literal(expression: &Expression) -> Option<Constant> {
+    match expression {
+        Expression::Constant(constant) => Some(constant.clone()),
+        Expression::Negate(inner) => match &**inner {
+            Expression::Constant(Constant::Whole(value)) => Some(Constant::Whole(-value)),
+            Expression::Constant(Constant::Float(value)) => Some(Constant::Float(-value)),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

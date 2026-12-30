@@ -190,35 +190,29 @@ impl Values {
 
     /// Read a column from the little-endian bytes of its kind.
     pub fn from_bytes(kind: Kind, bytes: &[u8]) -> Self {
-        /// Read every value of one fixed-width type and widen it.
+        /// Every value of one fixed-width type, `widen`ed.
         macro_rules! read {
-            ($type:ty, $wide:ty) => {{
+            ($type:ty, $widen:expr) => {{
                 let (parts, _) = bytes.as_chunks::<{ size_of::<$type>() }>();
-                let widen =
-                    |part: &[u8; size_of::<$type>()]| <$type>::from_le_bytes(*part) as $wide;
-                parts.iter().map(widen).collect()
+                let widen = $widen;
+                parts
+                    .iter()
+                    .map(|part| widen(<$type>::from_le_bytes(*part)))
+                    .collect()
             }};
         }
         match kind {
-            Kind::F4 => Self::float(
-                kind,
-                bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|part| widened(f32::from_le_bytes(*part)))
-                    .collect(),
-            ),
-            Kind::F8 => Self::float(kind, read!(f64, f64)),
+            Kind::F4 => Self::float(kind, read!(f32, widened)),
+            Kind::F8 => Self::float(kind, read!(f64, |value| value)),
             Kind::B1 => Self::whole(kind, bytes.iter().map(|byte| (*byte != 0) as i64).collect()),
-            Kind::I1 => Self::whole(kind, read!(i8, i64)),
-            Kind::I2 => Self::whole(kind, read!(i16, i64)),
-            Kind::I4 => Self::whole(kind, read!(i32, i64)),
-            Kind::I8 => Self::whole(kind, read!(i64, i64)),
-            Kind::U1 => Self::whole(kind, read!(u8, i64)),
-            Kind::U2 => Self::whole(kind, read!(u16, i64)),
-            Kind::U4 => Self::whole(kind, read!(u32, i64)),
-            Kind::U8 => Self::whole(kind, read!(u64, i64)),
+            Kind::I1 => Self::whole(kind, read!(i8, i64::from)),
+            Kind::I2 => Self::whole(kind, read!(i16, i64::from)),
+            Kind::I4 => Self::whole(kind, read!(i32, i64::from)),
+            Kind::I8 => Self::whole(kind, read!(i64, |value| value)),
+            Kind::U1 => Self::whole(kind, read!(u8, i64::from)),
+            Kind::U2 => Self::whole(kind, read!(u16, i64::from)),
+            Kind::U4 => Self::whole(kind, read!(u32, i64::from)),
+            Kind::U8 => Self::whole(kind, read!(u64, |value| value as i64)),
         }
     }
 
@@ -312,6 +306,12 @@ impl Values {
         }
         let (low, high) = kind.bounds();
         let named = kind.name();
+        let outside = |at: usize, value: String| {
+            data(
+                at,
+                format!("{value} does not fit in {named}, which holds {low} to {high}"),
+            )
+        };
         match &self.store {
             Store::Whole(values) => {
                 let from = self.kind;
@@ -330,12 +330,7 @@ impl Values {
                     out.push(match kind {
                         Kind::B1 => (wide != 0) as i64,
                         _ if wide < low || wide > high => {
-                            return Err(data(
-                                at,
-                                format!(
-                                    "{wide} does not fit in {named}, which holds {low} to {high}"
-                                ),
-                            ))
+                            return Err(outside(at, wide.to_string()))
                         }
                         _ => wide as i64,
                     });
@@ -363,12 +358,7 @@ impl Values {
                         Kind::B1 => (*value != 0.0) as i64,
                         // Every bound is a power of two, or one less, so that above is the next one up.
                         _ if whole < low as f64 || whole >= high as f64 + 1.0 => {
-                            return Err(data(
-                                at,
-                                format!(
-                                "{value:?} does not fit in {named}, which holds {low} to {high}"
-                            ),
-                            ))
+                            return Err(outside(at, format!("{value:?}")))
                         }
                         Kind::U8 => whole as u64 as i64,
                         _ => whole as i64,
@@ -390,29 +380,21 @@ impl Values {
 
     /// The values at positions `from..to`.
     pub fn slice(&self, from: usize, to: usize) -> Values {
-        let store = match &self.store {
-            Store::Whole(held) => Store::Whole(Arc::new(held[from..to].to_vec())),
-            Store::Float(held) => Store::Float(Arc::new(held[from..to].to_vec())),
-        };
-        Values {
-            kind: self.kind,
-            store,
+        match &self.store {
+            Store::Whole(held) => Values::whole(self.kind, held[from..to].to_vec()),
+            Store::Float(held) => Values::float(self.kind, held[from..to].to_vec()),
         }
     }
 
     /// Keep the values at the given positions.
     pub fn take(&self, positions: &[usize]) -> Values {
-        let store = match &self.store {
-            Store::Whole(values) => {
-                Store::Whole(Arc::new(positions.iter().map(|at| values[*at]).collect()))
+        match &self.store {
+            Store::Whole(held) => {
+                Values::whole(self.kind, positions.iter().map(|at| held[*at]).collect())
             }
-            Store::Float(values) => {
-                Store::Float(Arc::new(positions.iter().map(|at| values[*at]).collect()))
+            Store::Float(held) => {
+                Values::float(self.kind, positions.iter().map(|at| held[*at]).collect())
             }
-        };
-        Values {
-            kind: self.kind,
-            store,
         }
     }
 }
@@ -456,15 +438,8 @@ impl Constant {
 
     /// The column a lone constant becomes: a whole number is `i8`, a float `f8`, a truth `b1`.
     pub fn alone(&self, count: usize) -> Result<Values> {
-        Ok(match self {
-            Constant::Float(_) => self.repeat(Kind::F8, count)?,
-            Constant::Whole(_) => self.repeat(Kind::I8, count)?,
-            Constant::Truth(_) => self.repeat(Kind::B1, count)?,
-            Constant::Text(text) => {
-                return Err(problem(format!("\"{text}\" is text, not a number")))
-            }
-            Constant::Missing(key) => return Err(lacking(key, "a number")),
-        })
+        // Beside true-or-false values, every constant keeps its own kind.
+        self.repeat(self.beside(Kind::B1)?, count)
     }
 }
 
@@ -640,6 +615,41 @@ fn listed(offsets: &Arc<Vec<usize>>, values: Result<Values>) -> Result<Array> {
 }
 
 impl Array {
+    /// One list per event: list `e` is `values[offsets[e]..offsets[e + 1]]`.
+    pub(crate) fn of_lists(offsets: Vec<usize>, values: Values) -> Array {
+        Array::Object {
+            offsets: Arc::new(offsets),
+            values,
+        }
+    }
+
+    /// `values` in lists that `offsets` lay out, or one per event without them.
+    pub(crate) fn laid_out(offsets: Option<&Arc<Vec<usize>>>, values: Values) -> Array {
+        match offsets {
+            Some(offsets) => Array::Object {
+                offsets: offsets.clone(),
+                values,
+            },
+            None => Array::Event(values),
+        }
+    }
+
+    /// Its values, unless it is a constant.
+    pub(crate) fn values(&self) -> Option<&Values> {
+        match self {
+            Array::Constant(_) => None,
+            Array::Event(values) | Array::Object { values, .. } => Some(values),
+        }
+    }
+
+    /// Where each event's list begins and ends, when it holds lists.
+    pub(crate) fn offsets(&self) -> Option<&Arc<Vec<usize>>> {
+        match self {
+            Array::Object { offsets, .. } => Some(offsets),
+            _ => None,
+        }
+    }
+
     /// The same array, each NaN it holds made `QUIET_NAN`: what a machine makes of 0/0 is not the same everywhere.
     pub fn settled(self) -> Array {
         match self {
@@ -663,11 +673,7 @@ impl Array {
 
     /// Its kind, and whether it holds a list per event; `None` for a fixed value.
     pub fn shape(&self) -> Option<(Kind, bool)> {
-        match self {
-            Array::Constant(_) => None,
-            Array::Event(values) => Some((values.kind, false)),
-            Array::Object { values, .. } => Some((values.kind, true)),
-        }
+        Some((self.values()?.kind, self.offsets().is_some()))
     }
 
     /// Build a list-per-event array, checking that the lists hold exactly the values.
@@ -681,10 +687,7 @@ impl Array {
                 "A list column's counts do not add up to its values",
             ));
         }
-        Ok(Array::Object {
-            offsets: Arc::new(offsets),
-            values,
-        })
+        Ok(Array::of_lists(offsets, values))
     }
 
     /// Give each event's value to every member of that event's list.
@@ -745,15 +748,11 @@ impl Array {
 
     /// One truth value in the shape of this array: one per event, or per member of each list.
     fn all(&self, truth: bool) -> Array {
-        let every = |values: &Values| Values::whole(Kind::B1, vec![truth as i64; values.len()]);
-        match self {
-            Array::Constant(_) => Array::Constant(Constant::Truth(truth)),
-            Array::Event(values) => Array::Event(every(values)),
-            Array::Object { offsets, values } => Array::Object {
-                offsets: offsets.clone(),
-                values: every(values),
-            },
-        }
+        let Some(values) = self.values() else {
+            return Array::Constant(Constant::Truth(truth));
+        };
+        let every = Values::whole(Kind::B1, vec![truth as i64; values.len()]);
+        Array::laid_out(self.offsets(), every)
     }
 
     /// Events `from..to` of this array; a fixed value is the same for all.
@@ -763,11 +762,8 @@ impl Array {
             Array::Event(values) => Array::Event(values.slice(from, to)),
             Array::Object { offsets, values } => {
                 let (start, end) = (offsets[from], offsets[to]);
-                let offsets: Vec<usize> = offsets[from..=to].iter().map(|o| o - start).collect();
-                Array::Object {
-                    offsets: Arc::new(offsets),
-                    values: values.slice(start, end),
-                }
+                let offsets = offsets[from..=to].iter().map(|o| o - start).collect();
+                Array::of_lists(offsets, values.slice(start, end))
             }
         }
     }
@@ -785,10 +781,7 @@ impl Array {
                     members.extend(offsets[at]..offsets[at + 1]);
                     lists.push(members.len());
                 }
-                Array::Object {
-                    offsets: Arc::new(lists),
-                    values: values.take(&members),
-                }
+                Array::of_lists(lists, values.take(&members))
             }
         }
     }
@@ -824,21 +817,25 @@ impl Array {
         {
             return Err(differ());
         }
-        let store = match &parts[0].0.store {
-            Store::Whole(_) => Store::Whole(Arc::new(
-                parts
-                    .iter()
-                    .flat_map(|(v, _)| v.wholes().into_iter().flatten().copied())
+        let values = parts.iter().map(|(values, _)| values);
+        let values = match kind.float() {
+            true => Values::float(
+                kind,
+                values
+                    .filter_map(Values::floats)
+                    .flatten()
+                    .copied()
                     .collect(),
-            )),
-            Store::Float(_) => Store::Float(Arc::new(
-                parts
-                    .iter()
-                    .flat_map(|(v, _)| v.floats().into_iter().flatten().copied())
+            ),
+            false => Values::whole(
+                kind,
+                values
+                    .filter_map(Values::wholes)
+                    .flatten()
+                    .copied()
                     .collect(),
-            )),
+            ),
         };
-        let values = Values { kind, store };
         if !listed {
             return Ok(Array::Event(values));
         }
@@ -847,10 +844,7 @@ impl Array {
             let end = offsets[offsets.len() - 1];
             offsets.extend(own.iter().flatten().skip(1).map(|o| end + o));
         }
-        Ok(Array::Object {
-            offsets: Arc::new(offsets),
-            values,
-        })
+        Ok(Array::of_lists(offsets, values))
     }
 
     /// Every value converted to `kind` (`Values::convert`), a data error naming its event.
@@ -960,24 +954,16 @@ fn constants(operator: Operator, left: &Constant, right: &Constant) -> Result<Co
     use Operator::*;
     if let (Constant::Missing(key), _) | (_, Constant::Missing(key)) = (left, right) {
         return match operator {
-            Less | LessEqual | Greater | GreaterEqual | Equal | NotEqual => {
-                Ok(Constant::Truth(false))
-            }
             And | Or => Err(lacking(key, "a true-or-false value")),
-            _ => Err(lacking(key, "a number")),
+            _ if operator.arithmetic() => Err(lacking(key, "a number")),
+            _ => Ok(Constant::Truth(false)),
         };
     }
-    if let (Constant::Text(a), Constant::Text(b)) = (left, right) {
+    // Text is equal to the same text, and to nothing else.
+    if let (Constant::Text(_), _) | (_, Constant::Text(_)) = (left, right) {
         return match operator {
-            Equal => Ok(Constant::Truth(a == b)),
-            NotEqual => Ok(Constant::Truth(a != b)),
-            _ => Err(problem(text_refused(operator))),
-        };
-    }
-    if matches!(left, Constant::Text(_)) || matches!(right, Constant::Text(_)) {
-        return match operator {
-            Equal => Ok(Constant::Truth(false)),
-            NotEqual => Ok(Constant::Truth(true)),
+            Equal => Ok(Constant::Truth(left == right)),
+            NotEqual => Ok(Constant::Truth(left != right)),
             _ => Err(problem(text_refused(operator))),
         };
     }

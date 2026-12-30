@@ -279,6 +279,34 @@ fn lacks(missing: &[&str]) -> String {
     format!("A recipe has no {} table: every recipe has its five tables, {}, each written even when it is empty. {add}", listed(missing, "or"), listed(&TABLES, "and"))
 }
 
+/// An expression read: what it gives, how many levels deep it is, and every problem its text shows.
+struct Checked {
+    expression: Expression,
+    sort: Sort,
+    depth: usize,
+    said: Vec<String>,
+}
+
+/// The expression `text` holds, checked, each name in it giving what `sorts` says and as deep as `depths` says.
+fn checked(
+    text: &str,
+    sorts: &BTreeMap<String, Sort>,
+    depths: &BTreeMap<String, usize>,
+) -> Result<Checked> {
+    let (expression, depth) = parsed(text, &|name| depths.get(name).copied().unwrap_or(1))?;
+    let mut checks = Checks {
+        sorts,
+        said: Vec::new(),
+    };
+    let sort = checks.sort(&expression);
+    Ok(Checked {
+        expression,
+        sort,
+        depth,
+        said: checks.said,
+    })
+}
+
 /// A recipe as it is read: every problem found so far, and what each name read gives.
 struct Reading {
     said: Vec<String>,
@@ -304,24 +332,30 @@ impl Reading {
                 .push(format!("{place} must be an expression in quotes"));
             return None;
         };
-        let depths = &self.depths;
-        let (expression, depth) = match parsed(text, &|name| depths.get(name).copied().unwrap_or(1))
-        {
-            Ok(parsed) => parsed,
+        match checked(text, &self.sorts, &self.depths) {
+            Ok(checked) => {
+                for said in checked.said {
+                    self.say(place, said);
+                }
+                Some((checked.expression, checked.sort, checked.depth))
+            }
             Err(error) => {
                 self.say(place, error.0);
-                return None;
+                None
             }
-        };
-        let mut checks = Checks {
-            sorts: &self.sorts,
-            said: Vec::new(),
-        };
-        let sort = checks.sort(&expression);
-        for said in checks.said {
-            self.say(place, said);
         }
-        Some((expression, sort, depth))
+    }
+
+    /// Say so when `name`, at `place`, cannot name `what` (as `such` could): it is not one plain
+    /// name, or one that every row or sample has already.
+    fn nameable(&mut self, name: &str, place: &str, what: &str, such: &str) {
+        if !plain(name) || taken(name) {
+            let given = given();
+            self.say(
+                place,
+                format!("{what} is named with one plain name, such as {such}, and not {given}"),
+            );
+        }
     }
 
     /// The table under `key`, or none when it is absent (or, said, not a table).
@@ -398,20 +432,11 @@ impl Recipe {
             .sort(&self.defines[name]);
             sorts.insert(name.clone(), sort);
         }
-        let depths: BTreeMap<&str, usize> = self
-            .depths
-            .iter()
-            .map(|(name, depth)| (name.as_str(), *depth))
-            .collect();
-        let (expression, _) = parsed(text, &|name| depths.get(name).copied().unwrap_or(1))?;
-        let mut checks = Checks {
-            sorts: &sorts,
-            said: Vec::new(),
-        };
-        checks.sort(&expression);
-        match checks.said.is_empty() {
-            true => Ok(expression),
-            false => Err(problem(checks.said.join("\n"))),
+        let depths = self.depths.iter().cloned().collect();
+        let checked = checked(text, &sorts, &depths)?;
+        match checked.said.is_empty() {
+            true => Ok(checked.expression),
+            false => Err(problem(checked.said.join("\n"))),
         }
     }
 }
@@ -594,7 +619,8 @@ impl Reading {
         let Some(columns) = self.table(root, "columns") else {
             return;
         };
-        let mut named: Vec<String> = Vec::new();
+        // How many columns have each name.
+        let mut named: BTreeMap<String, usize> = BTreeMap::new();
         for (name, value) in columns {
             if name == "branches" {
                 let Some(list) = value.as_array() else {
@@ -612,7 +638,7 @@ impl Reading {
                     if recipe.defines.contains_key(branch) {
                         self.said.push(format!("[columns] branches lists {branch}, a name [define] gives an expression: list branches only, and store the expression as a column of its own, such as {branch}_stored = \"{branch}\""));
                     }
-                    named.push(branch.to_owned());
+                    *named.entry(branch.to_owned()).or_default() += 1;
                     recipe
                         .columns
                         .push((branch.to_owned(), Expression::Name(branch.to_owned())));
@@ -620,16 +646,8 @@ impl Reading {
                 continue;
             }
             let place = format!("[columns] {name}");
-            named.push(name.clone());
-            if !plain(name) || taken(name) {
-                self.say(
-                    &place,
-                    format!(
-                        "a column is named with one plain name, such as ht, and not {}",
-                        given()
-                    ),
-                );
-            }
+            *named.entry(name.clone()).or_default() += 1;
+            self.nameable(name, &place, "a column", "ht");
             let value = match value {
                 Value::Table(column) => {
                     self.only(column, &["value", "stored"], &place);
@@ -664,13 +682,7 @@ impl Reading {
                 recipe.columns.push((name.clone(), expression));
             }
         }
-        let mut sorted = named.clone();
-        sorted.sort();
-        sorted.dedup();
-        for name in sorted
-            .iter()
-            .filter(|name| named.iter().filter(|n| n == name).count() > 1)
-        {
+        for (name, _) in named.iter().filter(|(_, times)| **times > 1) {
             self.said.push(format!(
                 "Two columns are named {name}: give one another name"
             ));
@@ -684,15 +696,7 @@ impl Reading {
         };
         for (name, value) in totals {
             let place = format!("[totals] {name}");
-            if !plain(name) || taken(name) {
-                self.say(
-                    &place,
-                    format!(
-                        "a total is named with one plain name, such as sumw, and not {}",
-                        given()
-                    ),
-                );
-            }
+            self.nameable(name, &place, "a total", "sumw");
             if recipe.columns.iter().any(|(n, _)| n == name) || recipe.defines.contains_key(name) {
                 self.say(&place, format!("{name} is already the name of a column or a line of [define]; give the total another"));
             }
@@ -761,9 +765,7 @@ impl Reading {
         let every: BTreeSet<&String> = derived.keys().collect();
         for (name, value) in derived {
             let place = format!("[derived] {name}");
-            if !plain(name) || taken(name) {
-                self.say(&place, format!("a derived column is named with one plain name, such as ht_over_met, and not {}", given()));
-            }
+            self.nameable(name, &place, "a derived column", "ht_over_met");
             if held.contains(name)
                 || recipe.defines.contains_key(name)
                 || recipe.totals.iter().any(|t| &t.name == name)

@@ -227,7 +227,6 @@ impl Parser<'_> {
         parsed
     }
 
-    /// The dotted name that begins at the next token, `obj.m_state.fPt` of `….obj.m_state.fPt`.
     /// Why `left.` and the names after it, the dot `at`, are refused: a branch named in part, or a
     /// function called as another language calls it (np.sqrt(x), x.sum()).
     // Kept out of postfix, which every nested expression goes through, so as not to deepen its frame.
@@ -242,6 +241,7 @@ impl Parser<'_> {
         problem(format!("Only `sample` supports dotted field access, as in `sample.era` (at {at}): name a branch in full (e.g. `Jet_pt`) and select elements with a mask (`Jet_pt[good_jet]`); if a branch name contains a dot, write `branch('{left}.{dotted}')`"))
     }
 
+    /// The dotted name that begins at the next token, `obj.m_state.fPt` of `….obj.m_state.fPt`.
     fn dotted(&self) -> String {
         let mut parts = Vec::new();
         let mut at = self.at;

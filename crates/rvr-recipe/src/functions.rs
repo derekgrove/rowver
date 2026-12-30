@@ -6,6 +6,7 @@ use crate::array::{adopt, lacking, not_truth, together, unlike, Array, Constant,
 use crate::kind::Kind;
 use crate::{data, problem, Result};
 use hep_columns::vectors::Momentum;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Split a list-per-event array into its offsets and values, or refuse by name.
@@ -72,8 +73,8 @@ pub(crate) fn same_map(
 /// are whole already. True-or-false values are refused: NumPy makes them 16-bit floats to round.
 pub(crate) fn rounded(array: &Array) -> Result<Array> {
     let truth = match array {
-        Array::Event(values) | Array::Object { values, .. } => values.kind == Kind::B1,
         Array::Constant(constant) => matches!(constant, Constant::Truth(_)),
+        _ => array.shape().is_some_and(|(kind, _)| kind == Kind::B1),
     };
     if truth {
         return Err(problem("round rounds numbers, not true-or-false values: leave round out for a true-or-false one, or round a number"));
@@ -107,13 +108,9 @@ pub(crate) fn finite(array: &Array) -> Result<Array> {
 /// strictly less (greater), so that between equal values the right one is given.
 pub(crate) fn pairwise(left: &Array, right: &Array, greatest: bool) -> Result<Array> {
     let float = move |x: f64, y: f64| {
-        if x.is_nan() || y.is_nan() {
-            if x.is_nan() {
-                x
-            } else {
-                y
-            }
-        } else if (greatest && x > y) || (!greatest && x < y) {
+        // No comparison with a NaN is true, so that a NaN on the right is given too.
+        let beats = if greatest { x > y } else { x < y };
+        if x.is_nan() || beats {
             x
         } else {
             y
@@ -121,7 +118,8 @@ pub(crate) fn pairwise(left: &Array, right: &Array, greatest: bool) -> Result<Ar
     };
     let whole = move |kind: Kind, x: i64, y: i64| {
         let (a, b) = (kind.widen(x), kind.widen(y));
-        if (greatest && a > b) || (!greatest && a < b) {
+        let beats = if greatest { a > b } else { a < b };
+        if beats {
             x
         } else {
             y
@@ -181,10 +179,14 @@ pub(crate) fn float_pair(
     )
 }
 
+/// Whether an array is a column of a kind without a sign, `b1` among them.
+fn unsigned(array: &Array) -> bool {
+    array.shape().is_some_and(|(kind, _)| kind.unsigned())
+}
+
 /// The size of each value without its sign; a kind without a sign, `b1` too, is unchanged.
 pub(crate) fn magnitude(array: &Array) -> Result<Array> {
-    if matches!(array, Array::Event(values) | Array::Object { values, .. } if values.kind.unsigned())
-    {
+    if unsigned(array) {
         return Ok(array.clone());
     }
     same_map(array, "abs", i64::wrapping_abs, f64::abs)
@@ -198,8 +200,7 @@ pub(crate) fn sign(array: &Array) -> Result<Array> {
         _ if value == 0.0 => 0.0,
         _ => value.signum(),
     };
-    if matches!(array, Array::Event(values) | Array::Object { values, .. } if values.kind.unsigned())
-    {
+    if unsigned(array) {
         return same_map(array, "sign", |value| (value != 0) as i64, float);
     }
     same_map(array, "sign", i64::signum, float)
@@ -295,15 +296,16 @@ pub(crate) fn sum(array: &Array) -> Result<Array> {
 
 /// Whether any, or every, member of each event's list is true.
 pub(crate) fn any_all(array: &Array, every: bool) -> Result<Array> {
-    let (offsets, values) = lists(array, if every { "all" } else { "any" })?;
-    let truths = values.truths(if every { "all" } else { "any" })?;
+    let what = if every { "all" } else { "any" };
+    let (offsets, values) = lists(array, what)?;
+    let truths = values.truths(what)?;
     let test = |pair: &[usize]| {
-        let span = &truths[pair[0]..pair[1]];
-        (if every {
-            span.iter().all(|v| *v != 0)
-        } else {
-            span.iter().any(|v| *v != 0)
-        }) as i64
+        let mut span = truths[pair[0]..pair[1]].iter();
+        let holds = match every {
+            true => span.all(|v| *v != 0),
+            false => span.any(|v| *v != 0),
+        };
+        holds as i64
     };
     Ok(Array::Event(Values::whole(
         Kind::B1,
@@ -327,6 +329,17 @@ macro_rules! in_own_numbers {
     };
 }
 
+/// The fixed value `what` uses when there is none, as a column of that one value in the kind it
+/// shares with values of `kind`.
+fn fallback(otherwise: &Array, kind: Kind, what: &str) -> Result<Values> {
+    let Array::Constant(otherwise) = otherwise else {
+        return Err(problem(format!(
+            "{what} needs a fixed value to use when there is none"
+        )));
+    };
+    otherwise.repeat(otherwise.beside(kind)?.with(kind), 1)
+}
+
 /// Values at chosen positions, or `otherwise` where there is no choice, in the kind the two
 /// share.
 fn filled(
@@ -335,13 +348,8 @@ fn filled(
     otherwise: &Array,
     what: &str,
 ) -> Result<Values> {
-    let Array::Constant(otherwise) = otherwise else {
-        return Err(problem(format!(
-            "{what} needs a fixed value to use when there is none"
-        )));
-    };
-    let kind = otherwise.beside(values.kind)?.with(values.kind);
-    let fallback = otherwise.repeat(kind, 1)?;
+    let fallback = fallback(otherwise, values.kind, what)?;
+    let kind = fallback.kind;
     let wide = values.convert(kind)?;
     Ok(match (&wide.store, &fallback.store) {
         (Store::Float(held), Store::Float(other)) => Values::float(
@@ -377,13 +385,8 @@ fn positions_or(picks: &[Option<usize>], otherwise: &Array, what: &str) -> Resul
 
 /// Computed floats rounded once to `kind`, with `otherwise` where there is none.
 fn floats_or(found: &[Option<f64>], kind: Kind, otherwise: &Array, what: &str) -> Result<Values> {
-    let Array::Constant(otherwise) = otherwise else {
-        return Err(problem(format!(
-            "{what} needs a fixed value to use when there is none"
-        )));
-    };
-    let kind = otherwise.beside(kind)?.with(kind);
-    let fallback = otherwise.repeat(kind, 1)?.number(0);
+    let fallback = fallback(otherwise, kind, what)?;
+    let (kind, fallback) = (fallback.kind, fallback.number(0));
     let values = found
         .iter()
         .map(|value| value.map_or(fallback, |v| kind.round(v)));
@@ -443,23 +446,21 @@ pub(crate) fn pick(array: &Array, mask: &Array) -> Result<Array> {
     let end = offsets.last().copied().unwrap_or(0);
     let bools: Vec<bool> = marks[base..end].iter().map(|&m| m != 0).collect();
     let sel = hep_columns::lists::select_mask(offsets, &bools);
-    Ok(Array::Object {
-        offsets: Arc::new(sel.offsets),
-        values: values.take(&sel.global_indices),
-    })
+    Ok(Array::of_lists(
+        sel.offsets,
+        values.take(&sel.global_indices),
+    ))
 }
 
 /// Each member's position in its event's list, counting from 0.
 pub(crate) fn index(array: &Array) -> Result<Array> {
     let (offsets, _) = lists(array, "index")?;
     let idx = hep_columns::lists::local_index(offsets);
-    Ok(Array::Object {
-        offsets: Arc::new(idx.offsets),
-        values: Values::whole(
-            Kind::I8,
-            idx.values.into_iter().map(|at| at as i64).collect(),
-        ),
-    })
+    let positions = idx.values.into_iter().map(|at| at as i64).collect();
+    Ok(Array::of_lists(
+        idx.offsets,
+        Values::whole(Kind::I8, positions),
+    ))
 }
 
 /// For each member of a list, whether its position appears in the event's list of positions.
@@ -554,27 +555,19 @@ pub(crate) fn ranked(
         other_eta.as_floats(),
         other_phi.as_floats(),
     );
-    let found = if farthest {
-        hep_columns::tables::ranked_farthest(
-            offsets,
-            &eta_f,
-            &phi_f,
-            others,
-            &other_eta_f,
-            &other_phi_f,
-            rank,
-        )
-    } else {
-        hep_columns::tables::ranked_nearest(
-            offsets,
-            &eta_f,
-            &phi_f,
-            others,
-            &other_eta_f,
-            &other_phi_f,
-            rank,
-        )
+    let ranked = match farthest {
+        true => hep_columns::tables::ranked_farthest,
+        false => hep_columns::tables::ranked_nearest,
     };
+    let found = ranked(
+        offsets,
+        &eta_f,
+        &phi_f,
+        others,
+        &other_eta_f,
+        &other_phi_f,
+        rank,
+    );
     let values = if position {
         let picks: Vec<Option<usize>> = found.values.iter().map(|f| f.map(|m| m.index)).collect();
         let otherwise = Array::Constant(Constant::Whole(-1));
@@ -591,17 +584,23 @@ pub(crate) fn ranked(
             what,
         )?
     };
-    Ok(Array::Object {
-        offsets: Arc::new(found.offsets),
-        values,
-    })
+    Ok(Array::of_lists(found.offsets, values))
 }
 
-/// The coordinates of one list of particles: pt, eta, phi, and mass when given.
-fn particles<'a>(
-    arguments: &'a [Array],
-    what: &str,
-) -> Result<(&'a Arc<Vec<usize>>, Vec<&'a Values>)> {
+/// Each event's list of particles, as floats: what the kinematic kernels take.
+struct Particles<'a> {
+    offsets: &'a Arc<Vec<usize>>,
+    /// The float kind a result of them takes.
+    kind: Kind,
+    pt: Cow<'a, [f64]>,
+    eta: Cow<'a, [f64]>,
+    phi: Cow<'a, [f64]>,
+    /// None for massless particles.
+    mass: Option<Cow<'a, [f64]>>,
+}
+
+/// The particles of a call: pt, eta, phi, and mass when given, of one list, member by member.
+fn particles<'a>(arguments: &'a [Array], what: &str) -> Result<Particles<'a>> {
     let (offsets, pt) = lists(&arguments[0], what)?;
     let mut held = vec![pt];
     for argument in &arguments[1..] {
@@ -617,43 +616,41 @@ fn particles<'a>(
         }
         held.push(values);
     }
-    Ok((offsets, held))
+    Ok(Particles {
+        offsets,
+        kind: float_kind(&held),
+        pt: held[0].as_floats(),
+        eta: held[1].as_floats(),
+        phi: held[2].as_floats(),
+        mass: held.get(3).map(|mass| mass.as_floats()),
+    })
 }
 
-/// Round a vector of `f64` values once to `kind` (no-op when `kind == Kind::F8`).
-fn round_vec(kind: Kind, mut values: Vec<f64>) -> Vec<f64> {
+/// Computed floats as a column of `kind`, each rounded to it once.
+fn rounded_to(kind: Kind, mut values: Vec<f64>) -> Values {
     if kind != Kind::F8 {
-        for v in &mut values {
-            *v = kind.round(*v);
+        for value in &mut values {
+            *value = kind.round(*value);
         }
     }
-    values
+    Values::float(kind, values)
 }
 
 /// The invariant mass of each event's list of particles added together (fused `hep-columns` kernel).
 pub(crate) fn summed_mass(arguments: &[Array]) -> Result<Array> {
-    let (offsets, held) = particles(arguments, "mass")?;
-    let kind = float_kind(&held);
-    let numbers: Vec<_> = held.iter().map(|values| values.as_floats()).collect();
-    let mass = numbers.get(3).map(|m| m.as_ref());
+    let p = particles(arguments, "mass")?;
     let masses =
-        hep_columns::vectors::mass_per_event(offsets, &numbers[0], &numbers[1], &numbers[2], mass);
-    Ok(Array::Event(Values::float(kind, round_vec(kind, masses))))
+        hep_columns::vectors::mass_per_event(p.offsets, &p.pt, &p.eta, &p.phi, p.mass.as_deref());
+    Ok(Array::Event(rounded_to(p.kind, masses)))
 }
 
-/// What `of` measures (the mass, pt, eta, phi or rapidity) of each event's list of particles
-/// added together, from pt, eta, phi, and a mass column when given; massless without one.
+/// What `of` measures (the pt, eta, phi or rapidity) of each event's list of particles added
+/// together, from pt, eta, phi, and a mass column when given; massless without one.
 pub(crate) fn summed(arguments: &[Array], name: &str, of: fn(Momentum) -> f64) -> Result<Array> {
-    let (offsets, held) = particles(arguments, name)?;
-    let kind = float_kind(&held);
-    let numbers: Vec<_> = held.iter().map(|values| values.as_floats()).collect();
-    let mass = numbers.get(3).map(|m| m.as_ref());
+    let p = particles(arguments, name)?;
     let sums =
-        hep_columns::vectors::sum_per_event(offsets, &numbers[0], &numbers[1], &numbers[2], mass);
-    Ok(Array::Event(Values::float(
-        kind,
-        sums.map(|sum| kind.round(of(sum))).collect(),
-    )))
+        hep_columns::vectors::sum_per_event(p.offsets, &p.pt, &p.eta, &p.phi, p.mass.as_deref());
+    Ok(Array::Event(rounded_to(p.kind, sums.map(of).collect())))
 }
 
 /// How many pairs one event's list may make: 65,536 (a list of 362 members makes 65,341).
@@ -710,25 +707,20 @@ pub(crate) fn pair_member(array: &Array, second: bool) -> Result<Array> {
     let (offsets, values) = lists(array, what)?;
     let pairs = pairs_of(offsets, what)?;
     let positions = if second { &pairs.second } else { &pairs.first };
-    Ok(Array::Object {
-        offsets: Arc::new(pairs.offsets),
-        values: values.take(positions),
-    })
+    let values = values.take(positions);
+    Ok(Array::of_lists(pairs.offsets, values))
 }
 
 /// The invariant mass of each pair of particles in each event's list (fused `hep-columns` kernel).
 pub(crate) fn pair_mass(arguments: &[Array]) -> Result<Array> {
-    let (offsets, held) = particles(arguments, "pair_mass")?;
-    check_pairs(offsets, "pair_mass")?;
-    let kind = float_kind(&held);
-    let numbers: Vec<_> = held.iter().map(|values| values.as_floats()).collect();
-    let mass = numbers.get(3).map(|m| m.as_ref());
+    let p = particles(arguments, "pair_mass")?;
+    check_pairs(p.offsets, "pair_mass")?;
     let masses =
-        hep_columns::vectors::pair_masses(offsets, &numbers[0], &numbers[1], &numbers[2], mass);
-    Ok(Array::Object {
-        offsets: Arc::new(masses.offsets),
-        values: Values::float(kind, round_vec(kind, masses.values)),
-    })
+        hep_columns::vectors::pair_masses(p.offsets, &p.pt, &p.eta, &p.phi, p.mass.as_deref());
+    Ok(Array::of_lists(
+        masses.offsets,
+        rounded_to(p.kind, masses.values),
+    ))
 }
 
 /// What `of` measures of each pair of particles in each event's list added together (fused `hep-columns` kernel).
@@ -737,23 +729,11 @@ pub(crate) fn pair_summed(
     name: &str,
     of: fn(Momentum) -> f64,
 ) -> Result<Array> {
-    let (offsets, held) = particles(arguments, name)?;
-    check_pairs(offsets, name)?;
-    let kind = float_kind(&held);
-    let numbers: Vec<_> = held.iter().map(|values| values.as_floats()).collect();
-    let mass = numbers.get(3).map(|m| m.as_ref());
-    let sums =
-        hep_columns::vectors::pair_sums(offsets, &numbers[0], &numbers[1], &numbers[2], mass);
-    Ok(Array::Object {
-        offsets: Arc::new(sums.offsets),
-        values: Values::float(
-            kind,
-            sums.values
-                .into_iter()
-                .map(|sum| kind.round(of(sum)))
-                .collect(),
-        ),
-    })
+    let p = particles(arguments, name)?;
+    check_pairs(p.offsets, name)?;
+    let sums = hep_columns::vectors::pair_sums(p.offsets, &p.pt, &p.eta, &p.phi, p.mass.as_deref());
+    let measured = sums.values.into_iter().map(of).collect();
+    Ok(Array::of_lists(sums.offsets, rounded_to(p.kind, measured)))
 }
 
 /// The delta R between the two members of each pair of each event's list.
@@ -775,10 +755,8 @@ pub(crate) fn pair_dr(eta: &Array, phi: &Array) -> Result<Array> {
             eta[*a], phi[*a], eta[*b], phi[*b],
         ))
     });
-    Ok(Array::Object {
-        offsets: Arc::new(pairs.offsets),
-        values: Values::float(kind, distances.collect()),
-    })
+    let distances = Values::float(kind, distances.collect());
+    Ok(Array::of_lists(pairs.offsets, distances))
 }
 
 /// The position in each event's list of its least member (or greatest), counting from 0, or
@@ -810,48 +788,37 @@ pub(crate) fn order(array: &Array, descending: bool, positions: bool) -> Result<
             hep_columns::lists::argsort_asc(offsets, held)
         });
         let positions = ordered.local_indices.into_iter().map(|at| at as i64);
-        return Ok(Array::Object {
-            offsets: Arc::new(ordered.offsets),
-            values: Values::whole(Kind::I8, positions.collect()),
-        });
+        let positions = Values::whole(Kind::I8, positions.collect());
+        return Ok(Array::of_lists(ordered.offsets, positions));
     }
-    let (out_offsets, out_values) = match &values.store {
+    Ok(match &values.store {
         Store::Float(held) => {
-            let sorted = if descending {
-                hep_columns::lists::sort_desc(offsets, held)
-            } else {
-                hep_columns::lists::sort_asc(offsets, held)
-            };
-            (sorted.offsets, Values::float(values.kind, sorted.values))
+            let sorted = sorted(offsets, held, descending);
+            Array::of_lists(sorted.offsets, Values::float(values.kind, sorted.values))
         }
         Store::Whole(bits) if values.kind == Kind::U8 => {
             let unsigned: Vec<u64> = bits.iter().map(|&v| v as u64).collect();
-            let sorted = if descending {
-                hep_columns::lists::sort_desc(offsets, &unsigned)
-            } else {
-                hep_columns::lists::sort_asc(offsets, &unsigned)
-            };
-            (
-                sorted.offsets,
-                Values::whole(
-                    Kind::U8,
-                    sorted.values.into_iter().map(|v| v as i64).collect(),
-                ),
-            )
+            let sorted = sorted(offsets, &unsigned, descending);
+            let bits = sorted.values.into_iter().map(|v| v as i64).collect();
+            Array::of_lists(sorted.offsets, Values::whole(Kind::U8, bits))
         }
         Store::Whole(held) => {
-            let sorted = if descending {
-                hep_columns::lists::sort_desc(offsets, held)
-            } else {
-                hep_columns::lists::sort_asc(offsets, held)
-            };
-            (sorted.offsets, Values::whole(values.kind, sorted.values))
+            let sorted = sorted(offsets, held, descending);
+            Array::of_lists(sorted.offsets, Values::whole(values.kind, sorted.values))
         }
-    };
-    Ok(Array::Object {
-        offsets: Arc::new(out_offsets),
-        values: out_values,
     })
+}
+
+/// Each event's list of numbers in ascending order, or descending.
+fn sorted<T: PartialOrd + Copy>(
+    offsets: &[usize],
+    held: &[T],
+    descending: bool,
+) -> hep_columns::Jagged<T> {
+    match descending {
+        true => hep_columns::lists::sort_desc(offsets, held),
+        false => hep_columns::lists::sort_asc(offsets, held),
+    }
 }
 
 /// For each event, the members of a list at each of a list of positions, or `otherwise` where
@@ -867,10 +834,8 @@ pub(crate) fn take(array: &Array, positions: &Array, otherwise: &Array) -> Resul
     // A u8 position past the largest i8 is held as a negative number: past the end either way.
     let held = whole_positions(wanted, "take")?;
     let taken = hep_columns::lists::take_indices(offsets, position_offsets, held);
-    Ok(Array::Object {
-        offsets: Arc::new(taken.offsets),
-        values: filled(values, &taken.values, otherwise, "take")?,
-    })
+    let values = filled(values, &taken.values, otherwise, "take")?;
+    Ok(Array::of_lists(taken.offsets, values))
 }
 
 /// For each event, the members of several lists one after another, in the order given, in the
@@ -910,154 +875,88 @@ pub(crate) fn join(arguments: &[Array]) -> Result<Array> {
     };
     let (offsets, values) =
         joined.ok_or_else(|| problem("join needs lists over the same events"))?;
-    Ok(Array::Object {
-        offsets: Arc::new(offsets),
-        values,
-    })
+    Ok(Array::of_lists(offsets, values))
 }
 
 /// Azimuthal separation `delta_phi(a, b)`, using `hep-columns` vectorized slice / event-broadcast kernels.
 pub(crate) fn delta_phi(a: &Array, b: &Array) -> Result<Array> {
-    match (a, b) {
-        (Array::Event(av), Array::Event(bv)) if av.len() == bv.len() => {
-            let kind = float_kind(&[av, bv]);
-            let (af, bf) = (av.as_floats(), bv.as_floats());
-            let out = hep_columns::angles::delta_phi_slice(&af, &bf);
-            Ok(Array::Event(Values::float(kind, round_vec(kind, out))))
-        }
-        (
-            Array::Object {
-                offsets: ao,
-                values: av,
-            },
-            Array::Object {
-                offsets: bo,
-                values: bv,
-            },
-        ) if ao == bo => {
-            let kind = float_kind(&[av, bv]);
-            let base = ao.first().copied().unwrap_or(0);
-            let end = ao.last().copied().unwrap_or(0);
-            let (af, bf) = (av.as_floats(), bv.as_floats());
-            let out = hep_columns::angles::delta_phi_slice(&af[base..end], &bf[base..end]);
-            let offsets = if base == 0 {
-                ao.clone()
-            } else {
-                Arc::new(ao.iter().map(|&o| o - base).collect())
-            };
-            Ok(Array::Object {
-                offsets,
-                values: Values::float(kind, round_vec(kind, out)),
-            })
-        }
-        (
-            Array::Object {
-                offsets,
-                values: obj,
-            },
-            Array::Event(ev),
-        ) if offsets.len() == ev.len() + 1 => {
-            let kind = float_kind(&[obj, ev]);
-            let (of, ef) = (obj.as_floats(), ev.as_floats());
-            let out = hep_columns::angles::delta_phi_to_event(offsets, &of, &ef);
-            Ok(Array::Object {
-                offsets: Arc::new(out.offsets),
-                values: Values::float(kind, round_vec(kind, out.values)),
-            })
-        }
-        _ => formula(&[a, b], "delta_phi", |v| {
-            hep_columns::angles::delta_phi(v[0], v[1])
-        }),
-    }
+    use hep_columns::angles::{delta_phi, delta_phi_slice, delta_phi_to_event};
+    separation(
+        "delta_phi",
+        [a],
+        [b],
+        |[a], [b]| delta_phi_slice(a, b),
+        |offsets, [a], [b]| delta_phi_to_event(offsets, a, b),
+        |v| delta_phi(v[0], v[1]),
+    )
 }
 
 /// Angular separation `delta_r(eta1, phi1, eta2, phi2)`, using `hep-columns` vectorized slice / event-broadcast kernels.
 pub(crate) fn delta_r(eta1: &Array, phi1: &Array, eta2: &Array, phi2: &Array) -> Result<Array> {
-    match (eta1, phi1, eta2, phi2) {
-        (Array::Event(e1), Array::Event(p1), Array::Event(e2), Array::Event(p2))
-            if e1.len() == p1.len() && e1.len() == e2.len() && e1.len() == p2.len() =>
-        {
-            let kind = float_kind(&[e1, p1, e2, p2]);
-            let (e1f, p1f, e2f, p2f) = (
-                e1.as_floats(),
-                p1.as_floats(),
-                e2.as_floats(),
-                p2.as_floats(),
-            );
-            let out = hep_columns::angles::delta_r_slice(&e1f, &p1f, &e2f, &p2f);
-            Ok(Array::Event(Values::float(kind, round_vec(kind, out))))
+    use hep_columns::angles::{delta_r, delta_r_slice, delta_r_to_event};
+    separation(
+        "delta_r",
+        [eta1, phi1],
+        [eta2, phi2],
+        |[eta1, phi1], [eta2, phi2]| delta_r_slice(eta1, phi1, eta2, phi2),
+        |offsets, [eta1, phi1], [eta2, phi2]| delta_r_to_event(offsets, eta1, phi1, eta2, phi2),
+        |v| delta_r(v[0], v[1], v[2], v[3]),
+    )
+}
+
+/// How far apart the directions `first` and `second` are, each its `N` coordinates: by the kernel
+/// `slices` where all lie value beside value (one per event, or members of the same lists), by
+/// `to_event` where a list is measured against one direction per event, and otherwise by `each`,
+/// one value at a time.
+fn separation<const N: usize>(
+    what: &str,
+    first: [&Array; N],
+    second: [&Array; N],
+    slices: impl Fn([&[f64]; N], [&[f64]; N]) -> Vec<f64>,
+    to_event: impl Fn(&[usize], [&[f64]; N], [&[f64]; N]) -> hep_columns::Jagged<f64>,
+    each: impl Fn(&[f64]) -> f64,
+) -> Result<Array> {
+    let arrays = [first, second].concat();
+    let alike = |of: [&Array; N]| {
+        let same = |a: &Array| a.events() == of[0].events() && a.offsets() == of[0].offsets();
+        of.iter().all(|array| same(array))
+    };
+    let columns: Option<Vec<&Values>> = arrays.iter().map(|array| array.values()).collect();
+    let columns = columns
+        .filter(|_| first[0].events() == second[0].events() && alike(first) && alike(second));
+    let Some(columns) = columns else {
+        return formula(&arrays, what, each);
+    };
+    let kind = float_kind(&columns);
+    let floats: Vec<_> = columns.iter().map(|values| values.as_floats()).collect();
+    // The coordinates of the first direction, or of the second, from member `from` to `to`.
+    let one = |from: usize, to: usize| std::array::from_fn(|at| &floats[at][from..to]);
+    let two = |from: usize, to: usize| std::array::from_fn(|at| &floats[N + at][from..to]);
+    let (len, other_len) = (floats[0].len(), floats[N].len());
+    match (first[0].offsets(), second[0].offsets()) {
+        (None, None) => {
+            let apart = slices(one(0, len), two(0, len));
+            Ok(Array::Event(rounded_to(kind, apart)))
         }
-        (
-            Array::Object {
-                offsets: o1,
-                values: e1,
-            },
-            Array::Object {
-                offsets: o2,
-                values: p1,
-            },
-            Array::Object {
-                offsets: o3,
-                values: e2,
-            },
-            Array::Object {
-                offsets: o4,
-                values: p2,
-            },
-        ) if o1 == o2 && o1 == o3 && o1 == o4 => {
-            let kind = float_kind(&[e1, p1, e2, p2]);
-            let base = o1.first().copied().unwrap_or(0);
-            let end = o1.last().copied().unwrap_or(0);
-            let (e1f, p1f, e2f, p2f) = (
-                e1.as_floats(),
-                p1.as_floats(),
-                e2.as_floats(),
-                p2.as_floats(),
-            );
-            let out = hep_columns::angles::delta_r_slice(
-                &e1f[base..end],
-                &p1f[base..end],
-                &e2f[base..end],
-                &p2f[base..end],
-            );
-            let offsets = if base == 0 {
-                o1.clone()
-            } else {
-                Arc::new(o1.iter().map(|&o| o - base).collect())
-            };
-            Ok(Array::Object {
-                offsets,
-                values: Values::float(kind, round_vec(kind, out)),
-            })
+        (Some(offsets), Some(others)) if offsets == others => {
+            let (base, end) = (offsets[0], offsets[offsets.len() - 1]);
+            let apart = rounded_to(kind, slices(one(base, end), two(base, end)));
+            match base {
+                0 => Ok(Array::laid_out(Some(offsets), apart)),
+                _ => Ok(Array::of_lists(
+                    offsets.iter().map(|o| o - base).collect(),
+                    apart,
+                )),
+            }
         }
-        (
-            Array::Object {
-                offsets: o1,
-                values: e1,
-            },
-            Array::Object {
-                offsets: o2,
-                values: p1,
-            },
-            Array::Event(e2),
-            Array::Event(p2),
-        ) if o1 == o2 && o1.len() == e2.len() + 1 && e2.len() == p2.len() => {
-            let kind = float_kind(&[e1, p1, e2, p2]);
-            let (e1f, p1f, e2f, p2f) = (
-                e1.as_floats(),
-                p1.as_floats(),
-                e2.as_floats(),
-                p2.as_floats(),
-            );
-            let out = hep_columns::angles::delta_r_to_event(o1, &e1f, &p1f, &e2f, &p2f);
-            Ok(Array::Object {
-                offsets: Arc::new(out.offsets),
-                values: Values::float(kind, round_vec(kind, out.values)),
-            })
+        (Some(offsets), None) => {
+            let apart = to_event(offsets, one(0, len), two(0, other_len));
+            Ok(Array::of_lists(
+                apart.offsets,
+                rounded_to(kind, apart.values),
+            ))
         }
-        _ => formula(&[eta1, phi1, eta2, phi2], "delta_r", |v| {
-            hep_columns::angles::delta_r(v[0], v[1], v[2], v[3])
-        }),
+        _ => formula(&arrays, what, each),
     }
 }
 
@@ -1069,17 +968,8 @@ pub(crate) fn formula(
     what: &str,
     function: impl Fn(&[f64]) -> f64,
 ) -> Result<Array> {
-    let offsets = arrays.iter().find_map(|array| match array {
-        Array::Object { offsets, .. } => Some(offsets),
-        _ => None,
-    });
-    let columns: Vec<&Values> = arrays
-        .iter()
-        .filter_map(|array| match array {
-            Array::Event(values) | Array::Object { values, .. } => Some(values),
-            Array::Constant(_) => None,
-        })
-        .collect();
+    let offsets = arrays.iter().find_map(|array| array.offsets());
+    let columns: Vec<&Values> = arrays.iter().filter_map(|array| array.values()).collect();
     let mut kind = float_kind(&columns);
     for array in arrays {
         if let Array::Constant(constant) = array {
@@ -1110,13 +1000,7 @@ pub(crate) fn formula(
         kind.round(function(&at))
     });
     let values = Values::float(kind, values.collect());
-    Ok(match offsets {
-        Some(offsets) => Array::Object {
-            offsets: offsets.clone(),
-            values,
-        },
-        None => Array::Event(values),
-    })
+    Ok(Array::laid_out(offsets, values))
 }
 
 /// A bit operation on whole numbers with a fixed second value, value by value, keeping the kind.
@@ -1228,15 +1112,9 @@ pub(crate) fn choose(condition: &Array, yes: &Array, no: &Array) -> Result<Array
         _ => {}
     }
     let parts = [condition, yes, no];
-    let offsets = parts.iter().find_map(|part| match part {
-        Array::Object { offsets, .. } => Some(offsets),
-        _ => None,
-    });
+    let offsets = parts.iter().find_map(|part| part.offsets());
     let events = condition.events().unwrap_or(0);
-    let kind_of = |array: &Array| match array {
-        Array::Constant(_) => None,
-        Array::Event(values) | Array::Object { values, .. } => Some(values.kind),
-    };
+    let kind_of = |array: &Array| array.values().map(|values| values.kind);
     let kind = match (kind_of(yes), kind_of(no), yes, no) {
         (Some(a), Some(b), ..) => a.with(b),
         (Some(a), None, _, Array::Constant(c)) | (None, Some(a), Array::Constant(c), _) => {
@@ -1269,11 +1147,5 @@ pub(crate) fn choose(condition: &Array, yes: &Array, no: &Array) -> Result<Array
         ),
         _ => unreachable!("one kind"),
     };
-    Ok(match offsets {
-        Some(offsets) => Array::Object {
-            offsets: offsets.clone(),
-            values,
-        },
-        None => Array::Event(values),
-    })
+    Ok(Array::laid_out(offsets, values))
 }

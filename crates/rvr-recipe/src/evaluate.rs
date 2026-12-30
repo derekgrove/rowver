@@ -335,7 +335,7 @@ impl<'a> Scope<'a> {
         if name == "if" {
             let condition = self.evaluate(&arguments[0])?;
             return match condition {
-                Array::Constant(crate::Constant::Truth(truth)) => {
+                Array::Constant(Constant::Truth(truth)) => {
                     self.evaluate(&arguments[if truth { 1 } else { 2 }])
                 }
                 condition => f::choose(
@@ -364,8 +364,8 @@ impl<'a> Scope<'a> {
             false => f::summed(arrays, name, of),
         };
         let text = |array: &Array, what: &str| match array {
-            Array::Constant(crate::Constant::Text(text)) => Ok(text.clone()),
-            Array::Constant(crate::Constant::Missing(key)) => {
+            Array::Constant(Constant::Text(text)) => Ok(text.clone()),
+            Array::Constant(Constant::Missing(key)) => {
                 Err(lacking(key, &format!("{what} in {name}")))
             }
             _ => Err(problem(format!("{name} needs {what} as text"))),
@@ -406,8 +406,8 @@ impl<'a> Scope<'a> {
             "first" => f::nth(&arrays[0], 0, &arrays[1], "first")?,
             "nth" => {
                 let position = match &arrays[1] {
-                    Array::Constant(crate::Constant::Whole(position)) => position,
-                    Array::Constant(crate::Constant::Missing(key)) => return Err(lacking(key, "the position in nth")),
+                    Array::Constant(Constant::Whole(position)) => position,
+                    Array::Constant(Constant::Missing(key)) => return Err(lacking(key, "the position in nth")),
                     _ => return Err(problem("nth needs a fixed whole number for the position, the same for every event, counting from 0, such as nth(Jet_pt, 1, -1)")),
                 };
                 let position = usize::try_from(*position).map_err(|_| {
@@ -439,8 +439,7 @@ impl<'a> Scope<'a> {
                 hep_columns::bits::bit_and(v, m)
             })?,
             "shift_right" => {
-                if matches!(arrays[1], Array::Constant(crate::Constant::Whole(places)) if places < 0)
-                {
+                if matches!(arrays[1], Array::Constant(Constant::Whole(places)) if places < 0) {
                     return Err(problem(
                         "shift_right cannot shift by a negative number of bits",
                     ));
@@ -481,16 +480,16 @@ impl<'a> Scope<'a> {
                 let found =
                     match (&arrays[0], &arrays[1]) {
                         (
-                            Array::Constant(crate::Constant::Text(whole)),
-                            Array::Constant(crate::Constant::Text(part)),
+                            Array::Constant(Constant::Text(whole)),
+                            Array::Constant(Constant::Text(part)),
                         ) => whole.contains(part.as_str()),
-                        (Array::Constant(crate::Constant::Missing(_)), _)
-                        | (_, Array::Constant(crate::Constant::Missing(_))) => false,
+                        (Array::Constant(Constant::Missing(_)), _)
+                        | (_, Array::Constant(Constant::Missing(_))) => false,
                         _ => return Err(problem(
                             "contains needs two pieces of text, as contains(sample.kind, 'sig')",
                         )),
                     };
-                Array::Constant(crate::Constant::Truth(found))
+                Array::Constant(Constant::Truth(found))
             }
             "mass" => f::summed_mass(arrays)?,
             "pt" => kinematic(Momentum::pt, false)?,
