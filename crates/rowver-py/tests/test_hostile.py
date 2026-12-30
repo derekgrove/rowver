@@ -1,7 +1,7 @@
-"""The Python package on files at the edges and past them: files of no rows, files cut short or
-changed, headers that promise what no file holds, and optional packages that are not installed.
-The files are those of the conformance corpus. Run from this crate's folder, after
-`maturin develop`: `python -m unittest discover tests`."""
+"""Edge-case and hostile-input tests for the `rowver` Python package: zero-row files, truncated or
+corrupted files, invalid headers, and missing optional dependencies. Uses fixtures from the
+conformance corpus. Run from `crates/rowver-py` after `maturin develop`:
+`python -m unittest discover tests`."""
 
 import json
 import pathlib
@@ -32,19 +32,19 @@ VALID = pathlib.Path(__file__).resolve().parents[3] / "tests" / "conformance" / 
 
 
 def parts(whole):
-    """A file's arrays (the magic before them included), and its header."""
+    """Split raw `.rvr` bytes into `(prefix_and_arrays, parsed_header_dict)`."""
     length = int.from_bytes(whole[-12:-8], "little")
     return whole[:-12 - length], json.loads(whole[-12 - length:-12])
 
 
 def framed(arrays, header):
-    """The bytes of a file of these arrays (the magic before them included) and this header."""
+    """Assemble raw `.rvr` bytes from `arrays` (including leading magic) and a `header` dict."""
     text = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode()
     return arrays + text + len(text).to_bytes(4, "little") + arrays[:8]
 
 
 class NoRows(unittest.TestCase):
-    """A file whose cuts kept no event: every way of reading it gives nothing, of the right type."""
+    """Zero-row files: every read API returns empty arrays with the expected dtypes and schemas."""
 
     @classmethod
     def setUpClass(cls):
@@ -106,7 +106,7 @@ class NoRows(unittest.TestCase):
 
 
 class Damaged(unittest.TestCase):
-    """Files cut short, changed, or with a header no press writes: each refused with rowver.Error."""
+    """Truncated, tampered, or malformed `.rvr` files must be rejected with `rowver.Error`."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="rowver-py-")
@@ -115,7 +115,7 @@ class Damaged(unittest.TestCase):
         self.whole = (VALID / "fixture-signed.rvr").read_bytes()
 
     def refused(self, contents):
-        """What opening a file of these bytes says, which must be a rowver.Error that names it."""
+        """Write `contents` to `self.path`, assert `rowver.open` raises `rowver.Error` naming the file, and return the message."""
         self.path.write_bytes(contents)
         with self.assertRaises(rowver.Error) as refused:
             rowver.open(self.path)
@@ -129,7 +129,7 @@ class Damaged(unittest.TestCase):
         for length in sorted(lengths):
             with self.subTest(length=length):
                 self.refused(self.whole[:length])
-        # With itself added it ends as a file does, but no array takes the bytes of the first copy.
+        # Concatenating the file with itself preserves the trailing footer, but leaves unreferenced bytes before the second header.
         for added in [b"\n", b"\0" * 8, self.whole]:
             with self.subTest(added=len(added)):
                 self.refused(self.whole + added)
@@ -192,10 +192,10 @@ class Damaged(unittest.TestCase):
 
 
 class WithoutOptionalPackages(unittest.TestCase):
-    """NumPy alone reads every column; what needs another package says which, and how to install it."""
+    """NumPy alone reads every column; operations requiring optional packages raise a clear ImportError."""
 
     def setUp(self):
-        # None in sys.modules makes an import of that name fail as if it were not installed.
+        # Setting entries to None in sys.modules simulates uninstalled optional dependencies.
         missing = mock.patch.dict(sys.modules, {"awkward": None, "pandas": None, "pyarrow": None})
         missing.start()
         self.addCleanup(missing.stop)

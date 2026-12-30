@@ -1385,7 +1385,43 @@ fn a_column_is_added_in_place_to_a_2_gb_file_reading_none_of_its_arrays() {
     };
     let (data, laid) =
         rowver::write::stream(written, vec![("noise".into(), source(0))], 4, &path.0).unwrap();
-    rowver::write::write_laid(&json!({"rowver": 15, "data": data}), laid).unwrap();
+    let mut recipe = common::text("");
+    recipe["format"] = "rvr-recipe".into();
+    recipe["columns"] = json!(["noise"]);
+    let initial = common::sealed(json!({
+        "rowver": 15,
+        "data": data,
+        "made": {
+            "study": "big",
+            "built": "2026-10-18T00:00:00Z",
+            "by": "rowver tests",
+            "toolchain": {
+                "program": "rvr",
+                "version": "15.0.0",
+                "rowver": "15",
+                "commit": "0123456789abcdef0123456789abcdef01234567",
+                "compiler": "rustc 1.91.0 (f8297e351 2025-10-28)",
+                "target": "aarch64-apple-darwin"
+            },
+            "recipe": recipe,
+            "samples": common::text(""),
+            "lock": common::text(""),
+            "files": {
+                "A": {
+                    "events": {"choose": "all"},
+                    "files": {
+                        "./a.root": {
+                            "tree": "Events",
+                            "uuid": "31e851e4-b994-11f1-ba5c-000000000001",
+                            "entries": rows
+                        }
+                    },
+                    "metadata": {"events_read": rows, "events_total": rows}
+                }
+            }
+        }
+    }));
+    rowver::write::write_laid(&initial, laid).unwrap();
     drop(spool);
     drop(spooled);
     let size = std::fs::metadata(&path).unwrap().len();
@@ -1410,7 +1446,12 @@ fn a_column_is_added_in_place_to_a_2_gb_file_reading_none_of_its_arrays() {
         .as_array_mut()
         .unwrap()
         .extend(records);
+    header["made"]["recipe"]["columns"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("small"));
     rowver::write::data_sealed(&mut header["data"]).unwrap();
+    let header = common::sealed(header);
     change.finish(&header).unwrap();
     drop(locked);
     let took = started.elapsed();

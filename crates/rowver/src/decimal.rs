@@ -1,21 +1,20 @@
-//! Exact decimal numbers: the `nice` fact's rule (docs/FORMAT.md §4), and a JSON number read as
-//! the value it writes, whatever its spelling.
+//! Exact base-10 arithmetic for computing `nice` column bounds (`docs/FORMAT.md` §4)
+//! and comparing JSON numbers independently of text spelling.
 
-/// The number `m × 10^p`, with no trailing zero in `m` (zero is `0 × 10^0`), so that two equal
-/// numbers are equal values.
+/// Normalized decimal `m × 10^p` with no trailing zeros in `m` (`0` is `0 × 10^0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Decimal {
     m: i128,
     p: i32,
 }
 
-/// How many decimal digits `m` has (1 for 0).
+/// Count the base-10 digits of `|m|` (returns 1 for 0).
 fn digits(m: i128) -> u32 {
     m.unsigned_abs().checked_ilog10().map_or(1, |log| log + 1)
 }
 
 impl Decimal {
-    /// `m × 10^p`, its trailing zeros taken into `p`.
+    /// Normalize `m × 10^p` by stripping trailing zeros from `m` into `p`.
     fn new(mut m: i128, mut p: i32) -> Decimal {
         if m == 0 {
             return Decimal { m: 0, p: 0 };
@@ -27,17 +26,17 @@ impl Decimal {
         Decimal { m, p }
     }
 
-    /// A whole number.
+    /// Construct a `Decimal` from an exact integer.
     pub(crate) fn whole(x: i128) -> Decimal {
         Decimal::new(x, 0)
     }
 
-    /// A double's shortest decimal: the digits canonical JSON writes for it.
+    /// Convert an `f64` to its exact shortest decimal representation (matching canonical JSON).
     pub(crate) fn of(x: f64) -> Decimal {
         Decimal::parse(&crate::json::float(x)).expect("canonical JSON writes a decimal number")
     }
 
-    /// The JSON number `text` exactly, when its significant digits fit (38 of them).
+    /// Parse a JSON number literal exactly into `Decimal`, returning `None` if it exceeds 38 significant digits.
     pub(crate) fn parse(text: &str) -> Option<Decimal> {
         let (negative, rest) = text
             .strip_prefix('-')
@@ -74,7 +73,7 @@ impl Decimal {
         })
     }
 
-    /// The whole number it is, when it is one that fits.
+    /// Convert to an exact `i128` if this decimal is an integer within `i128` range.
     pub(crate) fn to_whole(self) -> Option<i128> {
         u32::try_from(self.p)
             .ok()
@@ -82,7 +81,7 @@ impl Decimal {
             .and_then(|scale| scale.checked_mul(self.m))
     }
 
-    /// The double nearest to it; past the largest double, the largest.
+    /// Convert to the nearest `f64`, clamping overflow to `±f64::MAX`.
     pub(crate) fn to_f64(self) -> f64 {
         let x: f64 = format!("{}e{}", self.m, self.p)
             .parse()
@@ -94,7 +93,7 @@ impl Decimal {
         }
     }
 
-    /// `10^(e − 1)`, `e` the power of ten of its first significant digit.
+    /// Two-significant-digit step size `10^(e - 1)`, where `e` is the leading digit's power of ten.
     fn step(self) -> Decimal {
         Decimal {
             m: 1,
@@ -102,7 +101,7 @@ impl Decimal {
         }
     }
 
-    /// The multiple of its step at or below it, or at or above it.
+    /// Round `self` outward to two significant digits (toward `+∞` if `up`, toward `-∞` otherwise).
     fn outward(self, up: bool) -> Decimal {
         let n = digits(self.m);
         if self.m == 0 || n <= 2 {
@@ -116,7 +115,7 @@ impl Decimal {
         )
     }
 
-    /// The sum of two small decimals.
+    /// Exact sum of two small decimals.
     fn add(self, other: Decimal) -> Decimal {
         let p = self.p.min(other.p);
         let scaled = |d: Decimal| d.m * 10_i128.pow((d.p - p) as u32);
@@ -124,9 +123,8 @@ impl Decimal {
     }
 }
 
-/// `nice` of `lim`'s ends: each rounded outward to two significant digits, and the high end raised
-/// by its step when the two are then equal (by 1 when it is 0, or the kind holds whole numbers and
-/// its step is below 1).
+/// Compute `nice` axis bounds from `[low, high]`: round outward to 2 significant digits, bumping
+/// `high` by one step (or 1 when `high == 0` or `whole && step < 1`) if both ends collapse.
 pub(crate) fn nice(low: Decimal, high: Decimal, whole: bool) -> [Decimal; 2] {
     let (low, mut high) = (low.outward(false), high.outward(true));
     if low == high {

@@ -1,4 +1,4 @@
-//! `rvr reproduce`: write a file's study back out of it, press it again, and compare the two.
+//! `rvr reproduce`: extracts a file's embedded study texts, re-presses them, and diffs the result.
 
 use crate::options::Options;
 use crate::plan::{Asked, At, Choose, On, Place};
@@ -15,7 +15,7 @@ pub const USAGE: &str = "usage:
                                            (FILE's folder when not given); --texts writes the
                                            three texts and presses nothing";
 
-/// The study texts a checked header carries, and its study's name.
+/// Extracts the embedded `recipe.toml`, `samples.toml`, `samples.lock`, and study name from a validated header.
 pub(crate) fn study_texts(header: &serde_json::Value) -> (Texts, String) {
     let made = &header["made"];
     let text = |name: &str| made[name]["text"].as_str().unwrap_or_default().to_owned();
@@ -27,9 +27,8 @@ pub(crate) fn study_texts(header: &serde_json::Value) -> (Texts, String) {
     (texts, made["study"].as_str().unwrap_or_default().to_owned())
 }
 
-/// The folder a file's lock (`lock`, its text) has its relative paths from: `study`, or else the
-/// folder FILE is in, or, through a link, the folder of the file it names when only that one holds
-/// every relative input (press keeps a link in its study to a file on another disk).
+/// Resolves the base directory for relative input paths in `lock`: uses `--study` if given,
+/// otherwise `file`'s directory (or its symlink target's directory if only that holds all relative inputs).
 pub(crate) fn base(file: &Path, study: Option<&Path>, lock: &str) -> Result<PathBuf, String> {
     if let Some(folder) = study {
         return Ok(folder.to_path_buf());
@@ -65,8 +64,8 @@ pub(crate) fn base(file: &Path, study: Option<&Path>, lock: &str) -> Result<Path
     })
 }
 
-/// Reproduce `file` into `dir`, reading relative inputs from `study` (FILE's folder when `None`);
-/// with `texts_only`, only write its texts there.
+/// Reproduces `file` into `dir`, resolving relative inputs from `study` (or `file`'s directory);
+/// if `texts_only` is true, writes only the three study files without pressing.
 fn run(
     file: &Path,
     dir: Option<PathBuf>,
@@ -86,11 +85,14 @@ fn run(
     for missing in local.filter(|_| !texts_only) {
         let at = crate::samples::resolve::local(missing, &base)?;
         if !at.exists() {
-            // Only a relative path is read from the study folder.
-            return Err(match Path::new(missing).is_relative() && !crate::samples::resolve::in_home(missing) {
-                true => format!("{missing}, which the lock names, is not in {}. The lock's relative paths are from the study folder: name it with --study FOLDER.", base.display()),
-                false => format!("{missing}, recorded in samples.lock, not found ({}): restore it at that path", at.display()),
-            });
+            // Only relative paths (not `~`-expanded or absolute ones) depend on `--study`.
+            if Path::new(missing).is_relative() && !crate::samples::resolve::in_home(missing) {
+                return Err(format!("{missing}, which the lock names, is not in {}. The lock's relative paths are from the study folder: name it with --study FOLDER.", base.display()));
+            }
+            return Err(format!(
+                "{missing}, recorded in samples.lock, not found ({}): restore it at that path",
+                at.display()
+            ));
         }
     }
     let dir = dir.unwrap_or_else(|| file.with_extension("reproduced"));
@@ -137,8 +139,7 @@ fn run(
     ))
 }
 
-/// What in `dir` a reproduce would press over: any `.rvr` file, and any of the texts it writes
-/// that holds other than what it would write there.
+/// Lists existing `.rvr` files or conflicting study texts in `dir` that `reproduce` refuses to overwrite.
 fn in_the_way(dir: &Path, written: &[(&str, &String)]) -> Vec<String> {
     let mut there: Vec<String> = std::fs::read_dir(dir)
         .into_iter()
@@ -158,7 +159,7 @@ fn in_the_way(dir: &Path, written: &[(&str, &String)]) -> Vec<String> {
     there
 }
 
-/// `rvr reproduce` with its options: the exit status.
+/// Entry point for `rvr reproduce`; returns the CLI exit status.
 pub fn main(options: &Options) -> u8 {
     let workers = match crate::options::workers(options) {
         Ok(workers) => workers,

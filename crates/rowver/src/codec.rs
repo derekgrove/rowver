@@ -1,48 +1,46 @@
-//! One zstd frame as a file holds it (docs/FORMAT.md §7): a chunk's byte lane, or a spooled piece's;
-//! and the byte lanes of values.
+//! Zstd framing (`docs/FORMAT.md` §7) and byte-lane shuffling/unshuffling for column chunks and spooled pieces.
 
 use crate::{invalid, Result};
 use std::cell::RefCell;
 use zstd::zstd_safe::{self, CCtx, CParameter, DCtx};
 
-/// The zstd level every frame is written at.
+/// Fixed zstd compression level used for all written frames.
 const LEVEL: i32 = 1;
 
 std::thread_local! {
-    /// This thread's compressor, at `LEVEL` and with a content checksum: each frame is one call of it.
+    /// Thread-local zstd compressor configured at `LEVEL` with content checksums enabled.
     static PACKER: RefCell<CCtx<'static>> = RefCell::new({
         let mut packer = CCtx::create();
-        // A level and a flag zstd has: neither can fail.
+        // Both level and checksum flag are always valid zstd parameters.
         packer.set_parameter(CParameter::CompressionLevel(LEVEL)).expect("zstd has this level");
         packer.set_parameter(CParameter::ChecksumFlag(true)).expect("zstd has content checksums");
         packer
     });
-    /// This thread's decompressor.
+    /// Thread-local zstd decompressor.
     static UNPACKER: RefCell<DCtx<'static>> = RefCell::new(DCtx::create());
 }
 
-/// Whether zstd's failure `code` is `kind`: a failure is its kind's number, negated.
+/// Return true if zstd error code `code` matches `kind` (zstd encodes errors as negated enum codes).
 fn is(code: zstd_safe::ErrorCode, kind: zstd_safe::zstd_sys::ZSTD_ErrorCode) -> bool {
     code == (kind as usize).wrapping_neg()
 }
 
-/// The most bytes a zstd frame of `size` bytes is let to declare: a 128 KiB block can be one
-/// byte repeated, so a damaged header cannot ask for more memory than its span could fill.
+/// Upper bound on decoded size for a `size`-byte zstd frame (accounts for 128 KiB RLE blocks)
+/// to prevent corrupt headers from triggering unbounded allocations.
 pub(crate) fn most(size: usize) -> usize {
     size.saturating_mul(1 << 15).saturating_add(1 << 17)
 }
 
-/// The largest window a frame may ask for: 2^27 bytes, which every zstd library reads by default.
+/// Maximum permitted zstd window size (128 MiB, matching standard zstd decoder defaults).
 const WINDOW: u64 = 1 << 27;
 
-/// The refusal of a frame that breaks docs/FORMAT.md §7.
+/// Format a zstd frame validation error for `place`.
 fn broken(place: &str, what: &str) -> crate::Error {
     invalid(format!("{place}: zstd frame {what} (docs/FORMAT.md §7): the file is corrupt or non-conforming; re-copy or re-press it"))
 }
 
-/// Check a frame's header (RFC 8878 §3.1.1.1), the first bytes of its array: the zstd magic, no
-/// dictionary, a content checksum, a window of at most 2^27 bytes, and a declared content size,
-/// when it has one, of `expected` bytes, those of what it `holds`.
+/// Validate a zstd frame header (RFC 8878 §3.1.1.1): checks magic, reserved bits, no dictionary,
+/// content checksum flag, window <= 128 MiB, and optional declared content size == `expected`.
 pub(crate) fn frame(head: &[u8], expected: usize, place: &str, holds: &str) -> Result<()> {
     if head.get(..4) != Some(&[0x28, 0xB5, 0x2F, 0xFD][..]) {
         return Err(broken(place, "does not begin with the zstd magic 28 b5 2f fd (no skippable frame or other data comes first)"));
@@ -105,7 +103,7 @@ pub(crate) fn frame(head: &[u8], expected: usize, place: &str, holds: &str) -> R
     Ok(())
 }
 
-/// Every value's first byte, then every value's second byte, and so on.
+/// Transpose `w`-byte elements into `w` contiguous byte lanes (byte 0 of all elements, then byte 1, etc.).
 pub(crate) fn shuffle(raw: &[u8], w: usize) -> Vec<u8> {
     let count = raw.len() / w;
     if w == 1 || count == 0 {
@@ -120,10 +118,10 @@ pub(crate) fn shuffle(raw: &[u8], w: usize) -> Vec<u8> {
     out
 }
 
-/// Values `w` bytes wide put back together from their byte lanes, `n` values each.
+/// Interleave `w` byte lanes of `n` elements back into contiguous `w`-byte values.
 pub(crate) fn merge<L: AsRef<[u8]>>(lanes: &[L], w: usize, n: usize) -> Vec<u8> {
     let mut values = vec![0; n * w];
-    // Each width its own loop of known bounds; lanes that are not `w` of `n` bytes, as they come.
+    // Use specialized fixed-width loops for common sizes when all lanes have exact length `n`.
     let whole = lanes.len() == w && lanes.iter().all(|lane| lane.as_ref().len() == n);
     match w {
         2 if whole => fill::<2, L>(&mut values, lanes),
@@ -140,7 +138,7 @@ pub(crate) fn merge<L: AsRef<[u8]>>(lanes: &[L], w: usize, n: usize) -> Vec<u8> 
     values
 }
 
-/// `values`, `W` bytes each, filled from their `W` lanes of as many bytes as there are values.
+/// Interleave `W` fixed-width lanes into `values`.
 fn fill<const W: usize, L: AsRef<[u8]>>(values: &mut [u8], lanes: &[L]) {
     let n = values.len() / W;
     let lanes: [&[u8]; W] = std::array::from_fn(|lane| &lanes[lane].as_ref()[..n]);
@@ -151,11 +149,11 @@ fn fill<const W: usize, L: AsRef<[u8]>>(values: &mut [u8], lanes: &[L]) {
     }
 }
 
-/// Bytes stored as one frame.
+/// Compress `raw` into a single zstd frame with content checksum enabled.
 pub(crate) fn pack(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(zstd_safe::compress_bound(raw.len()));
     let packed = PACKER.with_borrow_mut(|packer| packer.compress2(&mut out, raw));
-    // A buffer of the bound's size: it cannot fail.
+    // Output capacity is sized via compress_bound, so compression cannot fail.
     packed.unwrap_or_else(|code| {
         panic!(
             "zstd could not compress {} bytes: {}",
@@ -167,8 +165,8 @@ pub(crate) fn pack(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The bytes of exactly one zstd frame (docs/FORMAT.md §7) that fills `packed` and gives exactly
-/// `expected` bytes, those of what it `holds` (as "its chunk's lane"), with the content checksum it states.
+/// Decompress and validate a single zstd frame (`docs/FORMAT.md` §7) occupying all of `packed`,
+/// verifying its checksum and exact uncompressed size `expected`.
 pub(crate) fn unpack(packed: &[u8], expected: usize, place: &str, holds: &str) -> Result<Vec<u8>> {
     if expected > most(packed.len()) {
         return Err(broken(place, &format!("is too small to hold {holds}")));

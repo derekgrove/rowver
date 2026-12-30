@@ -1,25 +1,24 @@
-//! What an expression is checked for when a recipe is read, before any event is: every function it
-//! calls exists and is given its number of values, the fixed values some take are of their kind,
-//! and a true-or-false value stands wherever one is needed, as far as the text tells.
+//! Static validation of recipe expressions at parse time: verifies function names, argument
+//! counts, constant-argument types, and boolean contexts without reading event data.
 
 use crate::array::{text_refused, Constant, Operator};
 use crate::evaluate::uncallable;
 use crate::parse::Expression;
 use std::collections::BTreeMap;
 
-/// What an expression gives, as far as its text tells.
+/// Static value category inferred from an expression's syntax alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Sort {
     Truth,
     Number,
     Text,
-    /// A branch, a sample's field, or what depends on one.
+    /// A branch, sample field, or expression whose type depends on runtime data.
     Unknown,
 }
 
 use Sort::*;
 
-/// What two values of one result give together: a truth only when both are.
+/// Combine two static sorts from alternative branches (returns `Truth` only when both are `Truth`).
 fn either(a: Sort, b: Sort) -> Sort {
     match (a, b) {
         (Truth, Truth) => Truth,
@@ -28,7 +27,7 @@ fn either(a: Sort, b: Sort) -> Sort {
     }
 }
 
-/// Words for a value that must be a true-or-false one and is not; none when it may be.
+/// Return an error message if `sort` cannot be used in a boolean context (`what`).
 pub(crate) fn untrue(sort: Sort, what: &str) -> Option<String> {
     match sort {
         Number => Some(format!("{what} needs a true-or-false value, not a number: to test a number, compare it, as x != 0")),
@@ -37,7 +36,7 @@ pub(crate) fn untrue(sort: Sort, what: &str) -> Option<String> {
     }
 }
 
-/// Whether function `name` takes a list per event, never a fixed value, as its value `at`.
+/// Return true if parameter `at` of function `name` requires a per-event list rather than a constant.
 fn list_at(name: &str, at: usize) -> bool {
     match name {
         "count" | "sum" | "any" | "all" | "least" | "greatest" | "least_index"
@@ -67,14 +66,14 @@ fn list_at(name: &str, at: usize) -> bool {
     }
 }
 
-/// The checks of one recipe's expressions: what each defined name gives, and the problems found.
+/// Static checker state for a recipe's expressions: known `[define]` sorts and accumulated diagnostics.
 pub(crate) struct Checks<'a> {
     pub sorts: &'a BTreeMap<String, Sort>,
     pub said: Vec<String>,
 }
 
 impl Checks<'_> {
-    /// What `expression` gives, saying every problem its text shows.
+    /// Infer the static sort of `expression` and record any static errors in `self.said`.
     pub fn sort(&mut self, expression: &Expression) -> Sort {
         use Expression::{Binary, Call, In, Name, Negate, Not, Pick, Sample};
         match expression {
@@ -135,7 +134,7 @@ impl Checks<'_> {
         }
     }
 
-    /// What an operator gives of values that give `a` and `b`, saying what it cannot take.
+    /// Infer the static sort of a binary operator over `a` and `b`, recording any type mismatches.
     fn binary(&mut self, operator: Operator, a: Sort, b: Sort) -> Sort {
         use Operator::*;
         match operator {
@@ -164,8 +163,7 @@ impl Checks<'_> {
         }
     }
 
-    /// What a call gives, saying every problem with its name, its number of values, and the
-    /// fixed values it takes.
+    /// Validate a function call's name, arity, and literal arguments, returning its static sort.
     fn call(&mut self, name: &str, arguments: &[Expression]) -> Sort {
         let sorts: Vec<Sort> = arguments
             .iter()
@@ -270,7 +268,7 @@ impl Checks<'_> {
     }
 }
 
-/// The value an expression writes in, a number with a `-` before it among them.
+/// Extract a literal constant from `expression`, including unary-negated numeric literals.
 fn literal(expression: &Expression) -> Option<Constant> {
     match expression {
         Expression::Constant(constant) => Some(constant.clone()),
@@ -283,8 +281,7 @@ fn literal(expression: &Expression) -> Option<Constant> {
     }
 }
 
-/// Whether an expression is one fixed value for every event: a number, text or truth written
-/// in, or a field of the sample.
+/// Return true if `expression` is a scalar constant or `sample.*` metadata lookup.
 fn fixed(expression: &Expression) -> bool {
     matches!(expression, Expression::Constant(_) | Expression::Sample(_))
 }

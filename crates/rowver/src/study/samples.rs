@@ -1,50 +1,50 @@
-//! `samples.toml`, as docs/SPEC.md §3 gives it, read on rails into the samples it makes. Nothing is
-//! looked up: the files a sample asks for are resolved later, into `samples.lock`.
+//! Strict parser for `samples.toml` (docs/SPEC.md §3), expanding eras, trees, places, and
+//! metadata into `Sample` definitions without accessing files on disk.
 
 use super::{nonempty, nonempty_texts, unknown, Problems};
 use crate::choice::Events;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The keys of the top level, of `[defaults]` and of a `[[sample]]`.
+/// Allowed keys at top level, in `[defaults]`, and in `[[sample]]`.
 const TOP: [&str; 6] = ["format", "version", "places", "defaults", "eras", "sample"];
 const DEFAULTS: [&str; 6] = ["tree", "eras", "events", "choose", "seed", "metadata"];
 const SAMPLE: [&str; 10] = [
     "name", "label", "files", "tree", "trees", "eras", "events", "choose", "seed", "metadata",
 ];
 
-/// Whether rvr gives every sample this metadata key (a press's counts, and `file`), which samples.toml may not.
+/// Returns whether `key` is a reserved metadata field populated automatically by `rvr`.
 pub fn given(key: &str) -> bool {
     rvr_recipe::ADDED.contains(&key) || key == "file"
 }
 
-/// What mends a samples.toml that leaves out its header or a table: lines to write in.
+/// Required format header line for `samples.toml`.
 pub const FORMAT: &str = "format = \"rvr-samples\"";
-/// The version line a samples.toml begins with, after its format.
+/// Required version header line for `samples.toml`.
 pub const VERSION: &str = "version = 1";
-/// The tables every samples.toml has, empty or not, in their order.
+/// Required top-level tables in `samples.toml`, in order.
 pub const TABLES: [&str; 3] = ["[places]", "[defaults]", "[eras]"];
 
-/// One sample, as samples.toml makes it.
+/// Expanded sample definition produced from `samples.toml`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
-    /// What every tool calls it: ASCII letters, digits, `_` and `-`.
+    /// Programmatic identifier (ASCII letters, digits, `_`, `-`).
     pub name: String,
-    /// What plots show.
+    /// Human-readable plot label.
     pub label: String,
-    /// Which `[[sample]]` it was made from, counting from 1.
+    /// 1-based index of the originating `[[sample]]` entry in `samples.toml`.
     pub entry: usize,
-    /// Its `files`, placeholders filled: paths, URLs and patterns.
+    /// Expanded file paths, URLs, and glob patterns.
     pub files: Vec<String>,
-    /// The tree it reads in every file.
+    /// ROOT TTree name read from each file.
     pub tree: String,
-    /// What it reads of its entries.
+    /// Event selection policy.
     pub events: Events,
-    /// Its metadata, `{file}` still to be filled once its one file is known.
+    /// Sample metadata (retaining `{file}` placeholders until resolution).
     pub metadata: Map<String, Value>,
 }
 
-/// Every sample `text` makes, in order, or every problem with it.
+/// Parses and validates `samples.toml` text into expanded `Sample` definitions, collecting all errors.
 pub fn read(text: &str) -> Result<Vec<Sample>, Problems> {
     let doc: toml::Table = text
         .parse()
@@ -109,13 +109,13 @@ pub fn read(text: &str) -> Result<Vec<Sample>, Problems> {
             _ => p.say(unknown("[defaults]", key, &DEFAULTS) + &metadata_hint(key)),
         }
     }
-    // A default of the wrong form is said once, for [defaults], and no sample takes it.
+    // Validate `[defaults]` fields once and omit malformed defaults when expanding samples.
     let mut usable = defaults.clone();
     let wrong = defaults_forms(&defaults, &eras, &mut p);
     for key in &wrong {
         usable.remove(*key);
     }
-    // Each era's values, its text filled from [places] and {era}: said once, for the era.
+    // Expand `[places]` and `{era}` placeholders inside each era table once.
     let mut era_values: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
     for (era, values) in &eras {
         if !is_name(era) {
@@ -134,7 +134,7 @@ pub fn read(text: &str) -> Result<Vec<Sample>, Problems> {
             if vars.contains_key(key) {
                 p.say(format!("{place} {key}: a place has this name too, so {{{key}}} would mean two things: name one of them otherwise"));
             }
-            // One that cannot be filled is said here, and kept as written so its uses say nothing more.
+            // Keep unexpandable values verbatim so downstream sample expansion does not repeat the error.
             let value = filled(value, &known, &place, &mut p).unwrap_or_else(|| json(value));
             filled_in.insert(key.clone(), value);
         }
@@ -167,7 +167,7 @@ pub fn read(text: &str) -> Result<Vec<Sample>, Problems> {
             _ => p.say(format!("sample {} must be a table", index + 1)),
         }
     }
-    // A default seed is used by a random sample that gives none of its own.
+    // Require `[defaults].seed` to be used by at least one random sample without its own seed.
     let own_seed = |s: &Sample| {
         entries[s.entry - 1]
             .as_table()
@@ -197,8 +197,7 @@ pub fn read(text: &str) -> Result<Vec<Sample>, Problems> {
     p.or(samples)
 }
 
-/// The samples one `[[sample]]` makes: one per era and per tree; `defaults` without the keys of
-/// the wrong form, `wrong`, which were said for [defaults].
+/// Expands a single `[[sample]]` table across its configured eras and trees, appending to `out`.
 fn expand(
     body: &toml::Table,
     entry: usize,
@@ -344,7 +343,7 @@ fn expand(
         _ => empty.clone(),
     };
     for era in &era_list {
-        // An era's values, filled once, are what files and metadata read alike.
+        // Combine `[places]`, era values, and `{era}` for both file path and metadata placeholder expansion.
         let mut vars = places.clone();
         let mut metadata = Map::new();
         if let Some(era) = era {
@@ -360,7 +359,7 @@ fn expand(
         for file in &files {
             reachable(file, &place, p);
         }
-        // Merged first, so that a default text the sample replaces is never filled for it.
+        // Merge sample overrides onto defaults before expanding placeholders so overridden defaults are ignored.
         let mut merged = mine(defaults);
         merged.extend(mine(body));
         for (key, value) in merged {
@@ -391,8 +390,7 @@ fn expand(
     }
 }
 
-/// Check that each value of `[defaults]` has its form, even when every sample gives its own: the
-/// keys that do not.
+/// Validates `[defaults]` field types regardless of whether samples override them, returning invalid keys.
 fn defaults_forms(
     defaults: &toml::Table,
     eras: &toml::Table,
@@ -433,12 +431,12 @@ fn defaults_forms(
     wrong.into_iter().map(|(key, _)| key).collect()
 }
 
-/// For a key no sample or default has: where metadata goes.
+/// Appends a hint pointing users toward `metadata = { ... }` when an unknown key appears on a sample/default.
 fn metadata_hint(key: &str) -> String {
     format!(" Metadata goes in its own table: metadata = {{ {key} = … }}.")
 }
 
-/// A sample's event choice, from its `events`, `choose` and `seed` (or `[defaults]`'s).
+/// Parses a sample's `events`, `choose`, and `seed` settings into an `Events` policy.
 fn events(
     events: Option<&toml::Value>,
     choose: Option<&toml::Value>,
@@ -490,7 +488,7 @@ fn events(
     }
 }
 
-/// Say so when a `files` entry is neither a local path nor a URL of a form rvr reads.
+/// Validates that a `files` entry is a supported local path or URL form (`root://`, `davs://`, `https://`).
 fn reachable(file: &str, place: &str, p: &mut Problems) {
     if file.contains("://")
         && !["root://", "davs://", "https://"]
@@ -518,9 +516,10 @@ fn reachable(file: &str, place: &str, p: &mut Problems) {
     }
     let (folder, name) = super::split(file);
     if ["", ".", "..", "~"].contains(&name) {
-        let pattern = match name.is_empty() {
-            true => format!("{file}*.root"),
-            false => format!("{file}/*.root"),
+        let pattern = if name.is_empty() {
+            format!("{file}*.root")
+        } else {
+            format!("{file}/*.root")
         };
         p.say(format!("{place}: {file:?} names a folder: name its files, or a pattern of them, such as {pattern:?}"));
     }
@@ -529,7 +528,7 @@ fn reachable(file: &str, place: &str, p: &mut Problems) {
     }
 }
 
-/// Check the `metadata` table of `table`, when it has one.
+/// Validates a table's optional `metadata` subtable.
 fn metadata_of(table: &toml::Table, place: &str, p: &mut Problems) {
     match table.get("metadata") {
         None => {}
@@ -540,8 +539,7 @@ fn metadata_of(table: &toml::Table, place: &str, p: &mut Problems) {
     }
 }
 
-/// Check metadata: each key a name a recipe reads as `sample.KEY`, not one rvr gives; each value
-/// text, a whole number, a finite float, a truth value, or a list or table of these.
+/// Validates sample metadata keys (valid recipe identifiers, non-reserved) and value types/depth.
 pub(super) fn metadata(values: &toml::Table, place: &str, p: &mut Problems) {
     for (key, value) in values {
         if !rvr_recipe::plain(key) || key == "sample" {
@@ -558,11 +556,10 @@ pub(super) fn metadata(values: &toml::Table, place: &str, p: &mut Problems) {
     }
 }
 
-/// The lists and tables a metadata value may nest: a sample's metadata lies 5 deep in a header of
-/// at most `DEEPEST` levels (docs/FORMAT.md §1).
+/// Maximum container nesting allowed inside a sample metadata value (leaving 5 levels for header wrappers).
 const NESTING: usize = crate::json::DEEPEST - 5;
 
-/// Say what in `value` is not metadata; how many lists and tables it nests, itself among them.
+/// Validates a metadata TOML value recursively and returns its container nesting depth.
 fn value_ok(value: &toml::Value, place: &str, p: &mut Problems) -> usize {
     match value {
         toml::Value::Datetime(_) => p.say(format!(
@@ -593,7 +590,7 @@ fn value_ok(value: &toml::Value, place: &str, p: &mut Problems) -> usize {
     0
 }
 
-/// Whether text can be a sample's or era's name: ASCII letters, digits, `_` and `-`, at least one.
+/// Returns whether `text` is a valid sample or era identifier (non-empty ASCII alphanumeric, `_`, `-`).
 pub(crate) fn is_name(text: &str) -> bool {
     !text.is_empty()
         && text
@@ -601,9 +598,8 @@ pub(crate) fn is_name(text: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
-/// Text made into a name, as CMS dataset names write numbers: `.` becomes `p`, every other run of
-/// characters a name cannot hold becomes one `_`, and `_` is trimmed from both ends. "300/292.5"
-/// is "300_292p5"; "ST s-channel (13.6 TeV)" is "ST_s-channel_13p6_TeV".
+/// Sanitizes arbitrary text into a valid identifier: `.` becomes `p`, invalid runs collapse to `_`,
+/// and leading/trailing `_` are trimmed (e.g. `"300/292.5"` -> `"300_292p5"`).
 pub(crate) fn as_name(text: &str) -> String {
     let mut out = String::new();
     for c in text.chars() {
@@ -618,8 +614,7 @@ pub(crate) fn as_name(text: &str) -> String {
     out.trim_matches('_').to_string()
 }
 
-/// `text` with its `{NAME}` placeholders filled from `vars` (and `{file}` kept, in metadata, for
-/// resolve to fill), or `None` with the problem said.
+/// Expands `{NAME}` placeholders in `text` from `vars` (preserving `{file}` inside metadata for resolve).
 fn fill(
     text: &str,
     vars: &Map<String, Value>,
@@ -668,7 +663,7 @@ fn fill(
     Some(out)
 }
 
-/// A metadata value with every text in it filled, as `fill` fills one, or `None` with the problem said.
+/// Recursively expands `{NAME}` placeholders in a metadata TOML value and converts it to JSON.
 fn filled(
     value: &toml::Value,
     vars: &Map<String, Value>,
@@ -691,7 +686,7 @@ fn filled(
     }
 }
 
-/// A sample's metadata with each text's `{file}` the name of its one file of `files`; `None` when there is not one.
+/// Substitutes `{file}` in metadata strings with the basename of a single-file sample; returns `None` if `{file}` appears with multiple files.
 pub fn file_filled(metadata: &Map<String, Value>, files: &[&str]) -> Option<Map<String, Value>> {
     fn fill(value: &mut Value, name: Option<&str>) -> bool {
         match value {

@@ -1,4 +1,4 @@
-//! A file's ed25519 signature: who pressed it, and that nothing in its header changed since.
+//! Ed25519 header signing and strict RFC 8032 verification (docs/FORMAT.md §9).
 
 use crate::json::canonical_object;
 use crate::rvr::{digest, hex};
@@ -6,8 +6,8 @@ use crate::{invalid, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{json, Value};
 
-/// The SHA-256 a signature signs: of the canonical JSON of `rowver`, `data`, `made` and
-/// `derived`, the parts every checksum covers.
+/// Computes the SHA-256 digest signed by `signature`: canonical JSON of `rowver`, `data`,
+/// `made`, and `derived`.
 pub(crate) fn signed_digest(header: &Value) -> Result<String> {
     let members = header.as_object().into_iter().flatten();
     let signed =
@@ -15,12 +15,12 @@ pub(crate) fn signed_digest(header: &Value) -> Result<String> {
     Ok(digest(canonical_object(signed)?.as_bytes()))
 }
 
-/// The public key of a secret key, as 64 hexadecimal characters.
+/// Returns the Ed25519 public key for `secret` as 64 lowercase hexadecimal characters.
 pub fn public_key(secret: &[u8; 32]) -> String {
     hex(SigningKey::from_bytes(secret).verifying_key().as_bytes())
 }
 
-/// Sign a whole header, putting its `signature` last.
+/// Signs `header` with `secret`, placing the `signature` object at the end of the header.
 pub fn sign(header: &mut Value, secret: &[u8; 32]) -> Result<()> {
     let key = SigningKey::from_bytes(secret);
     let sum = signed_digest(header)?;
@@ -36,8 +36,8 @@ pub fn sign(header: &mut Value, secret: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
-/// The key that signed a header, or `None` when it is not signed. A signature that does not
-/// hold, because the header changed after it was signed, is refused.
+/// Verifies `header`'s Ed25519 signature if present, returning the signer's hex public key.
+/// Returns `Ok(None)` for unsigned headers and an error if the signature is malformed or invalid.
 pub(crate) fn verify(header: &Value) -> Result<Option<String>> {
     let Some(signature) = header.get("signature") else {
         return Ok(None);
@@ -99,7 +99,7 @@ pub(crate) fn verify(header: &Value) -> Result<Option<String>> {
     Ok(Some(key.to_owned()))
 }
 
-/// The field's prime p, 2^255 − 19, and the group's order L, 2^252 + 27742317777372353535851937790883648493, little-endian.
+/// Field prime p = 2^255 - 19 and subgroup order L = 2^252 + 27742317777372353535851937790883648493 (little-endian).
 const PRIME: [u8; 32] = [
     0xed, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
@@ -109,19 +109,19 @@ const ORDER: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
 ];
 
-/// Whether the little-endian number `a` is below `b`, of as many bytes.
+/// Returns whether little-endian unsigned integer `a` is strictly less than `b`.
 fn below(a: &[u8], b: &[u8]) -> bool {
     a.iter().rev().cmp(b.iter().rev()) == std::cmp::Ordering::Less
 }
 
-/// Whether a point's encoding is canonical: its y, the bits below the sign of x, below p.
+/// Returns whether an Ed25519 compressed point has canonical y-coordinate (`y < p`).
 fn encoded(point: &[u8; 32]) -> bool {
     let mut y = *point;
     y[31] &= 0x7f;
     below(&y, &PRIME)
 }
 
-/// Bytes written as lowercase hexadecimal, exactly `N` of them.
+/// Decodes exactly `N` bytes from `2 * N` lowercase hexadecimal characters.
 pub fn bytes<const N: usize>(text: &str) -> Result<[u8; N]> {
     let wrong = || {
         invalid(format!(

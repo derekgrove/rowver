@@ -15,15 +15,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// One file in a listed folder.
+/// One file entry returned by a WebDAV PROPFIND directory listing.
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// Its name as the listing spells it, percent-encoded as in a URL.
+    /// Filename as returned by the server (percent-encoded as in a URL).
     pub name: String,
     pub bytes: u64,
 }
 
-/// The HTTPS door and path of a storage location, or why it has none.
+/// Resolves a `root://`, `davs://`, or `https://` storage URL to its HTTPS `(origin, path)` pair.
 pub fn door(url: &str) -> Result<(String, String), String> {
     let rest = ["root://", "davs://", "https://"]
         .iter()
@@ -51,12 +51,12 @@ pub fn door(url: &str) -> Result<(String, String), String> {
     Ok((format!("https://{authority}"), path))
 }
 
-/// The HTTPS URL a storage location is read from: its door's, and its path there.
+/// Resolves a storage URL (`root://`, `davs://`, or `https://`) to its concrete HTTPS URL.
 pub fn https(at: &str) -> Result<String, String> {
     door(at).map(|(origin, path)| format!("{origin}{path}"))
 }
 
-/// The text inside the first `<…:name>` or `<name>` element of `xml`.
+/// Extracts the inner text of the first `<...:name>` or `<name>` XML element in `xml`.
 fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     let mut at = 0;
     while let Some(found) = xml[at..].find(name) {
@@ -78,7 +78,7 @@ fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-/// The files (not folders) of a PROPFIND answer, sorted by name.
+/// Parses file entries (excluding collections/directories) from a WebDAV PROPFIND XML response, sorted by name.
 fn entries(xml: &str) -> Vec<Entry> {
     let mut entries = Vec::new();
     for block in xml.split("response>").filter(|b| b.contains("href>")) {
@@ -107,7 +107,7 @@ fn entries(xml: &str) -> Vec<Entry> {
     entries
 }
 
-/// XML text with its entities and character references (`&amp;`, `&#38;`, `&#x26;`) decoded.
+/// Decodes XML named entities and numeric character references (`&amp;`, `&#38;`, `&#x26;`).
 fn unescaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -120,7 +120,7 @@ fn unescaped(text: &str) -> String {
             "gt" => Some('>'),
             "quot" => Some('"'),
             "apos" => Some('\''),
-            // Digits alone, of a character XML allows (never 0).
+            // Numeric XML character reference (digits only; NUL is disallowed in XML).
             _ => match name.strip_prefix("#x") {
                 Some(hex) => hex
                     .bytes()
@@ -152,7 +152,7 @@ fn unescaped(text: &str) -> String {
     out + rest
 }
 
-/// A URL's percent-encoded name decoded, if it decodes to UTF-8.
+/// Percent-decodes a URL path segment, returning `None` on invalid escapes or non-UTF-8 bytes.
 pub(crate) fn decoded(name: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(name.len());
     let mut rest = name.as_bytes();
@@ -171,24 +171,24 @@ pub(crate) fn decoded(name: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-// Storage under load refuses requests for minutes at a time (EOS answers 403), so a press asks
-// again for about 13 minutes before it gives up on a request; resolve and check, for 50 s.
-/// The seconds a press waits between tries of a request that failed at a busy storage.
+// Busy grid storage (e.g. EOS returning 403 under load) can recover after several minutes:
+// `press` retries for ~13 minutes total, while `samples resolve`/`check` retry for 50 seconds.
+/// Backoff delays (in seconds) between retries for remote reads during `rvr press`.
 pub const READING: &[u64] = &[5, 15, 30, 60, 120, 240, 300];
-/// The seconds `rvr samples` waits between tries of a listing or a digest.
+/// Backoff delays (in seconds) between retries for directory listings and HEAD digests.
 pub const ASKING: &[u64] = &[5, 15, 30];
 
-/// What a read answers when it stops waiting because another input failed.
+/// Sentinel message returned when a retry wait is cancelled because another input aborted the press.
 pub const STOPPED: &str = "Another input failed";
 
-/// The seconds a press waits with no answer from any storage before it asks about the network.
+/// Quiet period (seconds) without any remote response before probing for a network outage.
 pub const QUIET: u32 = 120;
-/// The seconds after a first probe that found no door before the network is asked again.
+/// Delay (seconds) between two failed connectivity probes before declaring the network unreachable.
 pub const AGAIN: u32 = 15;
-/// The seconds the doors asked are given to take a connection.
+/// TCP connect timeout (seconds) for connectivity probe checks.
 const REACH: u32 = 5;
 
-/// A second of waiting; in a debug build, `RVR_SECOND_MS` milliseconds when set, for the tests.
+/// Returns one logical retry second (overridable via `RVR_SECOND_MS` in debug builds for tests).
 pub fn second() -> Duration {
     #[cfg(debug_assertions)]
     if let Some(ms) = std::env::var("RVR_SECOND_MS")
@@ -200,17 +200,15 @@ pub fn second() -> Duration {
     Duration::from_secs(1)
 }
 
-/// What the reads of one press share while they wait: `stop` ends every wait.
+/// Shared cancellation flag and optional press-wide network-outage detector.
 #[derive(Default)]
 pub struct Watch {
     pub stop: AtomicBool,
-    /// For a press, what tells the network gone from one storage down.
+    /// Press-only outage tracker distinguishing a local network outage from a single down door.
     heard: Option<Heard>,
 }
 
-/// What a press heard: when it began and, in milliseconds after that, when a storage last
-/// answered, and how many answers there were; the doors (see `Last`); the one read asking about
-/// the network; and why the network was taken to be gone.
+/// Press-wide remote response timestamps, known doors, and single-flight outage probe state.
 struct Heard {
     quiet: Duration,
     again: Duration,
@@ -222,9 +220,8 @@ struct Heard {
     gone: std::sync::OnceLock<String>,
 }
 
-/// Each door by whether its own last reply was an answer, with its addresses (looked up once, when
-/// it first answers); and when (in milliseconds after the press began) a probe last found no door
-/// that takes a connection, with how many answers there were.
+/// Per-door reachability status with cached resolved socket addresses, plus timestamp/answer count
+/// of the first failed probe (`doubt`).
 #[derive(Default)]
 struct Last {
     doors: std::collections::BTreeMap<String, (bool, Option<Vec<std::net::SocketAddr>>)>,
@@ -232,7 +229,7 @@ struct Last {
 }
 
 impl Watch {
-    /// A press's watch: the network asked about after `quiet` with no answer, and again after `again`.
+    /// Creates a press-mode `Watch` that probes after `quiet` without replies and confirms after `again`.
     pub fn press(quiet: Duration, again: Duration) -> Self {
         let heard = Heard {
             quiet,
@@ -250,18 +247,18 @@ impl Watch {
         }
     }
 
-    /// Whether this watch belongs to a press (where unresolved DNS names wait like busy doors).
+    /// Returns whether this watch belongs to a press (where DNS errors retry like busy doors).
     fn in_press(&self) -> bool {
         self.heard.is_some()
     }
 
-    /// A server at `host` (`host:port`) answered.
+    /// Records a successful response from `host` (`host:port`) in unit tests.
     #[cfg(test)]
     pub fn heard_from(&self, host: &str) {
         self.note(Some(host), true);
     }
 
-    /// Record whether `door` (`host:port`, when it is a known storage door) answered a request.
+    /// Records whether `door` (`host:port`, if a known storage door) replied to a request.
     pub fn note(&self, door: Option<&str>, answered: bool) {
         let Some(heard) = &self.heard else {
             return;
@@ -285,7 +282,7 @@ impl Watch {
             }
             first
         };
-        // Looked up once it has answered (its name resolves then), outside the lock.
+        // Resolve and cache the door's socket addresses outside the lock on its first successful reply.
         if look_up {
             use std::net::ToSocketAddrs;
             let found = door.to_socket_addrs().into_iter().flatten().collect();
@@ -295,7 +292,7 @@ impl Watch {
         }
     }
 
-    /// Whether the network is gone, asked by a read that waits; when it is, every wait stops.
+    /// Checks whether the press should abort due to a network outage (single-flight across threads).
     pub fn lost(&self) -> bool {
         let Some(heard) = &self.heard else {
             return false;
@@ -306,7 +303,7 @@ impl Watch {
         if heard.asking.swap(true, Ordering::AcqRel) {
             return false;
         }
-        // Let go however `ask` ends.
+        // Always clear `asking` on exit, even if probing unwinds.
         struct Asking<'a>(&'a AtomicBool);
         impl Drop for Asking<'_> {
             fn drop(&mut self) {
@@ -317,10 +314,8 @@ impl Watch {
         self.ask(heard)
     }
 
-    /// Once no storage has answered for `quiet`, the doors that answered are asked: those whose
-    /// last reply was an answer or, when every one fails, all of them. When none takes a
-    /// connection twice, `again` apart, with no answer meanwhile, the press stops: the network is
-    /// gone, or, when every door that answered is of one site, that site down cannot be told from it.
+    /// Probes previously responsive doors after `quiet` elapses without replies; stops the press
+    /// if two probes `again` apart both fail with zero intervening responses.
     fn ask(&self, heard: &Heard) -> bool {
         let now = || heard.began.elapsed().as_millis() as u64;
         let answers = heard.answers.load(Ordering::Relaxed);
@@ -331,7 +326,7 @@ impl Watch {
         }
         let (names, addresses, one_site): (Vec<String>, Vec<std::net::SocketAddr>, bool) = {
             let last = lock(&heard.last);
-            // A doubt stands only while nothing has answered since.
+            // Only honor a prior failed probe if no storage response arrived since.
             let doubt = last.doubt.filter(|(_, then)| *then == answers);
             if doubt
                 .is_some_and(|(at, _)| now().saturating_sub(at) < heard.again.as_millis() as u64)
@@ -344,7 +339,7 @@ impl Watch {
                 .filter(|(_, (_, addresses))| addresses.is_some())
                 .collect();
             let up: Vec<_> = known.iter().copied().filter(|(_, (up, _))| *up).collect();
-            // One site when every door that answered is of it (SPEC §7.4.5), though only those up may be asked.
+            // Classify as single-site if every previously responsive door belongs to one site (SPEC §7.4.5).
             let sites: BTreeSet<String> = known.iter().map(|(door, _)| domain(door)).collect();
             let one_site = sites.len() == 1;
             let asked = match (up.is_empty(), known.is_empty()) {
@@ -361,7 +356,7 @@ impl Watch {
         };
         let found = reachable(&names, &addresses, second() * REACH);
         let mut last = lock(&heard.last);
-        // A door that connects, or an answer while it was asked, says the network works.
+        // Either a live TCP connect or any new response confirms the network is still up.
         if found || heard.answers.load(Ordering::Relaxed) > answers {
             last.doubt = None;
             heard.answer.fetch_max(now(), Ordering::Relaxed);
@@ -371,37 +366,37 @@ impl Watch {
             last.doubt = Some((now(), answers));
             return false;
         }
-        let said = match one_site {
-            true => format!(
+        let said = if one_site {
+            format!(
                 "no storage has answered, and the doors asked, all at one site, take no connection now ({}): rvr cannot tell that site down from the network gone, so it stops and keeps what it read",
                 names.join(", ")
-            ),
-            false => format!(
+            )
+        } else {
+            format!(
                 "no storage has answered, and none that answered earlier in this press takes a connection now ({}): the network seems to be gone",
                 names.join(", ")
-            ),
+            )
         };
         let _ = heard.gone.set(said);
         self.stop.store(true, Ordering::Release);
         true
     }
 
-    /// Why the network was taken to be gone, if it was.
+    /// Returns the outage explanation message if the press was stopped by network loss.
     pub fn gone(&self) -> Option<String> {
         self.heard.as_ref()?.gone.get().cloned()
     }
 }
 
-/// The `host:port` of an `https://` URL as `door` gives it.
+/// Extracts normalized lowercase `host:port` (defaulting to `:443`) from an `https://` URL.
 pub fn host_port(url: &str) -> Option<String> {
     let authority = url.strip_prefix("https://")?.split('/').next()?;
     let port = if authority.contains(':') { "" } else { ":443" };
     Some(authority.to_ascii_lowercase() + port)
 }
 
-/// The site a door (`host:port`) is at, as the WLCG door list groups its doors: the list's own
-/// site for a door it lists; else the longest site the list names that its host is, or ends in
-/// after a `.`; else a site of its own, its host (docs/SPEC.md §7.4.5).
+/// Maps `door` (`host:port`) to its WLCG site name: exact registry match, longest matching site
+/// suffix, or the host itself (docs/SPEC.md §7.4.5).
 fn domain(door: &str) -> String {
     type Sites = (HashMap<(String, u16), String>, BTreeSet<String>);
     static SITES: std::sync::OnceLock<Sites> = std::sync::OnceLock::new();
@@ -430,8 +425,8 @@ fn domain(door: &str) -> String {
         .unwrap_or(host)
 }
 
-/// Whether any of `addresses`, or of the addresses `names` (`host:port`) have now, takes a TCP
-/// connection within `within`, every one asked at once.
+/// Attempts concurrent TCP connects to cached `addresses` and freshly resolved `names`, returning
+/// true as soon as any connection succeeds within `within`.
 fn reachable(names: &[String], addresses: &[std::net::SocketAddr], within: Duration) -> bool {
     use std::net::ToSocketAddrs;
     let (said, answers) = std::sync::mpsc::channel();
@@ -443,7 +438,7 @@ fn reachable(names: &[String], addresses: &[std::net::SocketAddr], within: Durat
     for &address in addresses {
         connect(address, said.clone());
     }
-    // A name looked up again, in case its addresses moved; one slow to resolve is left to finish.
+    // Also re-resolve DNS in case endpoints rotated; detached threads let slow resolvers time out cleanly.
     for name in names {
         let (name, said) = (name.clone(), said.clone());
         std::thread::spawn(move || {
@@ -465,7 +460,7 @@ fn reachable(names: &[String], addresses: &[std::net::SocketAddr], within: Durat
     false
 }
 
-/// `ask` until it succeeds, retrying after each of `waits` while `passing` says it may and the watch runs.
+/// Retries `ask` according to `waits` while `passing` classifies errors as transient and `watch` is active.
 pub fn patiently<T, E>(
     waits: &[u64],
     watch: &Watch,
@@ -496,7 +491,7 @@ pub fn patiently<T, E>(
     }
 }
 
-/// How long `waits` waits in all, in words.
+/// Formats total retry attempt count and duration for `waits` (in seconds or rounded minutes).
 pub fn waited(waits: &[u64]) -> String {
     let seconds: u64 = waits.iter().sum();
     match seconds {
@@ -509,7 +504,7 @@ pub fn waited(waits: &[u64]) -> String {
     }
 }
 
-/// A remote read, retried while it fails with `Error::Remote`; `STOPPED` once the watch stops.
+/// Retries a remote `hep-root` read on `Error::Remote`, stopping early with `STOPPED` if `watch` triggers.
 pub fn read_again<T>(
     waits: &[u64],
     watch: &Watch,
@@ -534,7 +529,7 @@ pub fn read_again<T>(
     })
 }
 
-/// What storage that refuses a request without a grid proxy needs.
+/// Error hint appended when remote storage returns 401/403 and no usable grid proxy was presented.
 const UNPROXIED: &str =
     "it needs a grid proxy, and there is none usable (rvr proxy says why, and what to run)";
 
@@ -552,11 +547,11 @@ thread_local! {
     static ACTIVE_GET: RefCell<Option<(String, String, u64)>> = const { RefCell::new(None) };
 }
 
-/// Holds `ACTIVE_GET` while a request is under way.
+/// RAII guard populating thread-local `ACTIVE_GET` metadata during a single-range read.
 struct ActiveGetGuard;
 
 impl ActiveGetGuard {
-    /// A request of the `len` bytes at `offset` of the file `shown`, at least one.
+    /// Records an active non-empty byte-range request (`offset..offset + len`) for `shown`.
     fn enter(offset: u64, len: usize, shown: &str) -> Self {
         let asked = format!("bytes={offset}-{}", offset + len as u64 - 1);
         let name = shown.rsplit('/').next().unwrap_or("").to_owned();
@@ -571,8 +566,7 @@ impl Drop for ActiveGetGuard {
     }
 }
 
-/// Tell `watch` whether the storage of a request answered, when it is at one of the `doors` opened;
-/// this thread what failed, to say why; and, with `RVR_TRACE` set, standard error of each GET.
+/// Observer callback updating `watch` door liveness, thread-local `LAST_FAILURE`, and `RVR_TRACE` logs.
 fn observe(event: &RemoteEvent, watch: &Watch, doors: &Mutex<HashSet<String>>) {
     let door = |url: &str| host_port(url).filter(|door| lock(doors).contains(door));
     let tracing = || std::env::var_os("RVR_TRACE").is_some();
@@ -615,7 +609,7 @@ fn observe(event: &RemoteEvent, watch: &Watch, doors: &Mutex<HashSet<String>>) {
                 message: message.clone(),
             }));
             match kind {
-                // An answer, noted and traced as it came.
+                // HTTP status responses were already recorded by the matching `Response` event.
                 RemoteFailure::NotFound
                 | RemoteFailure::Unauthorized
                 | RemoteFailure::Forbidden { .. }
@@ -664,7 +658,7 @@ fn clean_detail(raw: &str) -> String {
     }
 }
 
-/// What a `hep-root` [`RemoteFailure`] means for its file (`Fault`).
+/// Maps a `hep-root` [`RemoteFailure`] variant to an `rvr` [`Fault`].
 fn fault_of_remote(kind: &RemoteFailure) -> Fault {
     match kind {
         RemoteFailure::NotFound => Fault::Gone,
@@ -725,12 +719,12 @@ fn describe_failure(kind: &RemoteFailure, proxied: bool, raw: &str) -> String {
                 format!("the connection to its storage broke ({detail})")
             }
         }
-        // A certificate refused, too.
+        // Includes certificate rejections and any future failure variants.
         _ => body.to_owned(),
     }
 }
 
-/// Whether a [`RemoteFailure`] may pass when asked again (returning why in plain words).
+/// Returns a plain-English reason if `kind` is transient and retryable, or `None` if permanent.
 fn passing_failure(
     kind: &RemoteFailure,
     retryable: bool,
@@ -748,21 +742,20 @@ fn passing_failure(
     may_pass.then(|| describe_failure(kind, proxied, raw))
 }
 
-/// A file's size and adler32, as its storage reports them.
+/// Remote file `(size_bytes, adler32_hex)` returned by HTTP HEAD.
 pub type Digest = (Option<u64>, Option<String>);
 
-/// HTTPS to storage doors with the grid proxy, backed by `hep_root::remote::RemoteClient`; folder
-/// listings are kept.
+/// Authenticated HTTPS client wrapper backed by `hep_root::remote::RemoteClient` with memoized WebDAV listings.
 pub struct Storage {
     client: RemoteClient,
-    /// Known storage doors (`host:port`) opened through this storage, for `Watch` probes.
+    /// Known storage doors (`host:port`) contacted through this client, for `Watch` probes.
     doors: Arc<Mutex<HashSet<String>>>,
-    /// Each folder's listing, made by the first read to ask for it while the others wait.
+    /// Cached WebDAV directory listings (computed once per folder).
     listed: super::Once<String, Result<Vec<Entry>, String>>,
     pub proxy: Option<String>,
-    /// How long a listing or digest that failed waits before it is asked again (`ASKING`).
+    /// Retry backoff schedule for PROPFIND listings and HEAD digests (`ASKING`).
     pub waits: &'static [u64],
-    /// What ends those waits early (a press's, which stops when an input fails).
+    /// Shared cancellation and outage watch.
     pub watch: Arc<Watch>,
 }
 
@@ -813,7 +806,7 @@ impl Storage {
         }
     }
 
-    /// The files of a storage folder (not its folders), listed once and then remembered.
+    /// Lists regular files (excluding subdirectories) in a remote WebDAV folder, cached per folder.
     pub fn list(&self, folder: &str) -> Result<Vec<Entry>, String> {
         self.listed.get(folder.to_owned(), || self.list_now(folder))
     }
@@ -827,7 +820,7 @@ impl Storage {
         let proxied = self.proxy.is_some();
         let headers = [("Depth", "1"), ("Content-Type", "application/xml")];
 
-        /// Why a folder was not listed: its request failed, or what else to say.
+        /// Failure detail from one WebDAV PROPFIND attempt.
         enum Unlisted {
             Failed(ObservedFailure),
             Said(String),
@@ -890,13 +883,13 @@ impl Storage {
         }
     }
 
-    /// A storage file's size and adler32 as its storage reports them, without reading it.
+    /// Queries a remote file's `(size, adler32)` via HTTP HEAD after resolving its WebDAV door.
     pub fn digest(&self, shown: &str) -> Result<Digest, Failed> {
         let https = https(shown).map_err(|why| Failed::new(Fault::Unreachable, why))?;
         self.digest_at(shown, &https)
     }
 
-    /// Ask a storage file's size and adler32 via one `HEAD` at its already-resolved HTTPS URL.
+    /// Queries a remote file's `(size, adler32)` via HTTP HEAD at an already-resolved HTTPS URL.
     pub fn digest_at(&self, shown: &str, https: &str) -> Result<Digest, Failed> {
         self.note_door(https);
         let proxied = self.proxy.is_some();
@@ -952,7 +945,7 @@ pub struct HttpsFile {
     inner: RemoteFile,
     shown: String,
     proxied: bool,
-    /// What its last failed request said, shared with whoever reads through it.
+    /// Shared remote failure tracker recording the latest fault classification.
     pub seen: Arc<Seen>,
     wire: Arc<AtomicU64>,
     fallbacks: Arc<AtomicU64>,
@@ -967,7 +960,7 @@ impl HttpsFile {
         Self::reading(storage, at, &https, len)
     }
 
-    /// The file named `shown`, read from the HTTPS URL `https` (its door's, as `https` gives it).
+    /// Opens an `HttpsFile` for `shown` at its already-resolved `https` URL with expected byte length `len`.
     pub fn reading(storage: &Storage, shown: &str, https: &str, len: u64) -> Result<Self, String> {
         storage.note_door(https);
         let inner = storage
@@ -987,7 +980,7 @@ impl HttpsFile {
         })
     }
 
-    /// The same, noting its failed requests in `seen`.
+    /// Attaches a shared `Seen` fault tracker to record failed requests.
     pub fn seeing(mut self, seen: &Arc<Seen>) -> Self {
         self.seen = seen.clone();
         self
@@ -1065,7 +1058,7 @@ impl ByteSource for HttpsFile {
     }
 }
 
-/// The tests' HTTPS storage (tests/storage), for the tests below.
+/// Local HTTPS test server (`tests/storage/server.rs`) for unit tests below.
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../tests/storage/server.rs"]
@@ -1075,7 +1068,7 @@ mod server;
 mod tests {
     use super::*;
 
-    /// A file of `bytes` on the test storage, as a press reads it.
+    /// Starts a local test HTTPS server serving `/f.root` of `bytes` length and returns a trusting `Storage`.
     fn served(bytes: usize) -> (server::Server, Storage) {
         let server = server::Server::start();
         server.put("/f.root", vec![7; bytes]);
@@ -1334,7 +1327,7 @@ mod tests {
         assert_eq!(found[2].bytes, 5);
     }
 
-    /// A read that fails its first `failing` tries with `error`, counting its tries.
+    /// Helper closure that fails the first `failing` invocations with `error`, tracking attempt count.
     fn flaky(
         failing: usize,
         error: fn() -> hep_root::Error,
@@ -1342,9 +1335,10 @@ mod tests {
     ) -> impl FnMut() -> hep_root::Result<()> + '_ {
         move || {
             tries.set(tries.get() + 1);
-            match tries.get() <= failing {
-                true => Err(error()),
-                false => Ok(()),
+            if tries.get() <= failing {
+                Err(error())
+            } else {
+                Ok(())
             }
         }
     }
@@ -1572,9 +1566,12 @@ mod tests {
     #[test]
     fn step_down_on_too_many_ranges_keeps_multipart_and_counts_wire_bytes() {
         let (server, storage) = served(40 << 20);
-        server.script(|req| match req.ranges() > 64 {
-            true => server::Answer::Status(400),
-            false => server::Answer::Serve,
+        server.script(|req| {
+            if req.ranges() > 64 {
+                server::Answer::Status(400)
+            } else {
+                server::Answer::Serve
+            }
         });
         let (wire, fallbacks) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let file = HttpsFile::reading(&storage, "f.root", &server.url("/f.root"), 40 << 20)
@@ -1606,9 +1603,12 @@ mod tests {
         let (server, storage) = served(40 << 20);
         let dense_ok = Arc::new(AtomicBool::new(false));
         let flag = dense_ok.clone();
-        server.script(move |_| match flag.load(Ordering::Relaxed) {
-            false => server::Answer::OnePart,
-            true => server::Answer::Serve,
+        server.script(move |_| {
+            if flag.load(Ordering::Relaxed) {
+                server::Answer::Serve
+            } else {
+                server::Answer::OnePart
+            }
         });
         let (wire, fallbacks) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let file = HttpsFile::reading(&storage, "f.root", &server.url("/f.root"), 40 << 20)

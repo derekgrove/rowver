@@ -1,5 +1,5 @@
-//! The records of `data.cols` (docs/FORMAT.md §4): each one's fields, kind and name, its
-//! `by_sample`, and the forms of its facts.
+//! Validation of `data.cols` records (docs/FORMAT.md §4): fields, names, types, `by_sample`
+//! checksums, and summary statistics.
 
 use super::{checksum, count, exactly, facts, field, list, nonempty, text, MEND};
 use crate::numeric::width;
@@ -7,12 +7,12 @@ use crate::{invalid, Result};
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// Whether a kind is one a flat column, or a jagged column's content, may have.
+/// Returns whether `kind` is a valid scalar type (any format type other than `"jagged"`).
 pub(super) fn flat(kind: &str) -> bool {
     kind != "jagged" && width(kind).is_ok()
 }
 
-/// The kind of the values of a column's record, and whether it holds a list of them per row.
+/// Returns `(scalar_kind, is_jagged)` for a column record.
 pub(super) fn form(record: &Value) -> (&str, bool) {
     let listed = record["kind"] == "jagged";
     let kind = if listed {
@@ -23,20 +23,21 @@ pub(super) fn form(record: &Value) -> (&str, bool) {
     (kind.as_str().unwrap_or_default(), listed)
 }
 
-/// What `form` gives, in words: `f4`, or `jagged of f4`.
+/// Formats a `(scalar_kind, is_jagged)` pair as `"f4"` or `"jagged of f4"`.
 pub(super) fn form_shown((kind, listed): (&str, bool)) -> String {
-    match listed {
-        true => format!("jagged of {kind}"),
-        false => kind.to_owned(),
+    if listed {
+        format!("jagged of {kind}")
+    } else {
+        kind.to_owned()
     }
 }
 
-/// What a kind that is none of the format's is told.
+/// Formats an invalid-type error for `kind` at `place`.
 pub(super) fn unknown_kind(place: &str, kind: &str) -> crate::Error {
     invalid(format!("{place}.kind is {kind:?}, and a kind is one of f8, f4, i8, i4, i2, i1, u8, u4, u2, u1, b1 (or jagged, for a column) (docs/FORMAT.md §4): {MEND}"))
 }
 
-/// Check a record's `by_sample`: one SHA-256 per sample, as 64 lowercase hexadecimal characters.
+/// Validates that `record["by_sample"]` contains one 64-char hex SHA-256 per sample.
 pub(super) fn by_sample(record: &Value, place: &str, samples: usize) -> Result<()> {
     let sums = list(record, place, "by_sample")?;
     if sums.len() != samples
@@ -49,7 +50,7 @@ pub(super) fn by_sample(record: &Value, place: &str, samples: usize) -> Result<(
     Ok(())
 }
 
-/// Check every column record, and that they are the columns `made.recipe.columns` names, in order.
+/// Validates all `data.cols` records and checks that their names match `made.recipe.columns` in order.
 pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
     let samples = list(data, "data", "samples")?.len();
     by_sample(&data["entry"], "data.entry", samples)?;
@@ -69,9 +70,7 @@ pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
     super::snapshot::columns(made, columns)
 }
 
-/// Check a column's record after `head` (its name, and a derived column's expression): its kind,
-/// and for a flat column its checksums and facts, for a jagged one its offsets' and content's, each
-/// array's `at` and `size` too when the file `stores` it.
+/// Validates a stored (`stores = true`) or derived (`stores = false`) column record after its leading `head` keys.
 pub(super) fn record_of(
     record: &Value,
     place: &str,

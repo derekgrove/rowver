@@ -1,6 +1,6 @@
-//! The known names nearest to a name that is not one, for "Did you mean" in a refusal.
+//! Fuzzy name matching for "Did you mean?" suggestions in error messages.
 
-/// The `names` (at most 3, nearest first) within a tenth of `asked`'s length in edits, and at least 2.
+/// Return up to 3 closest matches in `names` within edit distance `max(2, len / 10)`.
 pub fn nearest<'a>(asked: &str, names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let limit = (asked.chars().count() / 10).max(2);
     let mut ranked: Vec<(usize, &str)> = names
@@ -12,16 +12,17 @@ pub fn nearest<'a>(asked: &str, names: impl Iterator<Item = &'a str>) -> Vec<&'a
     ranked.into_iter().take(3).map(|(_, n)| n).collect()
 }
 
-/// " Did you mean: …?" with the `names` nearest to `asked`, or nothing.
+/// Format `" Did you mean: ...?"` for the closest matches to `asked`, or an empty string if none qualify.
 pub fn meant<'a>(asked: &str, names: impl Iterator<Item = &'a str>) -> String {
     let near = nearest(asked, names);
-    match near.is_empty() {
-        true => String::new(),
-        false => format!(" Did you mean: {}?", near.join(", ")),
+    if near.is_empty() {
+        String::new()
+    } else {
+        format!(" Did you mean: {}?", near.join(", "))
     }
 }
 
-/// "`place` has no key `key`", with what it takes, and the known key a slip of a letter or two away.
+/// Format an unknown-key error for `place`, listing valid `known` keys and any close suggestions.
 pub fn unknown(place: &str, key: &str, known: &[&str]) -> String {
     format!(
         "{place} has no key {key:?}; it takes {}.{}",
@@ -30,22 +31,21 @@ pub fn unknown(place: &str, key: &str, known: &[&str]) -> String {
     )
 }
 
-/// Levenshtein distance, by characters.
+/// Character-level Levenshtein edit distance.
 fn edits(a: &str, b: &str) -> usize {
     distance(a, b, false)
 }
 
-/// The edits from `a` to `b`, by characters, two neighbouring characters swapped counting as one
-/// (the optimal string alignment distance): how far a key is a slip of another (FORMAT.md §11).
+/// Optimal string alignment (restricted Damerau-Levenshtein) distance between `a` and `b`,
+/// counting adjacent transpositions as one edit (`docs/FORMAT.md` §11).
 pub fn slips(a: &str, b: &str) -> usize {
     distance(a, b, true)
 }
 
-/// The edits from `a` to `b` (insertions, deletions and replacements, and with `swaps` swaps of
-/// two neighbours), each one.
+/// Character-level edit distance (insertions, deletions, substitutions, and optionally adjacent transpositions).
 fn distance(a: &str, b: &str, swaps: bool) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    // Rows i - 2, i - 1 and i of the table of distances between prefixes.
+    // Rolling DP rows `i - 2`, `i - 1`, and `i`.
     let mut before: Vec<usize> = Vec::new();
     let mut last: Vec<usize> = (0..=b.len()).collect();
     for i in 1..=a.len() {

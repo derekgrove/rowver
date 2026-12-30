@@ -1,9 +1,9 @@
-//! How rvr replaces a file: a new one written beside it, then renamed over it.
+//! Atomic file replacement helper: writes to a staged sibling path, syncs, and renames over target.
 
 use std::path::Path;
 
-/// The file `write` makes at `staged` renamed over `target`, with its permissions, once on disk
-/// when `sync`, and once `ready` lets it; on a failure `staged` goes and `target` is as it was.
+/// Runs `write` to populate `staged`, optionally fsyncs it, validates via `ready`, and renames it
+/// over `target` (preserving permissions). Removes `staged` on any error.
 pub(crate) fn in_place<E>(
     staged: &Path,
     target: &Path,
@@ -13,11 +13,14 @@ pub(crate) fn in_place<E>(
     failed: impl Fn(&Path, std::io::Error) -> E,
 ) -> Result<(), E> {
     let put = write()
-        .and_then(|()| match sync {
-            true => std::fs::File::open(staged)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| failed(staged, e)),
-            false => Ok(()),
+        .and_then(|()| {
+            if sync {
+                std::fs::File::open(staged)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|e| failed(staged, e))
+            } else {
+                Ok(())
+            }
         })
         .and_then(|()| ready())
         .and_then(|()| {

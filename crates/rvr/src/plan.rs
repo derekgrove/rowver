@@ -1,6 +1,5 @@
-//! The Plan (docs/SPEC.md §2.4): one value of one fixed form, built only here, from the inputs
-//! the validators passed and the agreement check found to fit, owning everything the pressing
-//! core needs. Whatever the core is given, it can run.
+//! Press `Plan` construction (docs/SPEC.md §2.4): validates inputs, runs cross-file agreement
+//! checks, and bundles everything the pressing core needs so execution cannot fail on schema errors.
 
 use crate::fill::{Fill, Laid};
 use crate::reuse::Earlier;
@@ -14,33 +13,33 @@ use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-/// A column's kind, and whether it holds a list per row.
+/// Column element kind paired with whether the column holds a per-event list (jagged).
 pub type Shape = (Kind, bool);
 
-/// A stored column read: its name and expression, and its kind.
+/// Stored column specification `(name, expression)` paired with its resolved `Shape`.
 pub type Output<'a> = (&'a (String, Expression), Shape);
 
-/// By sample, the branches its files are compared on; and every name the evaluated recipe mentions.
+/// Per-sample branch schemas to verify on open, paired with all names mentioned by the recipe.
 type Compared = (Vec<HashMap<String, Branch>>, BTreeSet<String>);
 
-/// Where a press writes, and what it is of.
+/// Target paths, study identity, and optional lock state for a press.
 pub struct Place {
-    /// The folder a relative path in the lock is read from.
+    /// Study directory used to resolve relative paths in `samples.lock`.
     pub base: PathBuf,
-    /// The study's name, which the file records.
+    /// Study name recorded in the output `.rvr` header.
     pub study: String,
-    /// The file the press writes.
+    /// Output `.rvr` file path.
     pub target: PathBuf,
-    /// The file at the target, opened once for all the Plan takes from it.
+    /// Existing file state at `target`, opened once for plan inspection.
     pub at: At,
-    /// The lock on the file at the target, for a press that writes it (SPEC §8.12).
+    /// Exclusive lock on the existing target file, if present (SPEC §8.12).
     pub locked: Option<rowver::change::Locked>,
-    /// What stood at the target, taken before it was found to hold no file to lock.
+    /// Pre-lock filesystem identity at `target` when no regular file existed to lock.
     pub found: Option<Standing>,
 }
 
 impl Place {
-    /// The study named `study` pressed into `target`, where `at` was found, with no lock on it.
+    /// Creates an unlocked `Place` for inspecting or planning a study at `target`.
     pub fn unlocked(base: PathBuf, study: String, target: PathBuf, at: At) -> Self {
         Place {
             base,
@@ -53,18 +52,18 @@ impl Place {
     }
 }
 
-/// The file at a press's target, as it was found.
+/// Inspection state of an existing `.rvr` file at the press target.
 pub enum At {
-    /// No file is there, or none is looked for (a press of a file of its own).
+    /// No target file exists (or none is consulted).
     Missing,
-    /// One is there that cannot be opened: why.
+    /// A file exists at `target` but failed to open.
     Unopened(rowver::Error),
-    /// One is there: it, and what checking its header found.
+    /// A file exists and opened; carries the reader and header validation result.
     Opened(Box<rowver::rvr::Reader>, rowver::Result<()>),
 }
 
 impl At {
-    /// The file at `target` as it is now, put back first when a change to it was cut short.
+    /// Opens `target` after first rolling back any interrupted in-place edit.
     pub fn open(target: &std::path::Path) -> At {
         if let Err(why) = crate::restored(target) {
             return At::Unopened(rowver::Error::Invalid(why));
@@ -72,7 +71,7 @@ impl At {
         At::read(target)
     }
 
-    /// The file at `target` as it is now, a change to it cut short left as it is.
+    /// Inspects `target` read-only without recovering any interrupted in-place edit.
     pub fn read(target: &std::path::Path) -> At {
         match rowver::rvr::Reader::inspect(target) {
             Ok((file, checked)) => At::Opened(Box::new(file), checked),
@@ -81,7 +80,7 @@ impl At {
         }
     }
 
-    /// The file a press holds locked, read through the descriptor that holds the lock.
+    /// Inspects a locked target file through its locked file descriptor.
     pub fn held(locked: &rowver::change::Locked) -> At {
         match locked.inspect() {
             Ok((file, checked)) => At::Opened(Box::new(file), checked),
@@ -89,7 +88,7 @@ impl At {
         }
     }
 
-    /// The file when it opens with its header checked, why not when it is there and does not.
+    /// Converts `At` into an optional `Reader` result (`None` when missing, `Some(Err)` if invalid).
     pub fn file(self) -> Option<rowver::Result<rowver::rvr::Reader>> {
         match self {
             At::Missing => None,
@@ -99,16 +98,16 @@ impl At {
     }
 }
 
-/// Where each sample's choice of events comes from.
+/// Source of per-sample event selection rules.
 pub enum Choose {
-    /// samples.toml's, as the options change it.
+    /// Derived from `samples.toml` and CLI flags.
     Options(Choice),
-    /// A file's own (`made.files`), for a press of the study it carries.
+    /// Read from an existing `.rvr` file's `made.files` provenance (for `reproduce`).
     Recorded(Value),
 }
 
 impl Choose {
-    /// What a sample reads.
+    /// Returns the `Events` selection for `sample`.
     pub fn of(&self, sample: &Sample) -> Result<Events, String> {
         match self {
             Choose::Options(choice) => choice.of(sample),
@@ -118,150 +117,149 @@ impl Choose {
     }
 }
 
-/// What a press builds on, as asked.
+/// Incremental reuse mode requested for a press.
 #[derive(Clone, PartialEq, Eq)]
 pub enum On {
-    /// Nothing: every column is pressed (`--full`).
+    /// Press every column from scratch (`--full`).
     Full,
-    /// The file at the target, where it can be.
+    /// Reuse matching columns or samples from an existing target file when possible.
     Earlier,
-    /// The file at the target but for its holes of these kinds (`--fill`).
+    /// Refill only holes matching these hole kinds (`--fill`).
     Holes(Vec<String>),
-    /// Nothing, and a press that is not carried on: what it read goes when it stops.
+    /// Full one-shot press with no resumable journal (`reproduce`).
     Once,
 }
 
-/// A press as asked of the core.
+/// User-level parameters passed to [`build`].
 pub struct Asked {
-    /// Where each sample's choice of events comes from.
+    /// Event selection source.
     pub choose: Choose,
-    /// What it builds on.
+    /// Incremental reuse mode.
     pub on: On,
-    /// How many files are read at once.
+    /// Maximum concurrent input-file workers.
     pub workers: usize,
-    /// Whether the file is signed with your key, when you have one.
+    /// Whether to sign the output file if the user has an Ed25519 key.
     pub sign: bool,
 }
 
-/// One file to read, in the lock's order; `sample` is its sample's place in the lock.
+/// One input ROOT file scheduled by the plan, in `samples.lock` order.
 #[derive(Clone)]
 pub struct Input {
-    /// Its sample's place in the lock.
+    /// Index of the owning sample in `lock.samples`.
     pub sample: usize,
-    /// The tree its events are read from.
+    /// Name of the ROOT tree to read.
     pub tree: String,
-    /// The file, as the lock pins it.
+    /// Lock entry pinning this file's size, checksum, UUID, and entry count.
     pub file: File,
-    /// Where it is read: its local path, or its storage door's HTTPS URL (SPEC §2.4).
+    /// Effective read location: local path or WebDAV door HTTPS URL (SPEC §2.4).
     pub read_at: String,
-    /// For a random choice, the entries chosen in this file, ascending.
+    /// Sorted entry indices selected by random sampling, if applicable.
     pub chosen: Option<Vec<u64>>,
-    /// Building on an earlier file, the entries it kept of this file, ascending.
+    /// Sorted entry indices previously kept when adding columns to an earlier file.
     pub kept: Option<Vec<u64>>,
-    /// Building on an earlier file, its record of this file.
+    /// Prior `made.files` record for this input when reusing an earlier file.
     pub before: Option<Value>,
-    /// For a fill, the holes read, as entries `[first, last)`, each with its place among the spool's pieces.
+    /// Hole ranges `[first, last)` paired with their spool piece index (for `--fill`).
     pub ranges: Option<Vec<(u64, u64, usize)>>,
-    /// Its place among the pieces of the spool, when it is read whole.
+    /// Spool piece index when reading the file as a whole.
     pub order: usize,
-    /// For a fill, whether the file's record has no totals yet, so that its other trees are summed too.
+    /// True during `--fill` when this file has no recorded totals yet and needs secondary trees summed.
     pub unsummed: bool,
 }
 
 impl Input {
-    /// Its sample's name and its file's path: what a file's header knows it by.
+    /// Returns the `(sample_name, file_at)` header key identifying this input.
     pub fn key(&self, lock: &Lock) -> (String, String) {
         let sample = &lock.samples[self.sample];
         (sample.name.clone(), self.file.at.clone())
     }
 }
 
-/// What is taken from the earlier file at the target.
+/// Reusable data inherited from an existing target `.rvr` file.
 pub enum Base {
-    /// Nothing: there is none, `--full`, or it cannot be built on (`Plan::why`).
+    /// No reuse (missing target, `--full`, or incompatible target; see `Plan::why`).
     Nothing,
-    /// Its rows, and the columns it holds as the recipe defines them.
+    /// Reuse kept rows and unchanged columns from an earlier file.
     Columns(Earlier),
-    /// Its rows of the samples it holds as the lock does.
+    /// Reuse rows for unchanged samples while pressing newly added samples.
     Samples(Fill),
-    /// Its rows but for the holes read again: a fill.
+    /// Reuse all non-hole rows while refilling selected holes.
     Holes(Fill),
-    /// Everything: it holds the study as it is, with this many holes.
+    /// Target file is already up to date, carrying this many existing holes.
     Current(usize),
 }
 
-/// Everything the pressing core needs, and nothing more.
+/// Complete, validated execution plan for the pressing core.
 pub struct Plan {
-    /// The file the press writes.
+    /// Destination `.rvr` path.
     pub target: PathBuf,
-    /// Where it is staged while it is pressed.
+    /// Staging directory (`<target>.partial`).
     pub staging: PathBuf,
-    /// The study's name, which the file records.
+    /// Study name recorded in the output header.
     pub study: String,
-    /// The folder a relative path in the lock is read from.
+    /// Study base directory for relative paths in `samples.lock`.
     pub base: PathBuf,
-    /// The three study texts, as the file carries them.
+    /// Study source texts (`samples.toml`, `recipe.toml`, `samples.lock`).
     pub texts: Texts,
-    /// The lock, each sample's choice of events applied.
+    /// Lock file with per-sample event selection applied.
     pub lock: Lock,
-    /// Each sample's choice of events.
+    /// Per-sample event selection choices.
     pub asked: Vec<Events>,
-    /// The recipe, as checked.
+    /// Full validated recipe.
     pub recipe: Recipe,
-    /// The recipe the core evaluates: the whole one, or for a build on columns, what those read.
+    /// Subset of `recipe` evaluated by workers (full recipe, or only newly added columns).
     pub reader: Recipe,
-    /// Each stored column's kind and whether it is a list, in the recipe's order; the derived ones'.
+    /// Resolved `(Kind, is_jagged)` shape for each stored column in recipe order.
     pub kinds: Vec<Shape>,
-    /// Each derived column's kind and whether it is a list.
+    /// Resolved `(Kind, is_jagged)` shape for each derived column in recipe order.
     pub derived: Vec<Shape>,
-    /// The stored columns read, by place in the recipe; the others are copied.
+    /// Indices into `recipe.columns` of stored columns to compute (others are copied from `from`).
     pub reading: Vec<usize>,
-    /// By sample, the branches of its list its files are compared on before they are read.
+    /// Per-sample map of branches whose types must match `samples.lock` when opening files.
     pub checked: Vec<HashMap<String, Branch>>,
-    /// Every name the evaluated recipe mentions, to choose the branches fetched ahead.
+    /// All identifier names mentioned by `reader`, used to guide basket prefetching.
     pub mentions: BTreeSet<String>,
-    /// Every file, in the lock's order; and those read (a fill reads only its holes).
+    /// All lock inputs in order.
     pub work: Vec<Input>,
-    /// The files read, each with what is read of it, when they are not every one of `work` (a
-    /// fill's, a build on samples', or none); `reads()` gives them.
+    /// Subset of inputs actually read (for `--fill`, sample reuse, or no-op); accessed via [`Self::reads`].
     own_reads: Option<Vec<Input>>,
-    /// For a fill or a build on samples, how each of `work` is laid among the file's old rows.
+    /// Interleaving layout mapping `work` pieces onto existing rows (for `--fill` and sample reuse).
     pub laid: Vec<Laid>,
-    /// What is taken from the earlier file.
+    /// Reusable base state from the existing target file.
     pub from: Base,
-    /// Why the file at the target gives nothing, when it is there.
+    /// Explanation if an existing target file could not be reused.
     pub why: Option<String>,
-    /// Whether it gives nothing only for the build that made it (`why` then names both builds).
+    /// True if reuse was blocked solely by a toolchain build mismatch (`why` names both builds).
     pub other_build: bool,
-    /// How many files are read at once.
+    /// Maximum concurrent worker threads.
     pub workers: usize,
-    /// What built this rvr, as the file names it.
+    /// Build provenance object recorded in `made.toolchain`.
     pub toolchain: Value,
-    /// Whether the press keeps a journal, so that one stopped is carried on.
+    /// Whether this press maintains a resumable checkpoint journal.
     pub carries: bool,
-    /// The key the file is signed with: yours, when it is signed and you have one.
+    /// Ed25519 secret key used to sign the output file, if enabled and available.
     pub signer: Option<[u8; 32]>,
-    /// What the journal's first line says this press is.
+    /// Press identity object written to the journal header line.
     pub identity: Value,
-    /// The tool keys of the file it replaces at the target, which the new file carries.
+    /// Tool keys preserved from an existing target file.
     pub tools: serde_json::Map<String, Value>,
-    /// The lock on the file at the target, held until the press ends (SPEC §8.12).
+    /// Exclusive lock held on the target file until the press completes (SPEC §8.12).
     pub locked: Option<rowver::change::Locked>,
-    /// What stood at the target where there was no file to lock: a link to nothing, or nothing.
+    /// Pre-lock filesystem identity at `target` when no regular file existed to lock.
     pub found: Option<Standing>,
-    /// Why the file it only adds columns to cannot be changed in place, so it is written anew.
+    /// Explanation if an eligible in-place column addition must fall back to writing a new file.
     pub anew: Option<String>,
-    /// Why a press that would write the file is refused before it reads: it lies on a read-only filesystem.
+    /// Error message if `target` is on a read-only filesystem and cannot be written.
     pub refused: Option<String>,
 }
 
 impl Plan {
-    /// The files read, each with what is read of it.
+    /// Returns the inputs that workers will actually read.
     pub fn reads(&self) -> &[Input] {
         self.own_reads.as_deref().unwrap_or(&self.work)
     }
 
-    /// The stored columns read, each with its expression and kind.
+    /// Returns the stored columns to evaluate paired with their resolved shapes.
     pub fn outputs(&self) -> Vec<Output<'_>> {
         self.reading
             .iter()
@@ -270,34 +268,37 @@ impl Plan {
     }
 }
 
-/// What every command that reads events takes from a study: its inputs validated and checked together.
+/// Validated study inputs shared by commands that read events.
 pub struct Checked {
-    /// The recipe, as its validator read it.
+    /// Validated recipe.
     pub recipe: Recipe,
-    /// The lock, each sample's choice of events applied.
+    /// Lock file with per-sample event limits applied.
     pub lock: Lock,
-    /// Each sample's choice of events.
+    /// Per-sample event selections.
     pub asked: Vec<Events>,
-    /// Each stored column's kind and whether it is a list.
+    /// Resolved shapes for stored columns.
     pub kinds: Vec<Shape>,
-    /// Each derived column's kind and whether it is a list.
+    /// Resolved shapes for derived columns.
     pub derived: Vec<Shape>,
-    /// Where each file is read, by sample and file in the lock's order (`agree::doors`).
+    /// Resolved read path or WebDAV HTTPS URL per sample and file (`agree::doors`).
     pub read_at: Vec<Vec<String>>,
 }
 
-/// `lines` of the validator of `file`, each named with it.
+/// Prefixes each line of a validator error with `file:` unless already prefixed.
 fn named(file: &str, lines: &str) -> Vec<String> {
     lines
         .lines()
-        .map(|line| match line.starts_with(file) {
-            true => line.to_owned(),
-            false => format!("{file}: {line}"),
+        .map(|line| {
+            if line.starts_with(file) {
+                line.to_owned()
+            } else {
+                format!("{file}: {line}")
+            }
         })
         .collect()
 }
 
-/// A study's texts through their validators and the agreement check, or every problem found.
+/// Runs all study file validators and cross-file agreement checks, collecting every error.
 pub fn checked(texts: &Texts, choose: &Choose) -> Result<Checked, String> {
     let mut said: Vec<String> = Vec::new();
     let samples = rowver::study::samples::read(&texts.samples)
@@ -316,8 +317,7 @@ pub fn checked(texts: &Texts, choose: &Choose) -> Result<Checked, String> {
     agreed(texts, samples, recipe, lock, said, choose)
 }
 
-/// The agreement check (docs/SPEC.md §2.3) on what the validators made of `texts` (`samples`
-/// whether samples.toml passed, `said` what they refused), or every problem found.
+/// Runs the agreement checks (docs/SPEC.md §2.3) on validated study inputs, combining all errors.
 pub fn agreed(
     texts: &Texts,
     samples: bool,
@@ -334,7 +334,7 @@ pub fn agreed(
         let read_at = crate::agree::doors(&lock).map_err(|e| said.extend(e)).ok();
         let (lock, asked, problems) = crate::agree::choices(lock, choose);
         said.extend(problems);
-        // A host with no door only adds its line: the recipe is still checked against the lock.
+        // Continue checking the recipe against the lock even if a remote host lacked a WebDAV door.
         planned = Some((lock, asked, read_at));
     }
     let mut kinds = None;
@@ -360,7 +360,7 @@ pub fn agreed(
     }
 }
 
-/// Every file of the lock a press reads, in order, with what its choice reads of it.
+/// Builds the ordered list of input files to read, attaching random entry subsets when requested.
 fn inputs(lock: &Lock, asked: &[Events], read_at: &[Vec<String>]) -> Vec<Input> {
     let mut work = Vec::new();
     for (sample, s) in lock.samples.iter().enumerate() {
@@ -397,8 +397,8 @@ fn inputs(lock: &Lock, asked: &[Events], read_at: &[Vec<String>]) -> Vec<Input> 
     work
 }
 
-/// Building on `earlier`, each input with the entries the file kept of it and its record; or why
-/// it cannot be: a file's kept entries that lie outside those this press chooses of it.
+/// Populates each input with previously kept entry indices and file records from `earlier`,
+/// failing if any kept entry falls outside this press's event selection or inside a recorded hole.
 fn built_on(work: &mut [Input], lock: &Lock, earlier: &mut Earlier) -> Result<(), String> {
     for input in work.iter_mut() {
         let key = input.key(lock);
@@ -423,8 +423,8 @@ fn built_on(work: &mut [Input], lock: &Lock, earlier: &mut Earlier) -> Result<()
     Ok(())
 }
 
-/// Whether every one of `kept` (ascending) is below `limit`, among `chosen` (ascending) when there is
-/// a random choice, and in none of `holes` (by their first entry): all walked once, together.
+/// Checks in a single linear pass that every ascending entry in `kept` is `< limit`, present in
+/// ascending `chosen` (if any), and outside all `holes` (sorted by start entry).
 fn among(kept: &[u64], limit: u64, chosen: Option<&[u64]>, holes: &[(u64, u64)]) -> bool {
     let (mut c, mut h) = (0, 0);
     for &entry in kept {
@@ -453,7 +453,7 @@ fn among(kept: &[u64], limit: u64, chosen: Option<&[u64]>, holes: &[(u64, u64)])
     true
 }
 
-/// Whether the file's columns `names` are of the kinds this press makes them, or the first that is not.
+/// Verifies that the named stored columns in `file` match the types and shapes in `kinds`.
 pub(crate) fn same_kinds(
     file: &rowver::rvr::Reader,
     recipe: &Recipe,
@@ -486,8 +486,8 @@ pub(crate) fn same_kinds(
     Ok(())
 }
 
-/// What the earlier file, `at` the target, gives, and why it gives nothing when it is there (and
-/// whether only for the build that made it).
+/// Determines how much of an existing target file can be reused, plus an optional reason and
+/// `other_build` flag when reuse is skipped.
 fn base(
     place: &Place,
     at: At,
@@ -538,9 +538,8 @@ fn base(
     }
 }
 
-/// The tool keys a press carries over from the file it replaces (docs/FORMAT.md §11), those of one
-/// whose header opens though its arrays do not too; it stops over one that only its tool keys keep
-/// from opening, for they would go with it (SPEC §8.12).
+/// Extracts tool keys to preserve from an existing target file (docs/FORMAT.md §11), aborting if
+/// invalid tool keys are the sole reason the target cannot open (SPEC §8.12).
 fn tools(place: &Place) -> Result<serde_json::Map<String, Value>, String> {
     let unopened = match &place.at {
         At::Missing => return Ok(serde_json::Map::new()),
@@ -572,16 +571,17 @@ fn tools(place: &Place) -> Result<serde_json::Map<String, Value>, String> {
     Err(format!("{shown} does not open: {why}. A press carries over the tool keys of the file it replaces, so it stops: drop the tool keys that break it (rvr tool {named} names them), or remove the file, then press again."))
 }
 
-/// The Plan of a press, or every reason it cannot be made, one a line.
+/// Validates inputs and constructs a complete execution `Plan`, or returns all errors newline-joined.
 pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, String> {
     let toolchain = crate::press::toolchain();
     rowver::rvr::toolchain(&toolchain).map_err(|e| format!("unable to record build provenance ({e}): rebuild from a git checkout or install a released rvr binary"))?;
     let checked = checked(&texts, &asked.choose)?;
-    let signer = match asked.sign {
-        true => crate::key::secret()?,
-        false => None,
+    let signer = if asked.sign {
+        crate::key::secret()?
+    } else {
+        None
     };
-    // Checked again on the file locked: another program's file moved there since is not written over.
+    // Re-verify magic bytes through the locked handle so a non-.rvr file swapped in cannot be overwritten.
     if let (Some(locked), At::Unopened(_)) = (&place.locked, &place.at) {
         let shown = place.target.display();
         let head = locked.head().map_err(|e| format!("{shown}: failed to read file header ({e}), so rvr press cannot verify it is an .rvr file before overwriting: fix permissions or move the file aside, then re-press"))?;
@@ -618,7 +618,7 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
         Base::Current(_) => Vec::new(),
         _ => (0..recipe.columns.len()).collect(),
     };
-    // A file that holds the study as it is, recipe and all, is current, or filled: not pressed.
+    // If no columns need reading and the recipe text is identical, the target file is already up to date.
     if let Base::Columns(earlier) = &from {
         if reading.is_empty()
             && earlier.file().header()["made"]["recipe"]["text"] == texts.recipe.as_str()
@@ -626,15 +626,13 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
             from = Base::Current(rowver::rvr::holes(earlier.file().header()).len());
         }
     }
-    // Whether the file may be written, and why a change of it would be written anew: asked of one
-    // not locked (rvr status) with one probe.
+    // Check writability and whether in-place editing is supported (probing once if unlocked, e.g. for `rvr status`).
     let (unwritable, anew_why) = match (&from, &place.locked) {
         (Base::Current(_), _) => (None, None),
         (_, Some(locked)) => (locked.unwritable(), locked.anew()),
         (_, None) => rowver::change::probe(&place.target),
     };
-    // A file that cannot be changed in place is written anew, decided before anything is read
-    // (SPEC §8.12).
+    // Fall back from in-place editing to rewriting a new file before reading any inputs (SPEC §8.12).
     let anew = match &mut from {
         Base::Columns(earlier) if earlier.in_place => {
             earlier.in_place = anew_why.is_none();
@@ -642,8 +640,7 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
         }
         _ => None,
     };
-    // A file on a read-only filesystem is written neither in place nor anew beside it: a press
-    // that would write it is refused before anything is staged (SPEC §8.12).
+    // Reject targets on read-only filesystems before creating staging directories (SPEC §8.12).
     let refused = read_only(&place.target, unwritable);
     let reader = match &from {
         Base::Columns(_) => {
@@ -716,13 +713,13 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
     })
 }
 
-/// Refuse a target that leads to anything but an `.rvr` file, links followed, before anything is read or asked (SPEC §8.12).
+/// Refuses targets resolving to directories, special files, or non-`.rvr` regular files (SPEC §8.12).
 pub fn a_file_or_none(target: &std::path::Path) -> Result<(), String> {
     let what = match std::fs::metadata(target) {
         Ok(there) if there.is_dir() => "a folder",
         Ok(there) if !there.is_file() => "a pipe, socket or device",
         Ok(_) => {
-            // One that cannot be read is said by what reads it next.
+            // Leave unreadable files for the subsequent open/lock step to diagnose.
             let mut head = Vec::new();
             return match std::fs::File::open(target).map(|file| {
                 std::io::Read::read_to_end(&mut std::io::Read::take(file, 8), &mut head)
@@ -739,8 +736,7 @@ pub fn a_file_or_none(target: &std::path::Path) -> Result<(), String> {
     ))
 }
 
-/// Refuse the file `target` beginning `head` (up to 8 of its bytes), when it is no .rvr file: an
-/// empty one holds nothing to lose.
+/// Checks that `head` (up to the first 8 bytes of `target`) is empty or matches the `.rvr` magic bytes.
 fn an_rvr(target: &std::path::Path, head: &[u8]) -> Result<(), String> {
     let why = match head {
         _ if head.is_empty() || head == rowver::rvr::MAGIC => return Ok(()),
@@ -750,10 +746,10 @@ fn an_rvr(target: &std::path::Path, head: &[u8]) -> Result<(), String> {
     Err(format!("{} is not an .rvr file ({why}), and rvr press writes only over an .rvr file: move it away, or name another file with --out", target.display()))
 }
 
-/// What stands at a path, links not followed: its kind, device and inode (none where the system has no inodes).
+/// Non-following filesystem identity `(file_type, dev, ino)` (`0, 0` on non-Unix platforms).
 pub type Standing = (std::fs::FileType, u64, u64);
 
-/// What stands at `path`, links not followed.
+/// Returns the non-following `(file_type, dev, ino)` identity of `path`, if it exists.
 pub fn standing(path: &std::path::Path) -> Option<Standing> {
     let there = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
@@ -766,7 +762,7 @@ pub fn standing(path: &std::path::Path) -> Option<Standing> {
     Some((there.file_type(), 0, 0))
 }
 
-/// What a press of the file at `target` is told when the file lies on a read-only filesystem (`kind`, why it may not be written).
+/// Formats an error message if `kind` indicates `target` lies on a read-only filesystem.
 pub(crate) fn read_only(
     target: &std::path::Path,
     kind: Option<std::io::ErrorKind>,
@@ -774,9 +770,8 @@ pub(crate) fn read_only(
     (kind == Some(std::io::ErrorKind::ReadOnlyFilesystem)).then(|| format!("{} lies on a read-only filesystem: rvr press cannot write it or a new file beside it; copy the study to a disk you may write", target.display()))
 }
 
-/// By sample, the branches of its list that its files must have as it lists them: those the
-/// evaluated recipe reads by name (a defined name is not one), by text, or through a field of the
-/// sample; and every name the recipe mentions, for what is fetched ahead.
+/// Collects per-sample branch schemas that must match `samples.lock` (referenced directly, by
+/// literal string, or via `sample.FIELD`), plus all identifiers mentioned for basket prefetching.
 fn compared(lock: &Lock, reader: &Recipe, columns: &[&Expression]) -> Compared {
     let roots: Vec<&Expression> = reader
         .keep

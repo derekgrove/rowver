@@ -1,5 +1,6 @@
-//! `rvr press --fill` (SPEC §8.7): read only a file's holes, and write it again with their rows
-//! merged by entry among its own; a press of samples added builds on a file the same way.
+//! Incremental hole filling (`rvr press --fill`, SPEC §8.7) and sample-addition merging:
+//! re-reads only selected holes or newly added samples and splices their rows by entry order
+//! with existing rows copied from the prior `.rvr` file.
 
 use crate::plan::Input;
 use crate::take::{missed, ranges, Taken};
@@ -12,33 +13,33 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
-/// What a fill reads of one file, and what it keeps.
+/// Per-file reuse and re-read plan for a hole fill or sample addition.
 pub struct Plan {
-    /// The file's rows in the old file.
+    /// Existing row range in the prior `.rvr` file.
     pub rows: Range<usize>,
-    /// The holes read again, as `[first, last)`.
+    /// Hole entry ranges `[first, last)` to re-read.
     pub read: Vec<(u64, u64)>,
-    /// The holes left as they are (of kinds not asked for), as the file records them.
+    /// Unselected hole records carried forward unchanged.
     pub kept: Vec<Value>,
-    /// The file's record in the old file.
+    /// Prior file metadata record from `made.files`.
     pub record: Value,
-    /// Whether the old file read none of it (every entry it chose is in a hole).
+    /// True if every chosen entry in this file was previously lost in holes.
     pub unread: bool,
 }
 
-/// A file with holes and what filling them reads; or a file of other samples and what the samples added read.
+/// Incremental fill context built from an existing `.rvr` file.
 pub struct Fill {
-    /// The file being filled.
+    /// Prior `.rvr` file supplying retained rows.
     pub file: Reader,
-    /// By sample and `at`, every file the old file read, and every file of a sample added.
+    /// Per-`(sample, path)` plan covering all retained and newly added files.
     pub files: HashMap<(String, String), Plan>,
-    /// Each row's entry in its file.
+    /// Entry number for every row in `file`.
     pub entries: Vec<i64>,
-    /// For a press of other samples than the file's, not a fill: the samples it reads whole.
+    /// Newly added sample names when performing an incremental sample-addition press (`None` for `--fill`).
     pub added: Option<Vec<String>>,
 }
 
-/// The kinds `--fill` was given (`refused,unreachable`, every part a kind), or every kind.
+/// Parses comma-separated hole kinds from `--fill`, or returns all `HOLE_KINDS` if omitted.
 pub fn kinds(given: Option<&str>) -> Vec<String> {
     match given {
         Some(given) => given.split(',').map(str::to_owned).collect(),
@@ -46,7 +47,8 @@ pub fn kinds(given: Option<&str>) -> Vec<String> {
     }
 }
 
-/// Whether `--fill` would fill a file with this header, or why not; the files it read none of, when worked out.
+/// Checks whether a prior `.rvr` header is compatible with `--fill` for `kinds`, returning the set
+/// of completely unread files if computed during UUID validation.
 pub fn fits(
     header: &Value,
     shown: &str,
@@ -55,7 +57,7 @@ pub fn fits(
     asked: &[Events],
     kinds: &[String],
 ) -> Result<Option<HashSet<(String, String)>>, String> {
-    // The files it read none of, worked out only when a file of the lock is another ROOT file now.
+    // Lazily computed only when a file's UUID changed in `samples.lock`.
     let mut unread = None;
     let made = &header["made"];
     let text = |key: &str| made[key]["text"].as_str().unwrap_or_default();
@@ -74,8 +76,8 @@ pub fn fits(
     if text("recipe") != texts.recipe {
         return not("recipe.toml has changed since");
     }
-    // Only a file whose holes are read may have been resolved again; one the old file holds rows
-    // of must be the same ROOT file. A hole this fill does not read is kept as the old file found it.
+    // Only files with holes being re-read may have changed in `samples.lock`; files with retained rows
+    // must keep the same ROOT UUID. Unselected holes are carried over untouched.
     let (read, kept): (Vec<_>, Vec<_>) = holes.iter().partition(|h| kinds.contains(&h.kind));
     if read.is_empty() {
         let has: BTreeSet<&str> = holes.iter().map(|h| h.kind.as_str()).collect();
@@ -96,7 +98,7 @@ pub fn fits(
         if was.name != now.name || was.tree != now.tree || was.files.len() != now.files.len() {
             return not(&format!("samples.lock has other files of {} now", now.name));
         }
-        // The rows kept were checked against the sample's branch list as it was.
+        // Retained rows were validated against the sample's prior branch schema.
         if was.branches != now.branches {
             return not(&format!(
                 "{}'s branch list has changed in samples.lock",
@@ -125,7 +127,7 @@ pub fn fits(
             if a.uuid == b.uuid {
                 continue;
             }
-            // Another ROOT file in its place is the same file only if the old file read none of it.
+            // Allow a replaced ROOT file (different UUID) only if the prior press read zero entries from it.
             let none = match &mut unread {
                 Some(none) => none,
                 unread => unread.insert(self::unread(header, shown)?),
@@ -147,8 +149,7 @@ pub fn fits(
     Ok(unread)
 }
 
-/// By sample and path, the files with holes that a file read none of: every entry it chose of
-/// them lies in a hole.
+/// Identifies `(sample, path)` files whose selected entries were 100% lost in holes.
 fn unread(header: &Value, shown: &str) -> Result<HashSet<(String, String)>, String> {
     let holes = rowver::rvr::holes(header);
     let chosen = rowver::rvr::chosen_in_holes(header).map_err(|e| format!("{shown}: {e}"))?;
@@ -174,8 +175,7 @@ fn unread(header: &Value, shown: &str) -> Result<HashSet<(String, String)>, Stri
         .collect())
 }
 
-/// A file of the lock as another lock gives the same file: but for what a press plans of it
-/// (stop, take).
+/// Clones a lock file record with `stop` and `take` cleared for identity comparison across plans.
 pub(crate) fn unplanned(file: &rowver::study::lock::File) -> rowver::study::lock::File {
     rowver::study::lock::File {
         stop: None,
@@ -184,7 +184,7 @@ pub(crate) fn unplanned(file: &rowver::study::lock::File) -> rowver::study::lock
     }
 }
 
-/// What filling `file` reads, or why it cannot (see `fits`).
+/// Validates `--fill` eligibility and builds a `Fill` plan for `file`.
 pub fn plan(
     file: Reader,
     texts: &crate::texts::Texts,
@@ -200,8 +200,7 @@ pub fn plan(
     rows(file, kinds, &unread)
 }
 
-/// A file's rows by the file each came from, each reading again its holes of `kinds`; `unread`,
-/// the files it read none of.
+/// Partitions `file`'s rows by source file and records which holes of `kinds` should be re-read.
 pub(crate) fn rows(
     file: Reader,
     kinds: &[String],
@@ -253,13 +252,13 @@ pub(crate) fn rows(
     })
 }
 
-/// How a fill writes one input: the old rows it keeps, each with its place in the spool, and which read input it is.
+/// Spool layout for one input file during a fill: retained row slices and optional re-read index.
 pub struct Laid {
     old: Vec<(usize, Range<usize>)>,
     read: Option<usize>,
 }
 
-/// Whether the holes a fill read failed again as they had: of the same kinds, in order.
+/// Returns true if every re-read hole failed again with the exact same sequence of hole kinds.
 pub(crate) fn same_kinds(filling: &Fill, lock: &Lock, reads: &[Input], read: &[Taken]) -> bool {
     reads.iter().zip(read).all(|(input, taken)| {
         let asked = |hole: &&Value| {
@@ -276,8 +275,7 @@ pub(crate) fn same_kinds(filling: &Fill, lock: &Lock, reads: &[Input], read: &[T
     })
 }
 
-/// What a fill reads and keeps: for every input, how it is laid; and the files to read, each
-/// with the holes it reads of them.
+/// Assigns interleaved spool orders to retained row segments and hole ranges, returning `(inputs_to_read, layout)`.
 pub(crate) fn laid(
     work: &[Input],
     lock: &Lock,
@@ -296,7 +294,7 @@ pub(crate) fn laid(
             *order += 1;
         };
         for &(first, last) in &plan.read {
-            // No row lies in a hole: the rows before it are the file's up to there.
+            // Split retained rows around the hole's starting entry index.
             let before = plan.rows.start + here.partition_point(|e| (*e as u64) < first);
             if before > row {
                 keep(row..before, &mut order);
@@ -322,12 +320,11 @@ pub(crate) fn laid(
     Ok((reads, all))
 }
 
-/// A piece of a stretch a fill keeps: its place in the spool, and the old file's rows it holds, within one chunk.
+/// Chunk-aligned retained segment: `(spool_order, row_range_in_old_file)`.
 type Piece = ((usize, usize), Range<usize>);
 
-/// Put the old file's rows of every stretch a fill keeps in the spool, in its place: each of the
-/// `columns` read, then the entries. Each column is read a chunk of the old file at a time, each
-/// chunk once, by `workers` threads, and its rows go to the stretches it holds (SPEC §7.6.2).
+/// Copies retained row segments for `columns` and `entry` from `fill.file` into `spool` in parallel,
+/// decoding each intersecting chunk of the old file at most once per column (SPEC §7.6.2).
 pub(crate) fn spool_old(
     spool: &write::Spool,
     fill: &Fill,
@@ -345,7 +342,7 @@ pub(crate) fn spool_old(
     if old.is_empty() {
         return Ok(());
     }
-    // Each stretch cut where the file's chunks are, its pieces gathered by the chunk that holds them.
+    // Split each retained row segment at chunk boundaries and group pieces by chunk index.
     let spans = file.chunk_spans().map_err(failed)?;
     let mut chunks: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
     for (order, rows) in &old {
@@ -369,7 +366,7 @@ pub(crate) fn spool_old(
     })?;
     for (index, name) in columns.iter().enumerate() {
         rowver::parallel::map(&chunks, workers, |pieces| {
-            // The rows of the chunk its pieces need, read once.
+            // Decode the minimal contiguous row window needed for all pieces in this chunk once.
             let rows = || pieces.iter().map(|(_, rows)| rows);
             let from = rows().map(|rows| rows.start).min().unwrap_or_default();
             let to = rows().map(|rows| rows.end).max().unwrap_or_default();
@@ -403,8 +400,7 @@ pub(crate) fn spool_old(
     Ok(())
 }
 
-/// Each input's whole after a fill: the old file's rows and record, with what its holes read
-/// again gave; its holes now are those not read, and those that failed again.
+/// Merges retained metadata and row counts with newly read hole/sample results for every input.
 pub(crate) fn merged(
     work: &[Input],
     lock: &Lock,
@@ -417,7 +413,7 @@ pub(crate) fn merged(
     for (input, laid) in work.iter().zip(laid) {
         let plan = &filling.files[&input.key(lock)];
         let taken = laid.read.map(|at| &read[at]);
-        // A file the old file did not read (a sample added) is recorded as it was read now.
+        // Newly added files use their freshly read record directly.
         let mut record = match (&plan.record, taken) {
             (Value::Null, Some(taken)) => taken.record.clone(),
             _ => plan.record.clone(),
@@ -428,7 +424,7 @@ pub(crate) fn merged(
         if let Some(taken) = taken {
             (rows, entries, cutflow) = (old + taken.rows, taken.entries, taken.cutflow.clone());
             holes.extend_from_slice(items(&taken.record["holes"]));
-            // The rows kept and the rows read are of one ROOT file, as the agreement check found.
+            // Verify retained and re-read rows come from the same ROOT UUID (unless previously unread).
             match (&record["uuid"], &taken.record["uuid"]) {
                 (Value::String(was), Value::String(now)) if was != now && !plan.unread => {
                     return Err(format!("{} is another ROOT file than the one the filled file read (its UUID was {was}, it is {now}): a bug in rvr, as the lock was checked against the file; please report it", input.file.at));
@@ -436,7 +432,7 @@ pub(crate) fn merged(
                 (_, now @ Value::String(_)) => record["uuid"] = now.clone(),
                 _ => {}
             }
-            // A file the old file did not read is its read alone, and one not read now keeps what it had.
+            // Accumulate per-file totals when adding newly read hole events to a previously read file.
             if !recipe.totals.is_empty() && !plan.record.is_null() {
                 if let Some(now) = taken.record.get("totals") {
                     record["totals"] = summed(recipe, &input.file.at, &record["totals"], now)?;
@@ -447,10 +443,11 @@ pub(crate) fn merged(
         let object = record
             .as_object_mut()
             .expect("a checked file record is an object");
-        match holes.is_empty() {
-            true => object.shift_remove("holes"),
-            false => object.insert("holes".into(), holes.into()),
-        };
+        if holes.is_empty() {
+            object.shift_remove("holes");
+        } else {
+            object.insert("holes".into(), holes.into());
+        }
         let missing = missed(input, &ranges(&record));
         out.push(Taken {
             rows,
@@ -463,8 +460,7 @@ pub(crate) fn merged(
     Ok(out)
 }
 
-/// The totals of the file `at` after a fill: the events read `now` add to the file's totals over
-/// them (`was`); one over another tree, read with the whole file, is the one it had, if it had one.
+/// Combines existing per-file totals `was` with newly read totals `now` (summing event totals and keeping auxiliary-tree totals).
 fn summed(
     recipe: &rvr_recipe::Recipe,
     at: &str,

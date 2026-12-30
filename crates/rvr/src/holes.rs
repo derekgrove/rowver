@@ -1,40 +1,36 @@
-//! What a press does with what it cannot read (SPEC §7.3, §7.4): a hole of one kind, or the end of
-//! the press, for a data error or a failure that is not the file's own.
+//! Failure classification during a press (SPEC §7.3, §7.4): decides whether an unreadable input
+//! leaves a hole or aborts the press.
 
 use rowver::parallel::lock;
 use std::sync::Mutex;
 
-/// Why an input, or a run of its entries, was not read.
+/// Classification of a failure encountered while reading an input file or entry chunk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
-    /// Its storage kept failing after every wait.
+    /// Remote storage continued failing after all retries.
     Unreachable,
-    /// Its bytes do not decompress, or are not ROOT's.
+    /// Input bytes failed decompression or ROOT format parsing.
     Damaged,
-    /// It is not there any more.
+    /// Input file no longer exists.
     Gone,
-    /// It is not the file the lock names.
+    /// Input file no longer matches what `samples.lock` recorded.
     Changed,
-    /// Its storage refuses it with a valid proxy.
+    /// Remote storage rejected access despite a valid proxy.
     Refused,
-    /// Not the file's fault, and every later file would fail the same: the press stops, and
-    /// makes no hole of it.
+    /// Environment or local-storage failure unrelated to the input file; aborts the press without recording a hole.
     Save,
-    /// A value in the data the recipe cannot take (docs/SPEC.md §2.6): the press stops, and keeps
-    /// what it read.
+    /// Input data value violates recipe constraints (docs/SPEC.md §2.6); aborts the press while keeping prior progress.
     Data,
-    /// Another input ended the press.
+    /// Another input already aborted the press.
     Stopped,
-    /// A bug in rvr, a broken invariant no recipe, study or storage reaches: the press stops, keeps
-    /// what it read, and asks to be reported.
+    /// Internal `rvr` invariant violation; aborts the press, preserves prior progress, and asks for a bug report.
     Bug,
-    /// A file the press needs but cannot read, with no entry to make a hole of (one of no entries
-    /// read for its totals): the press stops, and keeps what it read.
+    /// Required file with zero entries (needed for totals) could not be read; aborts the press while keeping prior progress.
     Needed,
 }
 
 impl Fault {
-    /// The kind of hole it leaves, or `None` when it ends the press.
+    /// Returns the `.rvr` hole kind string for this fault, or `None` if it aborts the press.
     pub fn kind(self) -> Option<&'static str> {
         Some(match self {
             Fault::Unreachable => "unreachable",
@@ -46,18 +42,18 @@ impl Fault {
         })
     }
 
-    /// Whether the entries after it in the same file can still be read (only after a damaged basket).
+    /// Returns whether subsequent chunks in the same file can still be read (true only for damaged baskets).
     pub fn local(self) -> bool {
         self == Fault::Damaged
     }
 }
 
-/// Whether a hole of `kind` may pass (a storage busy, down or refusing), so is read again.
+/// Returns whether a hole of `kind` is transient (storage unavailable or refusing) and worth retrying.
 pub fn passing(kind: &str) -> bool {
     matches!(kind, "unreachable" | "refused")
 }
 
-/// A failure to read, what it is and why, in words for a person.
+/// Classified read failure paired with a human-readable explanation.
 #[derive(Clone, Debug)]
 pub struct Failed {
     pub fault: Fault,
@@ -65,7 +61,7 @@ pub struct Failed {
 }
 
 impl Failed {
-    /// A failure of this kind, and why.
+    /// Creates a `Failed` value with the given `fault` kind and explanation.
     pub fn new(fault: Fault, why: impl Into<String>) -> Self {
         Failed {
             fault,
@@ -74,44 +70,44 @@ impl Failed {
     }
 }
 
-/// What the last request to a remote file that failed means for the file.
+/// Tracks the fault kind of the most recent failed remote request for one file.
 #[derive(Default)]
 pub struct Seen(Mutex<Option<Fault>>);
 
 impl Seen {
-    /// Note a failed request.
+    /// Records the fault kind of a failed request.
     pub fn note(&self, fault: Fault) {
         *lock(&self.0) = Some(fault);
     }
 
-    /// A request succeeded: what failed before it says nothing of what fails next.
+    /// Clears the recorded fault after a request succeeds.
     pub fn clear(&self) {
         *lock(&self.0) = None;
     }
 
-    /// The last failed request's fault, if one failed since the last that succeeded.
+    /// Returns the most recent failed request's fault since the last success, if any.
     pub fn last(&self) -> Option<Fault> {
         *lock(&self.0)
     }
 }
 
-/// What a hep-root error reading a file means for it (for a remote file, as `seen` says).
-// A layout hep-root cannot read, or an object a file lacks, is the file's: the agreement check and
-// the check against the lock found every branch and tree it should have. An entry or a branch
-// asked for outside what those checks found is a bug in rvr.
+/// Maps a `hep_root::Error` (and optional remote `seen` fault) to a `Fault` classification.
+// Unsupported layouts or missing keys are treated as file damage because preflight agreement and
+// lock checks already verified the expected trees and branches; out-of-range entries or unknown
+// branches requested later indicate an internal bug in rvr.
 pub fn fault_of(error: &hep_root::Error, seen: Option<&Seen>) -> Fault {
     use hep_root::Error as E;
     let remote = seen.and_then(Seen::last);
     match error {
         E::Remote(why) if why.contains(crate::samples::remote::STOPPED) => Fault::Stopped,
-        // A remote file answers 404 as a changed source; its request said it is gone.
+        // Remote HTTP 404 surfaces as SourceChanged, so prefer the specific remote fault if recorded.
         E::Remote(_) | E::Io(_) | E::SourceChanged(_) if remote.is_some() => {
             remote.unwrap_or(Fault::Unreachable)
         }
         E::Remote(_) => Fault::Unreachable,
         E::SourceChanged(_) => Fault::Changed,
-        // A local file not there is gone, one cut short is damaged; one that cannot be read (no
-        // rights, a mount gone, too many open files) is not the file's fault.
+        // Missing local files are Gone; truncated or corrupt files are Damaged; other I/O errors
+        // (permissions, lost mount, FD exhaustion) are environment errors (Save).
         E::Io(e) if e.kind() == std::io::ErrorKind::NotFound => Fault::Gone,
         E::Io(e)
             if matches!(
@@ -125,8 +121,7 @@ pub fn fault_of(error: &hep_root::Error, seen: Option<&Seen>) -> Fault {
         E::Format { .. } | E::Compression { .. } | E::NoBasket { .. } => Fault::Damaged,
         E::Unsupported(_) | E::KeyNotFound(_) => Fault::Damaged,
         E::EntryOutOfRange { .. } | E::BranchNotFound(_) => Fault::Bug,
-        // An error of a kind rvr asks for nothing that gives it (an efficiency's interval), or one
-        // hep-root names later: not known to be the file's, so no hole is made of it.
+        // Any error variant rvr should never trigger (or future hep-root variants) is treated as a bug rather than a hole.
         _ => Fault::Bug,
     }
 }
@@ -188,7 +183,7 @@ mod tests {
         .filter_map(|fault| fault.kind())
         .collect();
         assert_eq!(kinds, rowver::rvr::HOLE_KINDS);
-        // Only what is about the file's bytes or place lasts.
+        // Permanent hole kinds reflect file content or presence rather than transient storage issues.
         let lasting: Vec<&str> = kinds.into_iter().filter(|kind| !passing(kind)).collect();
         assert_eq!(lasting, ["damaged", "gone", "changed"]);
     }

@@ -1,8 +1,9 @@
-//! The recipe of `rvr press`: TOML whose expressions are evaluated over whole columns of events.
+//! Recipe language for `rvr press`: TOML defining expressions, cuts, and columns evaluated
+//! over columnar batches of events.
 //!
-//! An expression is read into a tree once (`parse`) and walked for each run of events
-//! (`Scope::evaluate`); nothing is compiled. Kinds follow NumPy's type promotion, with the
-//! differences this crate's README states; the README describes the whole language, to the bit.
+//! Expressions are parsed into an AST once (`parse`) and interpreted per event batch
+//! (`Scope::evaluate`). Type promotion follows NumPy's rules with the specific differences
+//! documented in this crate's README.
 
 mod array;
 mod check;
@@ -22,50 +23,50 @@ pub use evaluate::{over_runs, per_event, Columns, Picked, Scope, FUNCTIONS};
 pub use kind::Kind;
 pub use nearest::{meant, nearest, slips, unknown};
 
-/// Where the recipe reference, which lists every function with an example, is read.
+/// URL of the recipe language reference listing every function with examples.
 pub const REFERENCE: &str =
     "https://gitlab.cern.ch/dgrove/rowver/-/blob/main/crates/rvr-recipe/README.md";
 pub use parse::{parse, Expression, DEEPEST};
 
-/// Why an expression could not be read or evaluated: its words, its event (a data error's), and what kind of problem it is.
+/// Recipe parse, check, or evaluation error: message, optional failing event index, and category.
 #[derive(Clone, Debug, thiserror::Error, PartialEq)]
 #[error("{0}")]
 pub struct Error(pub String, pub Option<usize>, Cause);
 
-/// What kind of problem an error is, beyond its words.
+/// Machine-inspectable category attached to an [`Error`].
 #[derive(Clone, Debug, PartialEq)]
 enum Cause {
-    /// Any other.
+    /// Any other parse, type, or runtime error.
     Other,
-    /// The events worked on at once make too many pairs together.
+    /// The batch produced too many pairs and should be split into smaller runs.
     Crowded,
-    /// An expression names a column that is not there: its name.
+    /// An expression referenced an unknown column name.
     Missing(String),
-    /// A defined name is also a column's.
+    /// A `[define]` name collides with a branch name in the input file.
     Clash,
-    /// A recipe leaves out these of its five tables (and may have other problems).
+    /// Required top-level recipe tables are missing (possibly alongside other errors).
     Lacking(Vec<&'static str>),
 }
 
-/// What reading or evaluating an expression gives.
+/// Result type for recipe parsing and evaluation.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Describe a problem with an expression or its inputs.
+/// Create a general recipe or evaluation error.
 pub fn problem(message: impl Into<String>) -> Error {
     Error(message.into(), None, Cause::Other)
 }
 
-/// Describe a value of event `event` that the expression cannot take.
+/// Create a data error attributed to a specific event index.
 pub fn data(event: usize, message: impl Into<String>) -> Error {
     Error(message.into(), Some(event), Cause::Other)
 }
 
-/// Say that the events worked on at once make more pairs together than `RUN_PAIRS`.
+/// Create a `Crowded` error indicating the batch exceeded `RUN_PAIRS`.
 pub(crate) fn crowded(message: impl Into<String>) -> Error {
     Error(message.into(), None, Cause::Crowded)
 }
 
-/// Say that an expression names `name`, which is no column.
+/// Create a `Missing` error for an unknown column `name`.
 pub(crate) fn missing(name: &str) -> Error {
     Error(
         format!("There is no column named {name}"),
@@ -74,12 +75,12 @@ pub(crate) fn missing(name: &str) -> Error {
     )
 }
 
-/// Say that the defined name `name` is also a column's.
+/// Create a `Clash` error when `[define]` name `name` also exists as a branch.
 pub(crate) fn clash(name: &str) -> Error {
     Error(format!("{name} is defined in [define] and also appears as a branch name in this file: rename the defined expression so each name is unambiguous"), None, Cause::Clash)
 }
 
-/// Work `work` out over rows `first..last` in order, halving any run too `crowded` to work on at once.
+/// Run `work` over `first..last` in order, splitting any `Crowded` subrange in half until it succeeds.
 pub fn in_runs<T>(
     first: usize,
     last: usize,
@@ -99,12 +100,12 @@ pub fn in_runs<T>(
 }
 
 impl Error {
-    /// Whether it says only that the events worked on at once make too many pairs together.
+    /// Return true if this error indicates a batch exceeded the pair-count limit.
     pub fn crowded(&self) -> bool {
         self.2 == Cause::Crowded
     }
 
-    /// The column it names that is not there, when that is what it says.
+    /// Return the missing column name if this error is a missing-column error.
     pub fn missing(&self) -> Option<&str> {
         match &self.2 {
             Cause::Missing(name) => Some(name),
@@ -112,12 +113,12 @@ impl Error {
         }
     }
 
-    /// Whether it says that a defined name is also a column's.
+    /// Return true if this error indicates a `[define]` / branch name collision.
     pub fn clash(&self) -> bool {
         self.2 == Cause::Clash
     }
 
-    /// The tables of the five a refused recipe leaves out.
+    /// Return the missing required recipe table names, if any.
     pub fn lacking(&self) -> &[&'static str] {
         match &self.2 {
             Cause::Lacking(tables) => tables,
@@ -125,22 +126,22 @@ impl Error {
         }
     }
 
-    /// The same error, of event `event` (or of none).
+    /// Return a copy of this error with its event index replaced by `event`.
     pub fn of_event(self, event: Option<usize>) -> Error {
         Error(self.0, event, self.2)
     }
 
-    /// The same error, its event counted `by` later (for columns that begin `by` events in).
+    /// Shift any attached event index forward by `by` (for subrange evaluation).
     pub fn later(self, by: usize) -> Error {
         Error(self.0, self.1.map(|at| at + by), self.2)
     }
 
-    /// Its words on one line, its problems (a recipe's, one a line) joined by "; ".
+    /// Format multi-line error messages onto a single line separated by `"; "`.
     pub fn line(&self) -> String {
         self.0.replace('\n', "; ")
     }
 
-    /// The same error, its words after `place` ("[columns] ht: …").
+    /// Prefix the error message with its location (e.g., `"[columns] ht: ..."`).
     pub fn at(self, place: &str) -> Error {
         Error(format!("{place}: {}", self.0), self.1, self.2)
     }

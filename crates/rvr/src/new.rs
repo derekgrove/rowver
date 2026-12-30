@@ -1,4 +1,4 @@
-//! `rvr new DIR`: a study folder to start from, with a recipe and samples that work as they are.
+//! `rvr new DIR`: scaffolds a ready-to-run study directory with template recipe and sample files.
 
 use std::path::Path;
 
@@ -6,10 +6,10 @@ const SAMPLES: &str = include_str!("../templates/samples.toml");
 const RECIPE: &str = include_str!("../templates/recipe.toml");
 const GITIGNORE: &str = include_str!("../templates/gitignore");
 
-/// Write `samples.toml`, `recipe.toml` and `.gitignore` into `dir`, made if need be, overwriting nothing.
+/// Writes `samples.toml`, `recipe.toml`, and `.gitignore` into `dir` without overwriting existing files.
 pub fn main(dir: &str) -> Result<(), String> {
     let folder = Path::new(dir);
-    // Named as a press names the file: after the folder's own name, `.`'s the current folder's.
+    // Derive the study name from the directory's basename (resolving `.` to the current directory name).
     let named = folder
         .canonicalize()
         .ok()
@@ -24,7 +24,7 @@ pub fn main(dir: &str) -> Result<(), String> {
     }
     let files = [
         ("samples.toml", SAMPLES.to_string()),
-        // The title a TOML string, whatever the folder's name holds: a quote.
+        // Serialize the study title as a properly escaped TOML string literal.
         (
             "recipe.toml",
             RECIPE.replace(

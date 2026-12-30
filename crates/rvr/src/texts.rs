@@ -1,27 +1,29 @@
-//! A study's three texts, read from its folder, and the validator of its recipe.toml.
+//! Loads a study's three source files (`recipe.toml`, `samples.toml`, `samples.lock`) and wraps
+//! recipe and lock validation errors with user-facing guidance.
 
 use rowver::study::lock::Lock;
 use rvr_recipe::Recipe;
 use std::path::{Path, PathBuf};
 
-/// The recipe reference, which lists every function an expression can call.
+/// Path to the recipe reference documentation.
 const RECIPES: &str = rvr_recipe::REFERENCE;
 
-/// The folder `given` by its full path; one that is not there, or is no folder, is refused.
+/// Canonicalizes `given` and verifies that it is an existing directory.
 pub(crate) fn folder(given: &Path) -> Result<PathBuf, String> {
     let dir = given
         .canonicalize()
         .map_err(|e| rowver::plain_io(given, &e))?;
-    match dir.is_dir() {
-        true => Ok(dir),
-        false => Err(format!(
+    if dir.is_dir() {
+        Ok(dir)
+    } else {
+        Err(format!(
             "{} is not a folder: give the folder of a study",
             given.display()
-        )),
+        ))
     }
 }
 
-/// A study folder's full path, its name, and the file a press writes (`--out`, or `DIR/<name>.rvr`).
+/// Resolves a study directory's canonical path, validated study name, and output `.rvr` path (`--out` or `DIR/<name>.rvr`).
 pub fn study(
     given: Option<PathBuf>,
     out: Option<PathBuf>,
@@ -36,31 +38,34 @@ pub fn study(
     if !rowver::rvr::study_name(&name) {
         return Err(format!("{}: the study folder's name {name:?} is not one a file can record (nonempty, not . or .., with no /, \\ or control character): rename the folder", dir.display()));
     }
-    let target = out.unwrap_or_else(|| match given.as_os_str() == "." {
-        true => PathBuf::from(format!("{name}.rvr")),
-        false => given.join(format!("{name}.rvr")),
+    let target = out.unwrap_or_else(|| {
+        if given.as_os_str() == "." {
+            PathBuf::from(format!("{name}.rvr"))
+        } else {
+            given.join(format!("{name}.rvr"))
+        }
     });
     Ok((dir, name, target))
 }
 
-/// The three texts of a study, which the file carries.
+/// Raw UTF-8 contents of a study's three source files.
 #[derive(Clone)]
 pub struct Texts {
-    /// recipe.toml.
+    /// Contents of `recipe.toml`.
     pub recipe: String,
-    /// samples.toml.
+    /// Contents of `samples.toml`.
     pub samples: String,
-    /// samples.lock.
+    /// Contents of `samples.lock`.
     pub lock: String,
 }
 
-/// A study's three files, in the order they are written.
+/// Canonical filenames of a study's three source files.
 const FILES: [&str; 3] = ["recipe.toml", "samples.toml", "samples.lock"];
 
-/// What to do about a samples.toml gone from beside its lock.
+/// Recovery hint when `samples.toml` is missing alongside an existing `samples.lock`.
 const BACK: &str = "put samples.toml back (git checkout samples.toml)";
 
-/// What the folder `dir`, without `missing` of a study's files, is told: what to do, in order.
+/// Formats ordered setup/recovery instructions listing the `missing` study files in `dir`.
 fn lacking(dir: &Path, missing: &[&str]) -> String {
     let shown = dir.display();
     if missing == FILES {
@@ -82,13 +87,11 @@ fn lacking(dir: &Path, missing: &[&str]) -> String {
         ));
     }
     if missing.contains(&"samples.toml") {
-        // Beside its lock it was written, and went.
-        steps.push(match lock {
-            true => BACK.into(),
-            false => {
-                "write samples.toml, saying what the study reads (rvr new DIR makes an example)"
-                    .into()
-            }
+        // When `samples.lock` exists, `samples.toml` was previously present and deleted.
+        steps.push(if lock {
+            BACK.into()
+        } else {
+            "write samples.toml, saying what the study reads (rvr new DIR makes an example)".into()
         });
     }
     if !lock {
@@ -101,17 +104,18 @@ fn lacking(dir: &Path, missing: &[&str]) -> String {
     )
 }
 
-/// Refuses `given` when it is not there, is no folder, or holds none of a study's files.
+/// Verifies `given` is an existing directory containing at least one study file.
 pub(crate) fn started(given: &Path) -> Result<(), String> {
     let dir = folder(given)?;
     let gone = |file: &&str| matches!(std::fs::metadata(dir.join(file)), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    match FILES.iter().all(gone) {
-        true => Err(lacking(&dir, &FILES)),
-        false => Ok(()),
+    if FILES.iter().all(gone) {
+        Err(lacking(&dir, &FILES))
+    } else {
+        Ok(())
     }
 }
 
-/// A study's recipe.toml or samples.lock, as text; one missing says what to do.
+/// Reads one study file (`file`) from `dir`, returning setup instructions if missing.
 fn one(dir: &Path, file: &str) -> Result<String, String> {
     std::fs::read_to_string(dir.join(file)).map_err(|e| {
         let dir = dir.canonicalize().unwrap_or_else(|_| dir.into());
@@ -122,12 +126,12 @@ fn one(dir: &Path, file: &str) -> Result<String, String> {
     })
 }
 
-/// A study's recipe.toml, as text; one missing says what to do.
+/// Reads `dir/recipe.toml`, returning setup instructions if missing.
 pub(crate) fn recipe_file(dir: &Path) -> Result<String, String> {
     one(dir, "recipe.toml")
 }
 
-/// A study's three texts, as they are; the files missing said in one message.
+/// Reads all three study files from `dir`, combining any missing-file or I/O errors into one message.
 pub fn read(dir: &Path) -> Result<Texts, String> {
     let read = FILES.map(|file| std::fs::read_to_string(dir.join(file)));
     let (mut missing, mut said) = (Vec::new(), Vec::new());
@@ -152,12 +156,12 @@ pub fn read(dir: &Path) -> Result<Texts, String> {
     })
 }
 
-/// A study's lock, read on rails.
+/// Reads and validates `dir/samples.lock`.
 pub fn lock(dir: &Path) -> Result<Lock, String> {
     lock_of(&one(dir, "samples.lock")?, "samples.lock")
 }
 
-/// The lock `text` holds, read on rails; `name` names it in a refusal.
+/// Parses and validates a lock file's text, naming `name` in any error message.
 pub fn lock_of(text: &str, name: &str) -> Result<Lock, String> {
     Lock::read(text).map_err(|p| {
         format!(
@@ -167,7 +171,7 @@ pub fn lock_of(text: &str, name: &str) -> Result<Lock, String> {
     })
 }
 
-/// The recipe a press runs, or every problem `Recipe::read` finds with it, one a line.
+/// Parses and validates `recipe.toml` text, prefixing each error line with `"recipe.toml: "`.
 pub fn read_recipe(source: &str) -> Result<Recipe, String> {
     Recipe::read(source).map_err(|e| {
         e.0.lines()

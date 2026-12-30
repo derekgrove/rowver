@@ -1,12 +1,12 @@
-//! `rvr diff`: where two files differ, from their headers alone; no array is decompressed.
+//! `rvr diff`: header-only comparison of two `.rvr` files without decompressing any arrays.
 //!
-//! Every per-row array carries one sha256 per sample (`by_sample`), so two headers are enough to
-//! name the column and the sample that changed between one press and the next.
+//! Each column records per-sample SHA-256 digests (`by_sample`), allowing exact localization
+//! of differing columns and samples from headers alone.
 
 use rowver::rvr::items;
 use serde_json::Value;
 
-/// A column's kind as text: `f4`, or `jagged f4`.
+/// Formats a column's type as `"f4"` or `"jagged f4"`.
 fn kind(column: &Value) -> String {
     match column["kind"].as_str() {
         Some("jagged") => format!(
@@ -17,7 +17,7 @@ fn kind(column: &Value) -> String {
     }
 }
 
-/// A column's arrays that carry `by_sample`, by part: values, or offsets and content.
+/// Returns the sub-records carrying `by_sample` checksums (`values`, or `offsets` and `content`).
 fn parts(column: &Value) -> Vec<(&'static str, &Value)> {
     if column["kind"] == "jagged" {
         vec![
@@ -29,7 +29,7 @@ fn parts(column: &Value) -> Vec<(&'static str, &Value)> {
     }
 }
 
-/// `{name: record}` of a header list, in order.
+/// Extracts `(name, record)` pairs from a JSON array of named header records.
 fn named(list: &Value) -> Vec<(&str, &Value)> {
     items(list)
         .iter()
@@ -41,7 +41,7 @@ fn find<'a>(list: &[(&str, &'a Value)], name: &str) -> Option<&'a Value> {
     list.iter().find(|(n, _)| *n == name).map(|(_, r)| *r)
 }
 
-/// The records two lists both hold, by name, each named `what NAME`.
+/// Pairs records present in both lists by name, labeling each as `"{what} {name}"`.
 fn pairs<'a>(
     lists: &[Vec<(&str, &'a Value)>; 2],
     what: &str,
@@ -52,7 +52,7 @@ fn pairs<'a>(
         .collect()
 }
 
-/// A line for each record of `lists`, named `what NAME`, that only one of `files` holds.
+/// Reports records present in only one of the two files.
 fn only(what: &str, lists: &[Vec<(&str, &Value)>; 2], files: [&str; 2]) -> Vec<String> {
     let mut said = Vec::new();
     for (list, other, file) in [
@@ -65,11 +65,11 @@ fn only(what: &str, lists: &[Vec<(&str, &Value)>; 2], files: [&str; 2]) -> Vec<S
     said
 }
 
-/// Every line saying how two headers differ; none when they show no difference.
+/// Compares two `.rvr` headers and returns one human-readable line per difference.
 fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
     let (first, second) = (&headers[0]["data"], &headers[1]["data"]);
     let mut said = Vec::new();
-    // Files cut in chunks of other sizes have other per-sample checksums whatever their values.
+    // Per-sample checksums depend on chunk boundaries and cannot be compared if `chunk_rows` differs.
     let cut = first["chunk_rows"] == second["chunk_rows"];
     if !cut {
         let rows = |data: &Value| rowver::rvr::grouped(data["chunk_rows"].as_u64().unwrap_or(0));
@@ -88,7 +88,7 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
             .position(|(n, _)| *n == name)
             .unwrap_or(usize::MAX)
     };
-    // Each sample both hold, with its record in each.
+    // Samples present in both files, paired with their records from each header.
     let shared: Vec<(&str, &Value, &Value)> = samples[0]
         .iter()
         .filter_map(|(n, one)| Some((*n, *one, find(&samples[1], n)?)))
@@ -122,9 +122,9 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
     let mut both = pairs(&columns, "column");
     both.extend(pairs(&derived, "derived column"));
     for (name, one, other) in &both {
-        let kinds = (kind(one), kind(other));
-        if kinds.0 != kinds.1 {
-            said.push(format!("{name}: {} in {a}, {} in {b}", kinds.0, kinds.1));
+        let (kind_a, kind_b) = (kind(one), kind(other));
+        if kind_a != kind_b {
+            said.push(format!("{name}: {kind_a} in {a}, {kind_b} in {b}"));
         }
         if one["expression"] != other["expression"] {
             said.push(format!(
@@ -183,7 +183,7 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
     said
 }
 
-/// Print one line per difference; the exit status: 0 for none, 1 for some, 2 when a file cannot be read.
+/// Prints header-level differences between `a` and `b` (0 = identical, 1 = different, 2 = read error).
 pub fn main(a: &str, b: &str) -> u8 {
     let read = |path: &str| rowver::rvr::Reader::inspect(path).map_err(|e| rowver::plain(path, &e));
     let ((first, sound_a), (second, sound_b)) = match (read(a), read(b)) {

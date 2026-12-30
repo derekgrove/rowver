@@ -1,25 +1,25 @@
-//! Run one function over many items on a few threads, keeping the items' order.
+//! Order-preserving bounded-thread parallel execution helpers.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
-/// What `mutex` guards, a thread that panicked while it held it or not: nothing here is left half
-/// changed by one that did.
+/// Acquires `mutex`, recovering the inner value if a previous holder panicked.
+#[doc(hidden)]
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Resolve the worker count from an optional `RVR_THREADS` override and machine CPU count.
+/// Resolves the worker count from an optional `RVR_THREADS` override and machine CPU count.
 fn cores_from(env: Option<&str>, available: usize) -> usize {
     env.and_then(|value| value.trim().parse::<usize>().ok())
         .filter(|&threads| threads >= 1)
         .unwrap_or_else(|| available.max(1))
 }
 
-/// How many threads the machine offers (overridable via `RVR_THREADS`).
+/// Returns the default worker count (machine CPU count, overridable via `RVR_THREADS`).
 pub fn cores() -> usize {
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let env = std::env::var("RVR_THREADS").ok();
@@ -27,12 +27,12 @@ pub fn cores() -> usize {
 }
 
 std::thread_local! {
-    /// Whether this thread is one of `map`'s workers, whose own `map`s run in it: threads never multiply.
+    /// True on worker threads so nested parallel calls execute inline instead of spawning more threads.
     static WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// `work` of every item, in order, on up to `workers` threads (in this one, inside another `map`);
-/// after a failure none starts, and the first in order is returned.
+/// Runs `work` over `items` on up to `workers` threads (or inline when nested), preserving order.
+/// Stops dispatching new items after an error and returns the first error in input order.
 pub fn map<T: Sync, R: Send, E: Send + From<&'static str>>(
     items: &[T],
     workers: usize,
@@ -43,7 +43,7 @@ pub fn map<T: Sync, R: Send, E: Send + From<&'static str>>(
     }
     let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
     let done: Mutex<Vec<Option<Result<R, E>>>> = Mutex::new(items.iter().map(|_| None).collect());
-    // Joined by hand: a scope left with a panicked thread would panic in turn.
+    // Join workers explicitly so a worker panic returns an error instead of re-panicking on scope exit.
     let crashed = std::thread::scope(|scope| {
         let run = || {
             scope.spawn(|| loop {
@@ -83,8 +83,7 @@ pub fn map<T: Sync, R: Send, E: Send + From<&'static str>>(
     Ok(results)
 }
 
-/// What `ordered`'s threads share: the next item to start, how many are handed on, the results
-/// not yet handed on, whether to start no more, and whether a worker stopped unexpectedly.
+/// Shared work queue state for `ordered`.
 struct Queue<R, E> {
     next: usize,
     taken: usize,
@@ -93,7 +92,7 @@ struct Queue<R, E> {
     lost: bool,
 }
 
-/// `ordered`'s queue, and its signals: a result is in, and there is room for more.
+/// Synchronized queue and condition variables for `ordered`.
 struct Shared<R, E> {
     queue: Mutex<Queue<R, E>>,
     ready: Condvar,
@@ -106,16 +105,16 @@ impl<R, E> Shared<R, E> {
     }
 }
 
-/// Dropped as a thread of `ordered` ends: a worker that panics says so, and the one handing on
-/// results lets the workers go, whatever ended it.
+/// Drop guard that records worker panics (`is_worker = true`) or stops workers on consumer exit.
 struct Ending<'a, R, E>(&'a Shared<R, E>, bool);
 
 impl<R, E> Drop for Ending<'_, R, E> {
     fn drop(&mut self) {
         let mut queue = self.0.lock();
-        match self.1 {
-            true => queue.lost |= std::thread::panicking(),
-            false => queue.stop = true,
+        if self.1 {
+            queue.lost |= std::thread::panicking();
+        } else {
+            queue.stop = true;
         }
         drop(queue);
         self.0.ready.notify_all();
@@ -123,9 +122,8 @@ impl<R, E> Drop for Ending<'_, R, E> {
     }
 }
 
-/// `work` of items `0..items` on up to `workers` threads (in this one, inside a `map`), each
-/// result handed to `each` here, in order, with no more than twice `workers` held at once; after a
-/// failure none starts, and the first in order is returned.
+/// Runs `work` over `0..items` on up to `workers` threads and passes results to `each` in order.
+/// Bounds in-flight buffering to `2 * workers`, stops scheduling after an error, and returns the first error.
 pub fn ordered<R: Send, E: Send + From<&'static str>>(
     items: usize,
     workers: usize,
@@ -197,35 +195,35 @@ pub fn ordered<R: Send, E: Send + From<&'static str>>(
             }
             Ok(())
         })();
-        // Joined by hand: a scope left with a panicked thread would panic in turn.
+        // Join workers explicitly so a worker panic returns an error instead of re-panicking on scope exit.
         let crashed = threads
             .into_iter()
             .fold(false, |crashed, thread| thread.join().is_err() || crashed);
-        match crashed {
-            true => Err("Worker thread panicked during ordered parallel execution".into()),
-            false => handed,
+        if crashed {
+            Err("Worker thread panicked during ordered parallel execution".into())
+        } else {
+            handed
         }
     })
 }
 
-/// One job of a `Pool`: it runs once, on one of the pool's threads.
+/// A single boxed closure executed by a `Pool` worker thread.
 type Job<'env> = Box<dyn FnOnce() + Send + 'env>;
 
-/// A few threads of a scope that run jobs as they are handed over, each job's result waited for
-/// where it is wanted: so one thread can hand on work in order while others do it.
+/// Scoped worker pool that runs submitted jobs asynchronously and returns `Pending` handles.
 pub(crate) struct Pool<'env> {
     jobs: Option<std::sync::mpsc::Sender<Job<'env>>>,
     workers: usize,
 }
 
-/// A job's result, there already or to come.
+/// Result of a pool job, either computed inline or awaited from a worker thread.
 pub(crate) enum Pending<T> {
     Done(T),
     Coming(std::sync::mpsc::Receiver<T>),
 }
 
 impl<'env> Pool<'env> {
-    /// `workers` threads in `scope`; with fewer than 2 (or in a worker of `map`), every job runs at once where it is handed over.
+    /// Creates a scoped pool with `workers` threads, or an inline pool when `workers < 2` or nested.
     pub(crate) fn new<'scope>(
         scope: &'scope std::thread::Scope<'scope, 'env>,
         workers: usize,
@@ -244,7 +242,7 @@ impl<'env> Pool<'env> {
                 WORKER.set(true);
                 loop {
                     let job = lock(&taken).recv();
-                    // A job that panics loses its result, which is then waited for in vain, and not the thread.
+                    // Catch panics per job so the worker stays alive while the receiver sees disconnect.
                     match job {
                         Ok(job) => {
                             drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)))
@@ -260,12 +258,12 @@ impl<'env> Pool<'env> {
         }
     }
 
-    /// How many threads run its jobs: 1 when every job runs where it is handed over.
+    /// Returns the number of worker threads (1 when jobs execute inline).
     pub(crate) fn workers(&self) -> usize {
         self.workers
     }
 
-    /// Run `job` on one of the pool's threads.
+    /// Submits `job` to the pool and returns a handle for its result.
     pub(crate) fn run<T: Send + 'env>(&self, job: impl FnOnce() -> T + Send + 'env) -> Pending<T> {
         let Some(jobs) = &self.jobs else {
             return Pending::Done(job());
@@ -283,8 +281,7 @@ impl<'env> Pool<'env> {
         }
     }
 
-    /// `read` of each of `0..count` on the pool, one for each of its threads begun ahead, and
-    /// each result handed to `each` here, in order.
+    /// Prefetches `read(0..count)` up to `workers` items ahead and passes each result to `each` in order.
     pub(crate) fn read_ahead<T: Send + 'env>(
         &self,
         count: usize,
@@ -309,7 +306,7 @@ impl<'env> Pool<'env> {
 }
 
 impl<T> Pending<T> {
-    /// The result, once the job has run; `None` when its thread stopped unexpectedly.
+    /// Waits for the job result, returning `None` if the worker panicked or disconnected.
     pub(crate) fn wait(self) -> Option<T> {
         match self {
             Pending::Done(done) => Some(done),

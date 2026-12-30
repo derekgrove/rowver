@@ -1,12 +1,11 @@
-//! The tables a study's TOML files write even when empty (a recipe's five, samples.toml's three):
-//! which ones a file leaves out, and, asked at a terminal, writing them in, empty and in their
-//! place.
+//! Interactive insertion of required empty TOML tables (`recipe.toml`'s five tables and
+//! `samples.toml`'s three tables) in their canonical order when omitted.
 
 use std::path::Path;
 
 pub use rvr_recipe::TABLES;
 
-/// At a terminal, offer to write in the tables recipe.toml (`source`, in `dir`) lacks, then go on: whether it did.
+/// Prompts interactively to insert missing required empty tables into `dir/recipe.toml`, returning whether it was updated.
 pub fn offer(dir: &Path, source: &str, then: &str, going: &str) -> Result<bool, String> {
     let Err(refused) = rvr_recipe::Recipe::read(source) else {
         return Ok(false);
@@ -18,7 +17,7 @@ pub fn offer(dir: &Path, source: &str, then: &str, going: &str) -> Result<bool, 
     if missing.is_empty() || !crate::at_terminal() {
         return Ok(false);
     }
-    // Placed before asking, so that a yes is not refused after.
+    // Compute and verify the rewritten TOML before asking so a "yes" answer cannot fail placement.
     let text = match written(source, &root, missing, &TABLES, "recipe.toml") {
         Ok(text) => text,
         Err(why) => {
@@ -26,7 +25,7 @@ pub fn offer(dir: &Path, source: &str, then: &str, going: &str) -> Result<bool, 
             return Ok(false);
         }
     };
-    // Offered only when the tables are all it lacks: a [columns] that stores nothing is the user's to write.
+    // Only offer when adding empty tables makes the recipe valid (e.g., an empty `[columns]` must still be filled by hand).
     if rvr_recipe::Recipe::read(&text).is_err() {
         return Ok(false);
     }
@@ -44,7 +43,7 @@ pub fn offer(dir: &Path, source: &str, then: &str, going: &str) -> Result<bool, 
     Ok(true)
 }
 
-/// Ask `question`, and on a yes write `text` over `path` (which read `source`); else say to do `by_hand`, then `then`.
+/// Prompts with `question`, atomically rewriting `path` with `text` on confirmation or returning manual instructions.
 pub fn ask_and_write(
     path: &Path,
     source: &str,
@@ -68,7 +67,7 @@ pub fn ask_and_write(
     }
 }
 
-/// Write `text` over `path`, which read `source` when rvr asked, whole or not at all, refused when edited since.
+/// Atomically writes `text` to `path` after verifying its contents still equal `source`.
 pub fn rewrite(
     path: &Path,
     source: &str,
@@ -95,11 +94,11 @@ pub fn rewrite(
     })
 }
 
-/// Write `text` as the file at `path` (the one a link names), whole or not at all, keeping its permissions.
+/// Atomically writes `text` to `path` (following symlinks) while preserving existing permissions.
 pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let staged = rowver::write::beside(&path, ".rvr-new");
-    // One left by a crash, with the file's permissions (0444) perhaps, is rvr's own.
+    // Remove any stale staging file left behind by an interrupted write.
     let _ = std::fs::remove_file(&staged);
     crate::files::in_place(
         &staged,
@@ -111,7 +110,8 @@ pub fn put(path: &Path, text: &str) -> std::io::Result<()> {
     )
 }
 
-/// `source` with each of `missing` written in, empty, in its place among `order`; refused unless it reads as before plus them.
+/// Inserts each `missing` empty table into `source` in canonical `order`, verifying the parsed
+/// TOML equals `root` plus those empty tables.
 pub fn written(
     source: &str,
     root: &toml::Table,
@@ -126,9 +126,8 @@ pub fn written(
             Some((*at - line.len(), line.trim()))
         })
         .collect();
-    // Where each of the five begins: its header line, or the comment lines just above it when a
-    // blank line (or the file's start) is above those and none reads as a key put out of use;
-    // else they close the table before.
+    // Locate each table's start offset, including any leading comment block separated by a blank
+    // line (or file start) that does not look like commented-out TOML keys.
     let mut begins: Vec<(&str, usize)> = Vec::new();
     for (index, (at, line)) in lines.iter().enumerate() {
         let Some(table) =
@@ -158,7 +157,7 @@ pub fn written(
             (next.map_or(source.len(), |(_, at)| *at), *table)
         })
         .collect();
-    // Stable: tables written at one place keep their order.
+    // Stable sort preserves canonical order for multiple tables inserted at the same offset.
     places.sort_by_key(|(at, _)| *at);
     let crlf =
         source.contains("\r\n") && source.matches('\n').count() == source.matches("\r\n").count();
@@ -195,10 +194,10 @@ pub fn written(
     }
 }
 
-/// The tables written `[[name]]`, one per entry: samples.toml's samples.
+/// Table names represented as TOML arrays of tables (`[[name]]`).
 const ARRAYS: [&str; 1] = ["sample"];
 
-/// The one of `order` a line (trimmed) heads, as `[keep]` or `[[sample]]` (each with its own brackets).
+/// Matches a trimmed TOML table header line (`[name]` or `[[name]]`) against `order`.
 pub fn header<'a>(line: &str, order: &[&'a str]) -> Option<&'a str> {
     let (name, rest, doubled) = match line
         .strip_prefix("[[")
@@ -216,7 +215,7 @@ pub fn header<'a>(line: &str, order: &[&'a str]) -> Option<&'a str> {
     order.iter().copied().find(|table| *table == name)
 }
 
-/// The one of `order` a line begins: its header, or one of its own tables (`[eras.UL18]` begins `[eras]`).
+/// Matches either a direct header from `order` or a dotted subtable belonging to one (e.g. `[eras.UL18]` -> `"eras"`).
 fn opens<'a>(line: &str, order: &[&'a str]) -> Option<&'a str> {
     header(line, order).or_else(|| {
         let name = line
@@ -232,7 +231,7 @@ fn opens<'a>(line: &str, order: &[&'a str]) -> Option<&'a str> {
     })
 }
 
-/// Whether a comment line reads as a key put out of use, as `# ht = "sum(Jet_pt)"`.
+/// Returns whether a comment line looks like a commented-out TOML key assignment (e.g. `# ht = "sum(Jet_pt)"`).
 fn unkeyed(comment: &str) -> bool {
     let words = comment.trim_start_matches('#').trim();
     words.split_once('=').is_some_and(|(key, _)| {
@@ -244,7 +243,7 @@ fn unkeyed(comment: &str) -> bool {
     })
 }
 
-/// What a recipe lacking `missing` (`named`) is asked before `going` on: the same for any.
+/// Formats the interactive confirmation prompt for inserting missing recipe tables.
 fn asked(missing: &[&str], named: &str, going: &str) -> String {
     format!(
         "{}\nAdd {named} to recipe.toml, empty and in {}, then {going}? [y/N] ",
@@ -253,7 +252,7 @@ fn asked(missing: &[&str], named: &str, going: &str) -> String {
     )
 }
 
-/// Where `missing` go: "its place", or "their places".
+/// Returns `"its place"` for a single missing table or `"their places"` for multiple.
 fn place(missing: &[&str]) -> &'static str {
     if missing.len() == 1 {
         "its place"
@@ -262,7 +261,7 @@ fn place(missing: &[&str]) -> &'static str {
     }
 }
 
-/// What a recipe lacking `missing` is told, before how to fix it.
+/// Formats the explanation listing which required recipe tables are missing.
 fn lacks(missing: &[&str]) -> String {
     format!(
         "recipe.toml has no {} table: every recipe has its five tables, {}, each written even when it is empty.",
@@ -271,7 +270,7 @@ fn lacks(missing: &[&str]) -> String {
     )
 }
 
-/// `tables` named, the last joined by `word`: "[define], [keep] and [totals]".
+/// Joins bracketed table names with commas and `word` before the final item (e.g. `"[define], [keep] and [totals]"`).
 pub fn listed(tables: &[&str], word: &str) -> String {
     let named: Vec<String> = tables.iter().map(|table| format!("[{table}]")).collect();
     match named.split_last() {
@@ -287,7 +286,7 @@ mod tests {
     // SPEC 3.1.4, 4.1.6
     #[test]
     fn missing_tables_are_written_where_they_belong() {
-        // Before the next table and the comment just above it.
+        // Insert before the following table and its leading section comment.
         let source = "format = \"rvr-recipe\"\nversion = 1\n\n[define]\n\n[keep]\n\n[columns]\nbranches = [\"x\"]\n\n# Worked out when read.\n[derived]\ny = \"x * 2\"\n";
         let whole = source.replace("\n# Worked", "\n[totals]\n\n# Worked");
         assert_eq!(
@@ -301,8 +300,7 @@ mod tests {
             .unwrap(),
             whole
         );
-        // At the start, two at one place in the five's order, and at the end of a last line
-        // without its newline.
+        // Insert at the start, insert multiple tables in order, and append after a final line lacking a newline.
         let source = "version = 1\n\n# Cuts.\n[keep]\nk = \"x > 1\"\n\n[totals]\nsumw = \"w\"";
         let whole = "version = 1\n\n[define]\n\n# Cuts.\n[keep]\nk = \"x > 1\"\n\n[columns]\n\n[totals]\nsumw = \"w\"\n\n[derived]\n";
         assert_eq!(
@@ -329,7 +327,7 @@ mod tests {
             .unwrap(),
             whole
         );
-        // A comment just under a key stays with its table; line endings stay the file's.
+        // Keep commented-out keys attached to their preceding table and preserve CRLF line endings.
         let source =
             "[define]\n\n[keep]\n\n[columns]\nbranches = [\"x\"]\n# ht = \"sum(x)\"\n[derived]\n";
         let whole = source.replace("[derived]", "\n[totals]\n\n[derived]");
@@ -405,7 +403,7 @@ mod tests {
     // SPEC 4.1.6
     #[test]
     fn a_place_that_would_change_the_recipe_is_refused() {
-        // A line inside a string that reads as the next table's header.
+        // Reject placement if a header-like line inside a multiline string would corrupt the TOML.
         let source =
             "[define]\n\n[keep]\n\n[columns]\nnote = \"\"\"\n[derived]\n\"\"\"\n\n[derived]\n";
         let refused = written(

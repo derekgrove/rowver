@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 pub(crate) use rvr_recipe::RESERVED;
 
-/// Work out the kind of sample column these per-sample values make, if they make one.
+/// Infers the `sample_cols` column type (`b1`, `i8`, `f8`, or `text`) from per-sample metadata values.
 pub(crate) fn kind_of(values: &[&Value]) -> Option<&'static str> {
     let present: Vec<&&Value> = values.iter().filter(|value| !value.is_null()).collect();
     let complete = present.len() == values.len();
@@ -34,7 +34,7 @@ pub(crate) fn kind_of(values: &[&Value]) -> Option<&'static str> {
         .then_some("f8")
 }
 
-/// Hash a sample column's values as the bytes of its kind, or refuse values its kind does not allow.
+/// Hashes sample column values in their canonical binary encoding, rejecting out-of-type values.
 pub(crate) fn value_checksum(kind: &str, values: &[&Value], name: &str) -> Result<String> {
     let refused = || {
         invalid(format!("data.sample_cols[{name:?}] has a value its kind {kind} does not allow (docs/FORMAT.md §5): {MEND}"))
@@ -63,8 +63,7 @@ pub(crate) fn value_checksum(kind: &str, values: &[&Value], name: &str) -> Resul
     Ok(digest(&bytes))
 }
 
-/// Check every sample column and that the list is exactly what the samples' metadata gives, in
-/// both directions. The names a row column takes are the pressed file's, which `made.recipe.columns` holds.
+/// Validates `data.sample_cols` in both directions against per-sample metadata in `made.files`.
 pub(super) fn columns(data: &Value, made: &Value) -> Result<()> {
     let samples = list(data, "data", "samples")?;
     let pressed = super::snapshot::pressed(made);
@@ -90,13 +89,13 @@ pub(super) fn columns(data: &Value, made: &Value) -> Result<()> {
         }
         held.insert(name, (kind, values));
     }
-    // Made as a press makes them, in the order of the metadata.
+    // Recompute expected sample columns in metadata order and compare numerically.
     let names: Vec<&str> = samples.iter().filter_map(|s| s["name"].as_str()).collect();
     let expected = crate::write::sample_cols(&names, &made["files"], &pressed)?;
     for column in &expected {
         let key = column["name"].as_str().unwrap_or_default();
         let kind = column["kind"].as_str().unwrap_or_default();
-        // Numbers as numbers, whatever their spelling: an f8 column's as doubles, an i8 one's as whole numbers.
+        // Compare numbers by value regardless of JSON spelling (`f8` as `f64`, `i8` as exact integer).
         let numbers = super::facts::numbers(kind);
         let agrees = held.get(key).is_some_and(|(k, values)| {
             let mut pairs = values.iter().zip(items(&column["values"]));

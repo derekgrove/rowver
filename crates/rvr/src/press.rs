@@ -1,6 +1,5 @@
-//! `rvr press`: the options read, the study's texts read, the Plan built from them by the
-//! agreement check, and the pressing core run on it (docs/SPEC.md §2, §7, §8). The core is
-//! `crate::core`; reading a file is `crate::take`.
+//! `rvr press`: parses options, loads study texts, builds a validated `Plan`, and runs the
+//! pressing core (`crate::core`) and per-file reader (`crate::take`) (docs/SPEC.md §2, §7, §8).
 
 use crate::options::Options;
 use crate::plan::{Asked, At, Base, Choose, On, Place, Plan};
@@ -8,7 +7,7 @@ use crate::samples::{some, Choice};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-/// How `rvr press` is used.
+/// Usage text for `rvr press`.
 pub const USAGE: &str = "usage:
   rvr press [DIR] [--events N|all] [--random] [--seed S] [--out FILE] [--workers N] [--full]
             [--fill [KINDS]] [--restart]
@@ -22,7 +21,7 @@ pub const USAGE: &str = "usage:
                                            press that stopped part way is picked up where it
                                            stopped (--restart starts it over)";
 
-/// What `rvr press` was asked, its options read.
+/// Parsed CLI arguments for `rvr press`.
 struct Pressing {
     dir: Option<PathBuf>,
     out: Option<PathBuf>,
@@ -32,7 +31,7 @@ struct Pressing {
     restart: bool,
 }
 
-/// `rvr press` with its options: the exit status, 3 when the file at the target has holes.
+/// Entry point for `rvr press`; returns exit code `0`, `2` (declined), `3` (completed with holes), or `1` (error).
 pub fn main(options: &Options) -> u8 {
     let pressing = match read(options) {
         Ok(pressing) => pressing,
@@ -41,7 +40,7 @@ pub fn main(options: &Options) -> u8 {
     crate::report("press", run(pressing))
 }
 
-/// The options of a press, or how they are wrong.
+/// Parses and validates options for `rvr press`.
 fn read(options: &Options) -> Result<Pressing, String> {
     let choice = Choice::read(options)?;
     let workers = crate::options::workers(options)?;
@@ -68,14 +67,14 @@ fn read(options: &Options) -> Result<Pressing, String> {
     })
 }
 
-/// Press as asked: the exit status, 3 when the file at the target has holes.
+/// Executes `rvr press`; returns exit status (`3` if the resulting file has holes).
 fn run(pressing: Pressing) -> Result<u8, String> {
     let (dir, study, target) = crate::texts::study(pressing.dir, pressing.out)?;
     crate::plan::a_file_or_none(&target)?;
-    // Through a link, the file it names is pressed, staged beside it and moved over it.
+    // Resolve symlinks so staging and atomic replacement operate beside the real target file.
     let target = rowver::change::resolved(&target);
     let mut texts = crate::texts::read(&dir)?;
-    // Options that do not fit the samples are refused before recipe.toml is offered tables.
+    // Validate event choices against `samples.lock` before prompting to embed referenced tables.
     if crate::at_terminal() {
         if let Ok(lock) = rowver::study::lock::Lock::read(&texts.lock) {
             let (_, _, said) =
@@ -85,17 +84,14 @@ fn run(pressing: Pressing) -> Result<u8, String> {
             }
         }
     }
-    // A fill takes the recipe the file was pressed from, as it was: it is not offered tables.
+    // `--fill` uses the existing file's recipe as-is, so skip prompting to embed external tables.
     if !matches!(pressing.on, On::Holes(_))
         && crate::tables::offer(&dir, &texts.recipe, "press", "continue pressing")?
     {
         texts = crate::texts::read(&dir)?;
     }
-    // Held from its first read of the file there until its new file is in place (SPEC §8.12), and
-    // read through the descriptor that holds the lock; nothing there, or a link to nothing, has none.
-    // The file's lock is taken before the staging folder's, as every writer takes them.
-    // Checked again after the questions, what stands there is taken first: whatever comes after
-    // is another program's (SPEC §8.12).
+    // Re-check target after interactive prompts, record its identity, and acquire the target lock
+    // before the staging lock (SPEC §8.12). Missing files and dangling symlinks have no lock.
     crate::plan::a_file_or_none(&target)?;
     let found = crate::plan::standing(&target);
     let locked = match std::fs::metadata(&target) {
@@ -104,7 +100,7 @@ fn run(pressing: Pressing) -> Result<u8, String> {
     };
     crate::hold();
     if pressing.restart {
-        // Refused before its staging folder is made beside the file.
+        // Reject read-only filesystems before creating the staging directory.
         let unwritable = match &locked {
             Some(locked) => locked.unwritable(),
             None => rowver::change::probe(&target).0,
@@ -128,7 +124,7 @@ fn run(pressing: Pressing) -> Result<u8, String> {
         Some(locked) => At::held(locked),
         None => At::open(&target),
     };
-    // The entries the file there read, when it opens.
+    // Total entries read by the existing target file, if it opened cleanly.
     let held = match &at {
         At::Opened(file, Ok(())) => crate::entries_read(&file.header()["made"]).0,
         _ => 0,
@@ -178,15 +174,14 @@ fn run(pressing: Pressing) -> Result<u8, String> {
     Ok(if holes == 0 { 0 } else { 3 })
 }
 
-/// Whether a press that builds on no part of the file at its target may go on: one that only
-/// another build's file stops, or that puts a file of fewer events in place of a fuller one
-/// (`held`, the entries it read), is asked first. `false`, once said, when no one is there to answer.
+/// Confirms with the user before pressing from scratch over an incompatible build or replacing a
+/// target file with more read entries (`held`). Returns `Ok(false)` in non-interactive mode.
 fn agreed(plan: &Plan, held: u64) -> Result<bool, String> {
     let Some(why) = &plan.why else {
         return Ok(true);
     };
     let (what, or, question) = if plan.other_build {
-        // Only another build made it: pressing every column again is asked first (SPEC §8.6).
+        // Prompt before full re-press when only the toolchain build differs (SPEC §8.6).
         println!("{why}\nA file is built on only by the build that made it, so pressing with this build presses every column again.");
         (
             "press every column",
@@ -198,7 +193,7 @@ fn agreed(plan: &Plan, held: u64) -> Result<bool, String> {
             "Pressing every column: {} cannot be built on, as {why}.",
             plan.target.display()
         );
-        // A file of fewer events in place of a fuller one is asked first (SPEC §8.5).
+        // Prompt before replacing a target file that read more entries (SPEC §8.5).
         let read: u64 = plan.lock.samples.iter().map(|s| s.events_read).sum();
         if held <= read {
             return Ok(true);
@@ -215,16 +210,17 @@ fn agreed(plan: &Plan, held: u64) -> Result<bool, String> {
         eprintln!("rvr press: nothing was pressed: no one is at a terminal to answer whether to {what}. {or}");
         return Ok(false);
     }
-    match crate::yes(question)? {
-        true => Ok(true),
-        false => Err(format!(
+    if crate::yes(question)? {
+        Ok(true)
+    } else {
+        Err(format!(
             "{} is as it was: nothing was pressed.",
             plan.target.display()
-        )),
+        ))
     }
 }
 
-/// The press's target locked: one it may not open stops the press, for what it holds is carried over.
+/// Acquires an exclusive lock on an existing target `.rvr` file, aborting if unreadable so tool keys are not lost.
 fn target_locked(target: &Path) -> Result<rowver::change::Locked, String> {
     let locked = rowver::change::Locked::take(target).map_err(|e| match &e {
         rowver::Error::Io(io) | rowver::Error::File(_, io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -237,8 +233,8 @@ fn target_locked(target: &Path) -> Result<rowver::change::Locked, String> {
     Ok(locked)
 }
 
-/// The commit this build names (docs/SPEC.md §12.2). A debug build of no known commit names the
-/// one `RVR_TEST_COMMIT` gives: the tests that build on a file run outside a git checkout too.
+/// Returns the git commit SHA for this build (docs/SPEC.md §12.2).
+/// In debug builds without a compile-time commit, falls back to a 40-hex-char `RVR_TEST_COMMIT` for tests.
 pub fn commit() -> &'static str {
     static GIVEN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let built = env!("RVR_COMMIT");
@@ -251,7 +247,7 @@ pub fn commit() -> &'static str {
     given.as_deref().unwrap_or(built)
 }
 
-/// What built this rvr, as `made.toolchain` records it.
+/// Builds the JSON provenance object recorded under `made.toolchain`.
 pub fn toolchain() -> Value {
     json!({
         "program": "rvr",

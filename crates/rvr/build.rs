@@ -1,22 +1,21 @@
-//! What built rvr, for `made.toolchain`: the commit (docs/SPEC.md §12.2: from the package cargo
-//! made, this checkout, with `-dirty` and a hash of the changes when its code had changes, or the
-//! Python source package), the compiler, and the target.
+//! Records build provenance (`RVR_COMMIT`, `RVR_RUSTC`, `RVR_TARGET`) for `made.toolchain`
+//! (docs/SPEC.md §12.2): resolves the commit from `.cargo_vcs_info.json`, sdist `COMMIT`, or git.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-/// What a command prints, trimmed, or `None` when it cannot run or fails.
+/// Runs `program` with `args` and returns trimmed stdout if it succeeds.
 fn said(program: &str, args: &[&str]) -> Option<String> {
     printed(program, args).map(|out| String::from_utf8_lossy(&out).trim().to_owned())
 }
 
-/// What a command prints, as it prints it, or `None` when it cannot run or fails.
+/// Runs `program` with `args` and returns raw stdout bytes if it succeeds.
 fn printed(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     let out = Command::new(program).args(args).output().ok()?;
     out.status.success().then_some(out.stdout)
 }
 
-/// The first 12 hex digits of git's hash of `bytes`, written nowhere.
+/// Computes the first 12 hex digits of `git hash-object --stdin` for `bytes`.
 fn hashed(root: &str, bytes: &[u8]) -> Option<String> {
     let mut git = Command::new("git")
         .args(["-C", root, "hash-object", "--stdin"])
@@ -30,12 +29,10 @@ fn hashed(root: &str, bytes: &[u8]) -> Option<String> {
     (out.status.success() && hash.len() >= 12).then(|| hash[..12].to_owned())
 }
 
-/// The code that is built (everything under `crates`, and the workspace's `Cargo.toml` and
-/// `Cargo.lock`, the files watched below).
+/// Workspace paths that affect compiled output and trigger dirty-tree detection.
 const CODE: [&str; 3] = ["crates", "Cargo.toml", "Cargo.lock"];
 
-/// How the code differs from its commit: every change to a tracked file of it, and every file
-/// under `crates` git does not track or ignore, by path and contents; empty when none.
+/// Collects a deterministic fingerprint of uncommitted diffs and untracked files under `CODE`.
 fn changes(root: &str) -> Option<Vec<u8>> {
     let git = |args: &[&str]| printed("git", &[&["-C", root], args].concat());
     let diff = [
@@ -65,8 +62,7 @@ fn changes(root: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// The commit cargo recorded when it packaged this crate (`.cargo_vcs_info.json`, written by
-/// `cargo package` and `cargo publish`), for a build from crates.io, which has no git checkout.
+/// Reads the VCS commit from `.cargo_vcs_info.json` written by `cargo package` / `cargo publish`.
 fn packaged(manifest: &str) -> Option<String> {
     let info = std::fs::read_to_string(format!("{manifest}/.cargo_vcs_info.json")).ok()?;
     let info: serde_json::Value = serde_json::from_str(&info).ok()?;
@@ -77,7 +73,7 @@ fn packaged(manifest: &str) -> Option<String> {
     })
 }
 
-/// Whether `text` is one line naming a commit: 40 lowercase hex digits.
+/// Parses a single 40-character lowercase hex commit SHA (allowing one trailing newline).
 fn named(text: &str) -> Option<&str> {
     let commit = text.strip_suffix('\n').unwrap_or(text);
     let hex = commit
@@ -86,8 +82,7 @@ fn named(text: &str) -> Option<&str> {
     (commit.len() == 40 && hex).then_some(commit)
 }
 
-/// Whether `text` is a commit as a build names it (docs/SPEC.md §12.2): 40 lowercase hex digits,
-/// alone or followed by `-dirty` or `-dirty-` and 12 more, or `unknown`.
+/// Returns whether `text` matches `made.toolchain.commit` syntax (`<40 hex>[-dirty[-<12 hex>]]` or `"unknown"`).
 fn a_commit(text: &str) -> bool {
     let (sha, rest) = (text.get(..40).unwrap_or(""), text.get(40..).unwrap_or(""));
     let hash = |h: &str| h.len() == 12 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
@@ -98,9 +93,8 @@ fn a_commit(text: &str) -> bool {
                 || rest.strip_prefix("-dirty-").is_some_and(hash)))
 }
 
-/// The commit a build names, first that applies (docs/SPEC.md §12.2): the one cargo packaged, the
-/// one the release wrote into the Python source package (its `COMMIT`, read only outside a
-/// checkout), this checkout's, or `unknown`.
+/// Selects the build commit in priority order: Cargo package metadata, sdist `COMMIT` (outside git),
+/// local git checkout, or `"unknown"` (docs/SPEC.md §12.2).
 fn chosen(packaged: Option<String>, sdist: Option<&str>, checkout: Option<String>) -> String {
     let sdist = sdist.and_then(named).filter(|_| checkout.is_none());
     packaged
@@ -113,8 +107,7 @@ fn main() {
     let manifest = env!("CARGO_MANIFEST_DIR");
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let git = |args: &[&str]| said("git", &[&["-C", root], args].concat());
-    // Only rowver's own checkout, which tracks this file at this path: a copy of rvr inside
-    // some other repository would otherwise record that repository's commit.
+    // Confirm we are inside rowver's own git repo so an outer repo's commit is never recorded.
     let checkout = std::path::Path::new(root).join(".git").exists()
         && git(&["ls-files", "--error-unmatch", "crates/rvr/build.rs"]).is_some();
     if checkout {
@@ -123,13 +116,12 @@ fn main() {
         }
     } else {
         println!("cargo:rerun-if-changed=build.rs");
-        // Watched only when there: cargo takes a missing file for one always changed.
+        // Only emit rerun-if-changed when `COMMIT` exists (Cargo always reruns for missing files).
         if std::path::Path::new(root).join("COMMIT").exists() {
             println!("cargo:rerun-if-changed={root}/COMMIT");
         }
     }
-    // Two builds with the same changes get the same hash, and with different changes different
-    // ones; changes that cannot be read leave `-dirty` alone.
+    // Hash dirty workspace changes so identical dirty trees share a commit tag; fall back to `-dirty`.
     let checkout = checkout.then(|| match git(&["rev-parse", "HEAD"]) {
         Some(commit) => match changes(root) {
             Some(bytes) if bytes.is_empty() => commit,
@@ -142,7 +134,7 @@ fn main() {
     });
     let sdist = std::fs::read_to_string(format!("{root}/COMMIT")).ok();
     let commit = chosen(packaged(manifest), sdist.as_deref(), checkout);
-    // A debug build for tests/builds.rs only: the commit given, to press as an unknown or dirty build.
+    // Debug-only override used by `tests/builds.rs` to test dirty or unknown commit handling.
     println!("cargo:rerun-if-env-changed=RVR_BUILD_COMMIT");
     let given = std::env::var("RVR_BUILD_COMMIT")
         .ok()

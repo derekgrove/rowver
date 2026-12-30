@@ -1,9 +1,9 @@
-//! The number kinds of `.rvr` columns and how two of them combine: `numpy.result_type` (NumPy
-//! 2.5.1) over the eleven kinds, the table in the README's "Kinds" section.
+//! Numeric column kinds for `.rvr` files and their binary promotion rules, matching
+//! `numpy.result_type` (NumPy 2.5.1) as documented in this crate's README.
 
 use crate::{problem, Result};
 
-/// The kind of every number in a column.
+/// Numeric element type of a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     B1,
@@ -21,11 +21,11 @@ pub enum Kind {
 
 use Kind::*;
 
-/// Every kind, in the order declared.
+/// All supported column kinds in declaration order.
 const ALL: [Kind; 11] = [B1, I1, I2, I4, I8, U1, U2, U4, U8, F4, F8];
 
 impl Kind {
-    /// Read the `.rvr` spelling of a kind.
+    /// Parse a `.rvr` kind name (e.g., `"f4"`, `"i8"`, `"b1"`).
     pub fn named(name: &str) -> Result<Self> {
         match ALL.into_iter().find(|kind| kind.name() == name) {
             Some(kind) => Ok(kind),
@@ -37,7 +37,7 @@ impl Kind {
         }
     }
 
-    /// The `.rvr` spelling of a kind.
+    /// Return the `.rvr` wire-format name of this kind.
     pub fn name(self) -> &'static str {
         match self {
             B1 => "b1",
@@ -54,12 +54,12 @@ impl Kind {
         }
     }
 
-    /// Whether the kind is a float.
+    /// Return true if this kind is floating-point (`f4` or `f8`).
     pub fn float(self) -> bool {
         matches!(self, F4 | F8)
     }
 
-    /// The bytes one number takes.
+    /// Size of one element in bytes.
     pub fn width(self) -> usize {
         match self {
             B1 | I1 | U1 => 1,
@@ -69,12 +69,12 @@ impl Kind {
         }
     }
 
-    /// Whether a whole-number kind has no sign.
+    /// Return true if this is an unsigned integer or boolean kind.
     pub(crate) fn unsigned(self) -> bool {
         matches!(self, B1 | U1 | U2 | U4 | U8)
     }
 
-    /// The least and greatest value a whole-number kind holds.
+    /// Inclusive `(min, max)` representable bounds for an integer or boolean kind.
     pub(crate) fn bounds(self) -> (i128, i128) {
         match self {
             B1 => (0, 1),
@@ -89,7 +89,7 @@ impl Kind {
         }
     }
 
-    /// A whole number held in 64 bits as this kind holds it (a `u8` by its bits), at full width.
+    /// Widen a 64-bit stored integer (`u8` reinterpreted as `u64`) to exact `i128`.
     pub(crate) fn widen(self, value: i64) -> i128 {
         match self {
             U8 => value as u64 as i128,
@@ -97,7 +97,7 @@ impl Kind {
         }
     }
 
-    /// Bring a whole number computed in 64 bits back into this kind, wrapping as NumPy does.
+    /// Truncate/wrap a 64-bit integer result back into this kind, matching NumPy wrapping semantics.
     pub(crate) fn wrap(self, value: i64) -> i64 {
         match self {
             B1 => (value != 0) as i64,
@@ -111,7 +111,7 @@ impl Kind {
         }
     }
 
-    /// Bring a float computed in 64 bits back into this kind.
+    /// Round an `f64` result to this kind's precision (`f32` for `F4`, no-op for `F8`).
     pub fn round(self, value: f64) -> f64 {
         if self == F4 {
             value as f32 as f64
@@ -120,7 +120,7 @@ impl Kind {
         }
     }
 
-    /// The kind two columns combine in.
+    /// Promoted kind when combining two columns of `self` and `other`.
     pub fn with(self, other: Kind) -> Kind {
         if self == other {
             return self;
@@ -159,7 +159,7 @@ impl Kind {
         }
     }
 
-    /// The float kind a whole-number kind takes in a function that returns floats.
+    /// Floating-point kind used when passing this kind to a float-returning math function.
     pub(crate) fn floating(self) -> Kind {
         match self {
             F4 | F8 => self,

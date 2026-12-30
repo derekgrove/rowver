@@ -1,44 +1,44 @@
-//! The options validator (docs/SPEC.md §5.1): every command's words and flags read one way, from
-//! a table of what each command takes. Wrong use is refused before the command does anything.
+//! CLI options parser and validator (docs/SPEC.md §5.1): parses every command's positional
+//! arguments and flags uniformly from a static `Command` table before execution starts.
 
 use rowver::rvr::HOLE_KINDS;
 
-/// What follows a flag.
+/// Argument-taking behavior of a CLI flag.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Takes {
-    /// Nothing: it stands alone.
+    /// Boolean flag taking no argument.
     No,
-    /// Its value, the next argument.
+    /// Flag requiring the next argument as its value.
     Value,
-    /// `--fill`'s KINDS: the next argument, when every comma-separated part of it is a kind of hole.
+    /// Optional comma-separated list of hole kinds (used by `--fill`).
     Kinds,
 }
 
-/// What a command takes.
+/// Static specification of a CLI subcommand's flags and positional arguments.
 pub struct Command {
-    /// Its name as written after `rvr`, as `samples plan`.
+    /// Subcommand name after `rvr` (for example, `"samples plan"`).
     pub name: &'static str,
-    /// Its flags: each with what follows it, and its short alias (`-f` for `--force`), if any.
+    /// Accepted flags as `(long_name, takes, optional_short_alias)`.
     pub flags: &'static [(&'static str, Takes, Option<&'static str>)],
-    /// The fewest and the most words it takes, and what they are, as its usage writes them.
+    /// `(min, max, description)` bounds for positional arguments.
     pub words: (usize, usize, &'static str),
-    /// Whether a word that reads as a short flag (`-x`) is a word all the same (an expression).
+    /// When true, short-flag-like tokens (`-x`) are treated as positional words (e.g., expressions).
     pub dashes: bool,
-    /// Its usage, printed with a refusal of wrong use.
+    /// Usage text printed alongside argument errors.
     pub usage: &'static str,
 }
 
-/// A command's arguments, read.
+/// Parsed positional words and flags for a command invocation.
 #[derive(Debug, Default)]
 pub struct Options {
-    /// Its words, in order.
+    /// Positional arguments in the order given.
     pub words: Vec<String>,
-    /// Its flags, in the order given, each with its value.
+    /// Parsed flags (canonical long names) with their optional values, in the order given.
     pub flags: Vec<(&'static str, Option<String>)>,
 }
 
 impl Options {
-    /// The value given to `flag`.
+    /// Returns the value passed to `flag`, if any.
     pub fn value(&self, flag: &str) -> Option<&str> {
         self.flags
             .iter()
@@ -46,30 +46,30 @@ impl Options {
             .and_then(|(_, v)| v.as_deref())
     }
 
-    /// Whether `flag` was given.
+    /// Returns whether `flag` was passed.
     pub fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|(f, _)| *f == flag)
     }
 
-    /// The words, borrowed.
+    /// Returns borrowed slices of the positional arguments.
     pub fn plain(&self) -> Vec<&str> {
         self.words.iter().map(String::as_str).collect()
     }
 }
 
-/// Whether a word reads as a short flag, as `-y`: a dash, then letters alone.
+/// Returns whether `word` looks like a short flag (`-` followed by one or more ASCII letters).
 pub(crate) fn short(word: &str) -> bool {
     word.strip_prefix('-')
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-/// Whether `word` names kinds of hole: every comma-separated part one.
+/// Returns whether every comma-separated token in `word` is a valid hole kind.
 pub fn kinds(word: &str) -> bool {
     word.split(',').all(|kind| HOLE_KINDS.contains(&kind))
 }
 
-/// Why the word after `--fill`, which is not kinds, is refused, when it reads as kinds meant: it
-/// holds a comma, or a part of it is a slip from a kind, and it is no folder there.
+/// Checks whether a non-matching argument after `--fill` looks like a typo'd hole-kind list
+/// (contains a comma or is close to a hole kind) and is not an existing directory.
 fn slipped(word: &str) -> Option<String> {
     let near = |part: &str| {
         rvr_recipe::nearest(part, HOLE_KINDS.iter().copied())
@@ -100,14 +100,14 @@ fn slipped(word: &str) -> Option<String> {
     ))
 }
 
-/// Read `args` as `command` takes them, or say how they are wrong (wrong use, SPEC §5.1.3).
+/// Parses and validates `args` against `command` (SPEC §5.1.3).
 pub fn read(command: &Command, args: &[&str]) -> Result<Options, String> {
     let mut options = Options::default();
     let mut args = args.iter().copied().peekable();
     let names: Vec<&str> = command.flags.iter().map(|(name, _, _)| *name).collect();
     let mut after_first = false;
     while let Some(word) = args.next() {
-        // rvr tool's argument right after FILE is KEY, unless it is one of its flags in full (SPEC §5.1.2).
+        // For `rvr tool`, the argument immediately after FILE is KEY unless it matches a known long flag (SPEC §5.1.2).
         if std::mem::take(&mut after_first)
             && command.name == "tool"
             && !names.contains(&word.split_once('=').map_or(word, |(flag, _)| flag))
@@ -115,7 +115,7 @@ pub fn read(command: &Command, args: &[&str]) -> Result<Options, String> {
             options.words.push(word.to_owned());
             continue;
         }
-        // A short flag is its long one (SPEC §5.1.2): the one flag, however it is written.
+        // Normalize short flag aliases to their canonical long name (SPEC §5.1.2).
         let Some(&(name, takes, short)) = command
             .flags
             .iter()
@@ -128,13 +128,13 @@ pub fn read(command: &Command, args: &[&str]) -> Result<Options, String> {
                         "{word} is not read: write {flag} {value}, the value after the flag"
                     ));
                 }
-                return Err(match names.is_empty() {
-                    true => format!("{word} is not one of its flags: it takes none"),
-                    false => format!(
-                        "{word} is not one of its flags.{}",
-                        rvr_recipe::meant(word, names.iter().copied())
-                    ),
-                });
+                if names.is_empty() {
+                    return Err(format!("{word} is not one of its flags: it takes none"));
+                }
+                return Err(format!(
+                    "{word} is not one of its flags.{}",
+                    rvr_recipe::meant(word, names.iter().copied())
+                ));
             }
             options.words.push(word.to_owned());
             after_first = options.words.len() == 1;
@@ -164,9 +164,10 @@ pub fn read(command: &Command, args: &[&str]) -> Result<Options, String> {
     let (least, most, what) = command.words;
     let given = options.words.len();
     if given < least || given > most {
-        let said = match options.words.is_empty() {
-            true => "none was given".to_owned(),
-            false => format!(
+        let said = if options.words.is_empty() {
+            "none was given".to_owned()
+        } else {
+            format!(
                 "it was given {}",
                 options
                     .words
@@ -174,14 +175,14 @@ pub fn read(command: &Command, args: &[&str]) -> Result<Options, String> {
                     .map(|w| format!("{w:?}"))
                     .collect::<Vec<_>>()
                     .join(", ")
-            ),
+            )
         };
         return Err(format!("{} takes {what}, and {said}", command.name));
     }
     Ok(options)
 }
 
-/// A whole number written in digits with `_` allowed between two of them (`50_000`).
+/// Parses an unsigned decimal integer allowing single `_` separators between digits (e.g. `50_000`).
 fn whole(text: &str) -> Option<u64> {
     let digits = text.bytes().all(|b| b.is_ascii_digit() || b == b'_');
     let between = !text.starts_with('_') && !text.ends_with('_') && !text.contains("__");
@@ -190,7 +191,7 @@ fn whole(text: &str) -> Option<u64> {
         .flatten()
 }
 
-/// A count given as `flag`'s value: a whole number from 1 to `most` (SPEC §5.1.4).
+/// Parses a positive integer option value for `flag` in `1..=most` (SPEC §5.1.4).
 pub fn count(flag: &str, text: &str, most: u64) -> Result<u64, String> {
     let range = match most {
         u64::MAX => "from 1".to_owned(),
@@ -201,14 +202,14 @@ pub fn count(flag: &str, text: &str, most: u64) -> Result<u64, String> {
     })
 }
 
-/// `--seed S`: a whole number from 0 to 2^64 − 1.
+/// Parses `--seed S` as an unsigned 64-bit integer.
 pub fn seed(text: &str) -> Result<u64, String> {
     whole(text).ok_or_else(|| {
         format!("--seed is a whole number from 0 to 2^64 − 1, written in digits, not {text:?}")
     })
 }
 
-/// `--events N|all`: every event, or the first N, from 1 to 2^63 − 1.
+/// Parses `--events N|all`, accepting `"all"` or a count in `1..=i64::MAX`.
 pub fn events(text: &str) -> Result<rowver::choice::Events, String> {
     match text {
         "all" => Ok(rowver::choice::Events::All),
@@ -216,7 +217,7 @@ pub fn events(text: &str) -> Result<rowver::choice::Events, String> {
     }
 }
 
-/// `--workers N`, or the number of cores (1 when the system says none).
+/// Parses `--workers N`, defaulting to the detected CPU core count (at least 1).
 pub fn workers(options: &Options) -> Result<usize, String> {
     match options.value("--workers") {
         Some(n) => {
@@ -256,7 +257,7 @@ mod tests {
             ),
             (vec!["study"], Some("10"), Some("gone,damaged"))
         );
-        // The word after --fill is KINDS only when every part is a kind, whatever the folders are.
+        // The token after --fill is parsed as KINDS only when every comma-separated part is a hole kind.
         assert_eq!(
             read(&["--fill", "gone"]).unwrap().value("--fill"),
             Some("gone")
@@ -266,7 +267,7 @@ mod tests {
             (folder.value("--fill"), folder.plain()),
             (None, vec!["study"])
         );
-        // One that reads as kinds meant, and is no folder, is refused wherever it stands.
+        // Tokens resembling typo'd hole kinds (and not matching an existing directory) are rejected.
         for args in [&["--fill", "gon"][..], &["--fill", "gone,damage", "study"]] {
             assert!(
                 read(args).unwrap_err().contains("did you mean --fill gone"),

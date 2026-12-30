@@ -1,9 +1,8 @@
-//! `rvr key`: the ed25519 key that signs every file you press, and the keys you trust.
+//! `rvr key`: manages the user's Ed25519 signing key and trusted public keys.
 //!
-//! The key lives in `~/.config/rvr/key` (the folder is `$RVR_CONFIG` when set and not empty, else
-//! `$XDG_CONFIG_HOME/rvr` when that is a full path), one line of 64 lowercase hexadecimal
-//! characters, readable by you alone; `trusted` beside it holds one line per trusted public key: the
-//! key, a space, and whose it is (`#` lines and blank lines passed over).
+//! Stores the signing key at `<config>/key` (64 lowercase hex characters, mode 0600) and trusted
+//! public keys at `<config>/trusted` (`<hex_key> <name>` per line, ignoring blank and `#` lines).
+//! `<config>` resolves to `$RVR_CONFIG`, `$XDG_CONFIG_HOME/rvr` (if absolute), or `~/.config/rvr`.
 
 use std::path::{Path, PathBuf};
 
@@ -12,8 +11,7 @@ pub const USAGE: &str = "usage:
   rvr key show                             your public key, to give to whoever reads your files
   rvr key trust KEY NAME...                trust files signed by KEY, as NAME's (its words joined)";
 
-/// The folder rvr keeps its key and trusted keys in; a variable set but empty counts as not set,
-/// as does an XDG_CONFIG_HOME that is not a full path.
+/// Returns the rvr config directory, ignoring empty env vars and non-absolute `XDG_CONFIG_HOME`.
 fn folder() -> Result<PathBuf, String> {
     let set = |name: &str| {
         std::env::var_os(name)
@@ -30,7 +28,7 @@ fn folder() -> Result<PathBuf, String> {
     Ok(home.join(".config/rvr"))
 }
 
-/// The text of the file at `path`, or `None` when there is none.
+/// Reads `path` as UTF-8 text, returning `Ok(None)` if the file does not exist.
 fn held(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -39,7 +37,7 @@ fn held(path: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// Your secret key, or `None` when you have made none.
+/// Loads the user's 32-byte Ed25519 secret key, or `Ok(None)` if none has been created yet.
 pub fn secret() -> Result<Option<[u8; 32]>, String> {
     let path = folder()?.join("key");
     let Some(text) = held(&path)? else {
@@ -50,12 +48,12 @@ pub fn secret() -> Result<Option<[u8; 32]>, String> {
     })
 }
 
-/// The first 16 characters of a key, which is enough to tell keys apart by eye.
+/// Formats a shortened 16-character prefix of a hex public key for display.
 pub fn short(key: &str) -> String {
     format!("{}…", &key[..16.min(key.len())])
 }
 
-/// The trusted keys, as (key, whose).
+/// Loads all `(public_key_hex, owner_name)` entries from `<config>/trusted`.
 fn trusted() -> Result<Vec<(String, String)>, String> {
     let text = held(&folder()?.join("trusted"))?.unwrap_or_default();
     Ok(text
@@ -68,14 +66,14 @@ fn trusted() -> Result<Vec<(String, String)>, String> {
         .collect())
 }
 
-/// Whose `key` is: yours, a trusted key's owner's (by name), or no one's you know.
+/// Trust classification of a hex public key.
 enum Owner {
     You,
     Trusted(String),
     Unknown,
 }
 
-/// Whose `key` is, as your key and the keys you trust say.
+/// Looks up whether `key` belongs to the local secret key, a trusted entry, or is unknown.
 fn owner(key: &str) -> Owner {
     let own = secret().ok().flatten();
     if own.is_some_and(|own| rowver::sign::public_key(&own) == key) {
@@ -88,7 +86,7 @@ fn owner(key: &str) -> Owner {
     }
 }
 
-/// Who signed a file, in words: you, a trusted key's owner, or an unknown key.
+/// Formats a human-readable signer status phrase for `key`.
 pub fn signer(key: &str) -> String {
     match owner(key) {
         Owner::You => "signed by you".into(),
@@ -100,7 +98,7 @@ pub fn signer(key: &str) -> String {
     }
 }
 
-/// Whose a signature is, in words: your own key, a trusted key's owner, or a key you do not trust.
+/// Formats a human-readable owner description for a signature made by `key`.
 pub fn whose(key: &str) -> String {
     match owner(key) {
         Owner::You => format!("your own key {}", short(key)),
@@ -109,7 +107,7 @@ pub fn whose(key: &str) -> String {
     }
 }
 
-/// What signing a file again with `signer` (yours, when you have one) does to its signature by `was`, in words.
+/// Describes how re-signing a file with `signer` changes its previous signature (`was`).
 pub fn resigned(signer: Option<&[u8; 32]>, was: Option<&str>) -> String {
     let mine = signer.map(|secret| short(&rowver::sign::public_key(secret)));
     match (mine, was) {
@@ -120,7 +118,7 @@ pub fn resigned(signer: Option<&[u8; 32]>, was: Option<&str>) -> String {
     }
 }
 
-/// 32 bytes from the system's random source.
+/// Reads 32 random bytes from `/dev/urandom`.
 fn random() -> Result<[u8; 32], String> {
     use std::io::Read;
     let mut bytes = [0; 32];
@@ -130,8 +128,8 @@ fn random() -> Result<[u8; 32], String> {
     Ok(bytes)
 }
 
-/// Make a new key, never over one: written into a file beside it, then linked in its place, or
-/// where links are refused, written at its place as a new file.
+/// Generates a new Ed25519 signing key without overwriting any existing key (writes to a temporary
+/// mode-0600 file and hard-links it into place, falling back to `create_new` when hard links fail).
 fn new(name: Option<&str>) -> Result<(), String> {
     let dir = folder()?;
     let path = dir.join("key");
@@ -144,7 +142,7 @@ fn new(name: Option<&str>) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| rowver::plain_io(&dir, &e))?;
     let secret = random()?;
     let text = format!("{}\n", rowver::rvr::hex(&secret));
-    // A new file, readable by you alone, whole on disk; it fails if one is there.
+    // Create a new mode-0600 file and sync it to disk; fails if the path already exists.
     let fresh = |at: &Path| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
@@ -181,7 +179,7 @@ fn new(name: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-/// Print the public key.
+/// Prints the user's hex public key.
 fn show() -> Result<(), String> {
     match secret()? {
         Some(secret) => println!("{}", rowver::sign::public_key(&secret)),
@@ -190,7 +188,7 @@ fn show() -> Result<(), String> {
     Ok(())
 }
 
-/// Add a key to the trusted keys; a key trusted already is left as it is, under its name.
+/// Adds `key` under `name` to `<config>/trusted`, refusing to overwrite an existing different name.
 fn trust(key: &str, name: &str) -> Result<(), String> {
     rowver::sign::bytes::<32>(key).map_err(|_| format!("{key:?} is not a public key: one is 64 lowercase hexadecimal characters, as rvr key show prints it"))?;
     let dir = folder()?;
@@ -210,7 +208,7 @@ fn trust(key: &str, name: &str) -> Result<(), String> {
     }
     std::fs::create_dir_all(&dir).map_err(|e| rowver::plain_io(&dir, &e))?;
     use std::io::Write;
-    // A last line written by hand without its line end is ended first, so that the key is a line of its own.
+    // Prepend a newline if an existing hand-edited file does not end with one.
     let ended = std::fs::read(&path).map_or(true, |held| held.is_empty() || held.ends_with(b"\n"));
     std::fs::OpenOptions::new()
         .append(true)
@@ -222,7 +220,7 @@ fn trust(key: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `rvr key new|show|trust` (`name`) with its words: the exit status.
+/// Dispatches `rvr key new|show|trust` and returns the CLI exit status.
 pub fn main(name: &str, words: &[&str]) -> u8 {
     let result = match (name, words) {
         ("key new", owner) => new(owner.first().copied()),

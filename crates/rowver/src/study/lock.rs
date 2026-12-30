@@ -1,6 +1,5 @@
-//! `samples.lock`, as docs/FORMAT.md §6.3 gives it: every file a study reads, pinned by its size,
-//! adler32, ROOT UUID and entries; each sample's branch list; what a press reads of each file; read
-//! on rails, checked, written, and checked against the `samples.toml` it was resolved from.
+//! `samples.lock` parsing, validation, serialization, and consistency checks against `samples.toml`
+//! (docs/FORMAT.md §6.3).
 
 use super::samples;
 use super::{hex, utc, Problems};
@@ -8,10 +7,10 @@ use crate::choice::Events;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The most entries a sample's files may hold in all, so a random choice is made again in bounded time.
+/// Maximum total entries allowed across a sample's files (bounds random-selection runtime).
 pub const MOST_ENTRIES: u64 = 1 << 40;
 
-/// The entries a sample's files hold in all, or, past `MOST_ENTRIES`, what is wrong and its fix.
+/// Sums per-file entry counts for a sample, returning an error if any file or the total exceeds `MOST_ENTRIES`.
 pub fn entries_in_all(entries: &[u64], whose: &str) -> std::result::Result<u64, String> {
     match entries.iter().try_fold(0_u64, |sum, e| sum.checked_add(*e)) {
         Some(total) if total <= MOST_ENTRIES => Ok(total),
@@ -20,100 +19,100 @@ pub fn entries_in_all(entries: &[u64], whose: &str) -> std::result::Result<u64, 
     }
 }
 
-/// Every file a study reads, pinned.
+/// Parsed `samples.lock` pinning every input file and branch schema of a study.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lock {
-    /// When it was written, `YYYY-MM-DDTHH:MM:SSZ`.
+    /// UTC timestamp when the lock was resolved (`YYYY-MM-DDTHH:MM:SSZ`).
     pub resolved: String,
-    /// The SHA-256 of the samples.toml text it was resolved from.
+    /// SHA-256 hex digest of the source `samples.toml` text.
     pub samples_toml_sha256: String,
-    /// Every sample, in samples.toml's order.
+    /// Resolved samples in `samples.toml` order.
     pub samples: Vec<Sample>,
-    /// Each distinct branch list, once.
+    /// Deduplicated branch schema tables referenced by SHA-256.
     pub branches: Vec<Branches>,
 }
 
-/// One sample, as samples.toml made it, with its files.
+/// Resolved sample entry in `samples.lock`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
-    /// What every tool calls it.
+    /// Programmatic sample identifier.
     pub name: String,
-    /// What plots show.
+    /// Human-readable plot label.
     pub label: String,
-    /// Its `files`, placeholders filled.
+    /// Expanded `files` patterns from `samples.toml`.
     pub asked: Vec<String>,
-    /// The tree it reads in every file.
+    /// ROOT TTree path read from each file.
     pub tree: String,
-    /// The SHA-256 of its tree's branch list (its first file's; every file of it has it).
+    /// SHA-256 of the tree's branch schema in `Lock::branches`.
     pub branches: String,
-    /// What it reads of its entries.
+    /// Event selection policy (`all`, `first`, or `random`).
     pub events: Events,
-    /// The entries of its files, in all.
+    /// Sum of entries across all files in this sample.
     pub events_total: u64,
-    /// The entries its event choice reads.
+    /// Number of entries selected by `events`.
     pub events_read: u64,
-    /// Its metadata, `{file}` filled.
+    /// Sample metadata with `{file}` expanded.
     pub metadata: Map<String, Value>,
-    /// Every file it reads, in order.
+    /// Pinned input files in order.
     pub files: Vec<File>,
 }
 
-/// One file, pinned, with what a press reads of it.
+/// Single pinned ROOT input file in `samples.lock`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct File {
-    /// Where it is: a local path (relative to samples.toml's folder, under `~/`, or absolute), or a URL.
+    /// File path (relative to study dir, `~/...`, or absolute) or remote URL.
     pub at: String,
-    /// Its size.
+    /// File size in bytes.
     pub bytes: u64,
-    /// 8 lowercase hex digits, when its storage gave one.
+    /// Optional 8-char lowercase hex Adler-32 checksum (required for local files).
     pub adler32: Option<String>,
-    /// Its ROOT UUID, 8-4-4-4-12 lowercase hex.
+    /// ROOT file UUID (`8-4-4-4-12` lowercase hex).
     pub uuid: String,
-    /// The entries of its tree.
+    /// Number of entries in the sample's TTree.
     pub entries: u64,
-    /// For the first N: the entries read, when fewer than `entries`.
+    /// Entry cutoff for `Events::First` when fewer than `entries` are read.
     pub stop: Option<u64>,
-    /// For a random choice: how many chosen entries lie in it.
+    /// Selected entry count for `Events::Random`.
     pub take: Option<u64>,
 }
 
-/// A tree's branch list, by its SHA-256.
+/// Deduplicated tree branch schema identified by the SHA-256 of its canonical JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branches {
-    /// The SHA-256 of the list's canonical JSON.
+    /// SHA-256 hex digest of the sorted branch list's canonical JSON.
     pub sha256: String,
-    /// Its branches, in byte order of name.
+    /// Branches sorted in byte order by name.
     pub list: Vec<Branch>,
 }
 
-/// One branch: its name as a recipe writes it, the kind rvr reads it as (`none`, with why), and its shape.
+/// Single branch descriptor inside a `Branches` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Branch {
-    /// Its name, as a recipe writes it.
+    /// Branch name as referenced in recipes.
     pub name: String,
-    /// A `.rvr` kind (`f4`, `i8`, `b1` …), or `none`.
+    /// RowVer scalar kind (`f4`, `i8`, `b1`, etc.) or `"none"` if unsupported.
     pub kind: String,
-    /// One value per event, a list, or N values.
+    /// Per-event dimensionality of the branch.
     pub shape: Shape,
-    /// Why rvr cannot read it, for kind `none`.
+    /// Reason `rvr` cannot read this branch when `kind == "none"`.
     pub why: Option<String>,
 }
 
-/// How many values a branch holds per event.
+/// Per-event dimensionality of a ROOT branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
-    /// One value per event.
+    /// Single scalar value per event.
     Flat,
-    /// A list per event.
+    /// Variable-length list per event.
     Jagged,
-    /// N values per event (`pv[3]/F`).
+    /// Fixed-length array of `N` values per event (e.g. `pv[3]/F`).
     Fixed(u64),
-    /// A list per event of elements of N values each (`xy[n][3]/F`).
+    /// Variable-length list of fixed-length `N`-element arrays per event (e.g. `xy[n][3]/F`).
     JaggedFixed(u64),
 }
 
 impl Shape {
-    /// The shape as samples.lock writes it: "flat", "jagged", N, or "jagged N".
+    /// Converts this shape to its `samples.lock` JSON/TOML value (`"flat"`, `"jagged"`, `N`, or `"jagged N"`).
     fn value(self) -> Value {
         match self {
             Shape::Flat => json!("flat"),
@@ -123,7 +122,7 @@ impl Shape {
         }
     }
 
-    /// The shape a text of samples.lock names, written exactly so.
+    /// Parses a string-encoded shape (`"flat"`, `"jagged"`, or `"jagged N"` with `N >= 2`).
     fn named(text: &str) -> Option<Shape> {
         match text {
             "flat" => Some(Shape::Flat),
@@ -137,7 +136,7 @@ impl Shape {
 }
 
 impl std::fmt::Display for Shape {
-    /// "flat", "jagged", "N per event" or "jagged, N per element".
+    /// Formats a human-readable shape description (`flat`, `jagged`, `N per event`, or `jagged, N per element`).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Shape::Flat => f.write_str("flat"),
@@ -148,18 +147,18 @@ impl std::fmt::Display for Shape {
     }
 }
 
-/// What a press reads of one file.
+/// Planned entry selection for a single input file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Read {
-    /// Entries read.
+    /// Number of entries selected from this file.
     pub read: u64,
-    /// For the first N: entries 0..stop, when fewer than the file has.
+    /// Prefix cutoff for `Events::First` when `< entries`.
     pub stop: Option<u64>,
-    /// For a random choice: how many of the chosen entries are in the file.
+    /// Count of randomly chosen entries in this file for `Events::Random`.
     pub take: Option<u64>,
 }
 
-/// What a press reads of each file, given each file's entries.
+/// Computes per-file `Read` plans given file entry counts and a sample's `Events` policy.
 pub(crate) fn reads(entries: &[u64], events: Events) -> Vec<Read> {
     let total: u64 = entries.iter().sum();
     match events {
@@ -198,7 +197,7 @@ pub(crate) fn reads(entries: &[u64], events: Events) -> Vec<Read> {
 }
 
 impl Sample {
-    /// Why a file's `take` is not its share (`counts`) of the sample's random choice, if one is not.
+    /// Verifies that each file's recorded `take` matches the expected random selection `counts`.
     pub fn takes(&self, counts: &[u64]) -> Result<(), String> {
         for (file, count) in self.files.iter().zip(counts) {
             if file.take != Some(*count) {
@@ -211,7 +210,7 @@ impl Sample {
         Ok(())
     }
 
-    /// The sample as a press with `events` reads it: each file's stop or take, its events_read and events_total.
+    /// Returns a copy of this sample with per-file `stop`/`take`, `events_total`, and `events_read` populated for `events`.
     pub fn planned(&self, events: Events) -> Sample {
         let entries: Vec<u64> = self.files.iter().map(|f| f.entries).collect();
         let reads = reads(&entries, events);
@@ -227,7 +226,7 @@ impl Sample {
 }
 
 impl Branches {
-    /// A branch list in its order (by name, byte order), with its SHA-256.
+    /// Sorts `list` in byte order by branch name and computes its canonical JSON SHA-256.
     pub fn new(mut list: Vec<Branch>) -> Branches {
         list.sort_by(|a, b| a.name.cmp(&b.name));
         Branches {
@@ -237,7 +236,7 @@ impl Branches {
     }
 }
 
-/// The SHA-256 of the canonical JSON of a branch list, as an array of objects.
+/// Computes the SHA-256 hex digest of a sorted branch list's canonical JSON array.
 fn list_sha256(list: &[Branch]) -> String {
     let objects: Vec<Value> = list
         .iter()
@@ -254,7 +253,7 @@ fn list_sha256(list: &[Branch]) -> String {
 }
 
 impl Lock {
-    /// The lock `text` holds, read on rails and checked, or every problem with it.
+    /// Parses and strictly validates a `samples.lock` TOML document, collecting all errors.
     pub fn read(text: &str) -> Result<Lock, Problems> {
         let doc: toml::Table = text.parse().map_err(|e: toml::de::Error| {
             Problems::one(format!("samples.lock is not TOML: {e}"))
@@ -305,7 +304,7 @@ impl Lock {
         p.or(lock)
     }
 
-    /// FORMAT.md §6.3's rules beyond each field's form.
+    /// Validates cross-field invariants from docs/FORMAT.md §6.3 (timestamps, uniqueness, ordering, counts, hashes).
     fn check(&self, p: &mut Problems) {
         if !utc(&self.resolved) {
             p.say(format!(
@@ -340,11 +339,12 @@ impl Lock {
             let mut seen = BTreeSet::new();
             for f in &s.files {
                 let local = !f.at.contains("://");
-                let at = match local {
-                    true => crate::study::lexical(std::path::Path::new(&f.at))
+                let at = if local {
+                    crate::study::lexical(std::path::Path::new(&f.at))
                         .to_string_lossy()
-                        .into_owned(),
-                    false => f.at.clone(),
+                        .into_owned()
+                } else {
+                    f.at.clone()
                 };
                 if !seen.insert(at) {
                     p.say(format!("{place} names {} twice", f.at));
@@ -372,11 +372,12 @@ impl Lock {
                 }
             }
             order(s, &place, p);
-            match lists.contains_key(s.branches.as_str()) {
-                true => drop(used.insert(s.branches.as_str())),
-                false => p.say(format!(
+            if lists.contains_key(s.branches.as_str()) {
+                used.insert(s.branches.as_str());
+            } else {
+                p.say(format!(
                     "{place}: its branches names no branch list of the lock"
-                )),
+                ));
             }
             let entries: Vec<u64> = s.files.iter().map(|f| f.entries).collect();
             let total = match entries_in_all(&entries, "its") {
@@ -386,8 +387,7 @@ impl Lock {
                     continue;
                 }
             };
-            // A random choice is made again where it is made anyway (full validation, the Plan):
-            // its time grows with the entries. Here, that it takes what it chose in all.
+            // Verify only total `take` here; per-file random distribution is checked during full validation/planning.
             let planned = match s.events {
                 Events::Random { n, .. } => {
                     let taken = s
@@ -449,7 +449,7 @@ impl Lock {
         }
     }
 
-    /// The lock as text, as rvr samples resolve writes it.
+    /// Formats this lockfile as canonical `samples.lock` TOML text.
     pub fn write(&self) -> Result<String, String> {
         let s = |text: &str| toml::Value::String(text.to_owned()).to_string();
         let mut out = String::from("# samples.lock: written by rvr samples resolve; it pins every file this study reads.\n# Review its changes as you review code, and never edit it: resolve again instead.\n\n");
@@ -508,7 +508,7 @@ impl Lock {
         for b in &self.branches {
             out += &format!("\n[[branches]]\nsha256 = {}\nlist = [\n", s(&b.sha256));
             for branch in &b.list {
-                // As JSON, which writes these plain texts and numbers as TOML does.
+                // JSON formatting of these plain strings and integers matches TOML syntax.
                 let shape = branch.shape.value().to_string();
                 let why = branch
                     .why
@@ -526,15 +526,13 @@ impl Lock {
         Ok(out)
     }
 
-    /// The branch list of a sample of the lock.
+    /// Looks up the `Branches` schema referenced by `sample.branches`.
     pub fn branches_of(&self, sample: &Sample) -> Option<&Branches> {
         self.branches.iter().find(|b| b.sha256 == sample.branches)
     }
 }
 
-/// Check a sample's files are the matches of its `asked` entries (docs/SPEC.md §3.8): entry after
-/// entry, each entry's in byte order of name, each `at` its entry's folder and the name (a bare
-/// name as `./NAME`), and every entry matching one file or more.
+/// Verifies that `s.files` matches `s.asked` in pattern order and lexicographic filename order (docs/SPEC.md §3.8).
 fn order(s: &Sample, place: &str, p: &mut Problems) {
     let (mut entry, mut last, mut used) = (0, None::<&str>, vec![false; s.asked.len()]);
     for f in &s.files {
@@ -559,7 +557,7 @@ fn order(s: &Sample, place: &str, p: &mut Problems) {
     }
 }
 
-/// Check that `lock` was resolved from `text`, a samples.toml: its checksum, and the samples it makes.
+/// Verifies that `lock` matches `samples.toml` `text` in SHA-256 checksum and expanded sample definitions.
 pub fn agree(text: &str, lock: &Lock) -> Result<(), Problems> {
     let mut p = Problems::default();
     if crate::write::text_checksum(text) != lock.samples_toml_sha256 {
@@ -591,7 +589,7 @@ pub fn agree(text: &str, lock: &Lock) -> Result<(), Problems> {
     p.or(())
 }
 
-/// Whether `text` is a ROOT UUID as a file records it: 8-4-4-4-12 lowercase hex.
+/// Returns whether `text` is a lowercase canonical ROOT UUID (`8-4-4-4-12` hex digits).
 pub(crate) fn uuid(text: &str) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
     parts.len() == 5
@@ -601,8 +599,7 @@ pub(crate) fn uuid(text: &str) -> bool {
             .all(|(part, n)| hex(part, n))
 }
 
-/// A JSON value as TOML writes it, each number a TOML number (rowver keeps serde_json's numbers
-/// exact, which TOML would write as tables); `name` says which value TOML cannot hold.
+/// Converts a JSON value to a `toml::Value`, handling `serde_json` arbitrary-precision numbers explicitly.
 pub(crate) fn toml_value(value: &Value, name: &str) -> Result<toml::Value, String> {
     let cannot = || {
         format!("samples.lock cannot hold {name}: TOML has no such value (a null, or a number past its range). Give it a text, a whole number of 64 bits or a finite float in samples.toml")
@@ -635,7 +632,7 @@ fn toml_whole(n: u64, name: &str) -> Result<String, String> {
     })
 }
 
-/// One `[[sample]]` of a lock.
+/// Parses one `[[sample]]` table from `samples.lock`.
 fn sample(table: &toml::Table, place: &str, p: &mut Problems) -> Option<Sample> {
     let random = table.get("choose").is_some();
     let mut required = vec![
@@ -719,7 +716,7 @@ fn sample(table: &toml::Table, place: &str, p: &mut Problems) -> Option<Sample> 
     })
 }
 
-/// One `[[sample.file]]` of a lock.
+/// Parses one `[[sample.file]]` table from `samples.lock`.
 fn file(table: &toml::Table, place: &str, random: bool, p: &mut Problems) -> Option<File> {
     let optional: &[&str] = if random {
         &["adler32", "take"]
@@ -736,7 +733,7 @@ fn file(table: &toml::Table, place: &str, random: bool, p: &mut Problems) -> Opt
     if random && !table.contains_key("take") {
         at.p.say(format!("{place}: a file of a random choice has take"));
     }
-    // Every field is read before any is missed, so that each problem is said.
+    // Parse all fields before short-circuiting with `?` so every error is reported together.
     let (path, bytes, uuid, entries) = (
         at.text("at"),
         at.whole("bytes"),
@@ -755,7 +752,7 @@ fn file(table: &toml::Table, place: &str, random: bool, p: &mut Problems) -> Opt
     })
 }
 
-/// One `[[branches]]` of a lock.
+/// Parses one `[[branches]]` table from `samples.lock`.
 fn branch_list(table: &toml::Table, place: &str, p: &mut Problems) -> Option<Branches> {
     let mut at = Fields::new(table, place, &["sha256", "list"], &[], p);
     let sha256 = at.text("sha256")?;
@@ -816,7 +813,7 @@ fn branch_list(table: &toml::Table, place: &str, p: &mut Problems) -> Option<Bra
     Some(Branches { sha256, list })
 }
 
-/// A table read on rails: exactly its fields, each taken with its form checked.
+/// Strict TOML table reader that checks required/optional keys and records all field type errors.
 struct Fields<'a, 'p> {
     table: &'a toml::Table,
     place: String,

@@ -1,7 +1,5 @@
-//! `rvr branches`: what a study's sample holds, as a recipe names it. Every branch of the sample's
-//! branch list in the lock (its first file's tree), in alphabetical order, with the kind rvr reads it
-//! as and whether it holds one value or a list per event; no file is opened. Before a lock exists,
-//! the sample's first file, found through samples.toml as resolve finds it, is read instead.
+//! `rvr branches`: lists the branches of a sample's tree alphabetically with their RowVer type
+//! and shape, reading from `samples.lock` when present or inspecting the first ROOT file directly.
 
 use crate::options::Options;
 use rowver::rvr::grouped as count;
@@ -13,7 +11,7 @@ pub(crate) const USAGE: &str = "usage:
       in alphabetical order; --find shows only the branches whose name holds TEXT (in any
       case)";
 
-/// `rvr branches` with its options: the exit status.
+/// Runs `rvr branches` and returns its exit code.
 pub fn main(options: &Options) -> u8 {
     crate::report("branches", run(options).map(|()| 0))
 }
@@ -21,29 +19,26 @@ pub fn main(options: &Options) -> u8 {
 fn run(options: &Options) -> Result<(), String> {
     let find = options.value("--find").map(str::to_lowercase);
     let dir = Path::new(options.words.first().map_or(".", String::as_str));
-    let (name, tree, at, list) = match dir.join("samples.lock").exists() {
-        true => {
-            let lock = crate::texts::lock(dir)?;
-            // It needs only the lock, but says when the lock is not of samples.toml as it is now.
-            match std::fs::read_to_string(dir.join("samples.toml")) {
-                Ok(samples) if crate::agree::stale(&samples, &lock) => println!("samples.toml has changed since samples.lock was written: these are the files of the lock ({}).", lock.resolved),
-                Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("There is no samples.toml beside samples.lock to read: these are the files of the lock ({}).", lock.resolved),
-                Err(e) => println!("samples.toml beside samples.lock could not be read ({}): showing branch list from lock ({}).", rowver::described(&e), lock.resolved),
-            }
-            let sample = &lock.samples[crate::open::sample_in(&lock, options.value("--sample"))?];
-            let list = lock
-                .branches_of(sample)
-                .expect("the lock validator checks every sample names a branch list it holds");
-            let at = sample.files.first().map_or(String::new(), |f| f.at.clone());
-            (sample.name.clone(), sample.tree.clone(), at, list.clone())
+    let (name, tree, at, list) = if dir.join("samples.lock").exists() {
+        let lock = crate::texts::lock(dir)?;
+        // Warn if `samples.toml` changed or cannot be read alongside the lockfile.
+        match std::fs::read_to_string(dir.join("samples.toml")) {
+            Ok(samples) if crate::agree::stale(&samples, &lock) => println!("samples.toml has changed since samples.lock was written: these are the files of the lock ({}).", lock.resolved),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!("There is no samples.toml beside samples.lock to read: these are the files of the lock ({}).", lock.resolved),
+            Err(e) => println!("samples.toml beside samples.lock could not be read ({}): showing branch list from lock ({}).", rowver::described(&e), lock.resolved),
         }
-        false => {
-            crate::texts::started(dir)?;
-            let (sample, at, list) =
-                crate::samples::first_file(&dir.join("samples.toml"), options.value("--sample"))?;
-            (sample.name, sample.tree, at, list)
-        }
+        let sample = &lock.samples[crate::open::sample_in(&lock, options.value("--sample"))?];
+        let list = lock
+            .branches_of(sample)
+            .expect("the lock validator checks every sample names a branch list it holds");
+        let at = sample.files.first().map_or(String::new(), |f| f.at.clone());
+        (sample.name.clone(), sample.tree.clone(), at, list.clone())
+    } else {
+        crate::texts::started(dir)?;
+        let (sample, at, list) =
+            crate::samples::first_file(&dir.join("samples.toml"), options.value("--sample"))?;
+        (sample.name, sample.tree, at, list)
     };
     let first = at.rsplit('/').next().unwrap_or(&at);
     let found = |name: &str| {
@@ -58,7 +53,7 @@ fn run(options: &Options) -> Result<(), String> {
             println!("{name}: {first}, tree {tree}, {n} of its {total} branches hold {text:?}")
         }
     }
-    // One line per branch, in alphabetical order whatever the case: name, kind and shape.
+    // Print readable branches sorted case-insensitively by name: `<name>  <kind>  <shape>`.
     let mut listed: Vec<(&str, &str, String)> = Vec::new();
     let mut unreadable = Vec::new();
     for branch in list.list.iter().filter(|b| found(&b.name)) {

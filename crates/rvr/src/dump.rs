@@ -1,15 +1,15 @@
-//! `rvr dump`: the inside of a file, the header in full, the study's texts, then every column as
-//! text: its first values, or with `--all` every value, one row a line.
+//! `rvr dump`: prints an `.rvr` file's JSON header, embedded study texts, and column previews
+//! (or all rows as TSV with `--all`).
 
 use rowver::rvr::{derived, items, names, push_shown, width, Held, Reader};
 use serde_json::Value;
 
-/// What a column record of `data.cols` the file does not hold (a damaged header, as one with no name) is said as.
+/// Formats an error when `data.cols` references a column that cannot be read from `reader`.
 fn unheld(reader: &Reader, name: &str) -> String {
     format!("{}: data.cols records a column {name:?}, which the file does not hold: its header is damaged; copy it again, or press its study again", reader.path().display())
 }
 
-/// The first `n` values of little-endian bytes of a kind, as text, ending in `...` when there are more.
+/// Formats up to the first `n` little-endian scalar values as `[v0, v1, ...]`.
 fn first(kind: &str, bytes: &[u8], n: usize) -> String {
     let w = width(kind).unwrap_or(1);
     let mut out = String::from("[");
@@ -18,17 +18,17 @@ fn first(kind: &str, bytes: &[u8], n: usize) -> String {
     out
 }
 
-/// The first values of a flat column of `rows` rows, `held` its first ones, as text.
+/// Formats up to the first 5 values of a flat column, adding `, ...` when `rows` exceeds the preview slice.
 fn shown(kind: &str, held: &[u8], rows: usize) -> String {
     let shown = first(kind, held, 5);
-    match rows > held.len() / width(kind).unwrap_or(1) {
-        true => shown.replacen(']', ", ...]", 1),
-        false => shown,
+    if rows > held.len() / width(kind).unwrap_or(1) {
+        shown.replacen(']', ", ...]", 1)
+    } else {
+        shown
     }
 }
 
-/// One line for a column of `rows` rows, `held` its first ones: name, `wide` characters at least,
-/// kind, length, first values; for a derived column, `derived` and its expression, too.
+/// Prints a one-line summary for a flat or jagged column (name, type, length, expression if derived, preview).
 fn show(name: &str, wide: usize, held: &Held, rows: usize, expression: Option<&str>) {
     let w = width(&held.kind).unwrap_or(1);
     let derived = match expression {
@@ -57,7 +57,7 @@ fn show(name: &str, wide: usize, held: &Held, rows: usize, expression: Option<&s
     }
 }
 
-/// A column's value in one row written to `out`: a value, or a list `[a, b]`.
+/// Appends the formatted scalar or `[a, b]` list value for `row` to `out`.
 pub(crate) fn push_row(held: &Held, row: usize, out: &mut String) {
     let w = width(&held.kind).unwrap_or(1);
     let push = |from: usize, to: usize, out: &mut String| {
@@ -74,7 +74,7 @@ pub(crate) fn push_row(held: &Held, row: usize, out: &mut String) {
     }
 }
 
-/// One of the study's texts between two marker lines.
+/// Prints an embedded study text delimited by `##### begin/end <name> #####` markers.
 fn print_source(source: &str, name: &str) {
     println!("##### begin {name} #####");
     print!("{source}");
@@ -84,7 +84,7 @@ fn print_source(source: &str, name: &str) {
     println!("##### end {name} #####");
 }
 
-/// Names line up in a column as wide as the longest of a file's columns, and never narrower than 14.
+/// Computes the column-name padding width (at least 14 characters, or the longest column name).
 fn wide(reader: &Reader) -> usize {
     let data = &reader.header()["data"];
     let derived = derived::listed(reader.header());
@@ -95,7 +95,7 @@ fn wide(reader: &Reader) -> usize {
         .fold(14, usize::max)
 }
 
-/// Each sample column: its name, kind and every sample's value.
+/// Prints every sample metadata column with each sample's value.
 fn print_sample_columns(data: &Value, wide: usize) {
     let samples: Vec<&str> = names(&data["samples"]).collect();
     for record in items(&data["sample_cols"]) {
@@ -113,10 +113,10 @@ fn print_sample_columns(data: &Value, wide: usize) {
     }
 }
 
-/// What an empty file's columns say.
+/// Message printed in place of column listings when a file has been emptied.
 const NO_COLUMNS: &str = "No columns: the file is empty (rvr empty let them go); rvr refill presses them again from the study it carries.";
 
-/// The columns, each with its kind, length and first values; then the sample columns.
+/// Prints preview summaries for `sample`, `entry`, stored columns, derived columns, and sample columns.
 fn print_columns(reader: &Reader) -> Result<(), String> {
     if reader.empty() {
         println!("{NO_COLUMNS}");
@@ -125,7 +125,7 @@ fn print_columns(reader: &Reader) -> Result<(), String> {
     let data = &reader.header()["data"];
     let failed = |e: rowver::Error| rowver::plain(reader.path(), &e);
     let rows = reader.rows().map_err(failed)?;
-    // Each column's first rows alone are read: as many as its first values shown.
+    // Read only the leading rows needed for the preview.
     let few = rows.min(5);
     let sample = reader.sample_slice(0, few).map_err(failed)?;
     let sample: Vec<u8> = sample.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -143,8 +143,7 @@ fn print_columns(reader: &Reader) -> Result<(), String> {
             .ok_or_else(|| unheld(reader, name))?;
         show(name, wide, &held, rows, None);
     }
-    // The derived columns are checked a run at a time, then their first rows worked out; when the
-    // check fails, each one alone, to say which cannot be.
+    // Evaluate all derived columns together first; on error, fall back per column to identify which failed.
     let listed = derived::listed(reader.header());
     let names: Vec<String> = listed.iter().map(|(name, _)| name.clone()).collect();
     let checked = derived::checked(reader).and_then(|_| derived::slice(reader, &names, 0, few));
@@ -167,9 +166,8 @@ fn print_columns(reader: &Reader) -> Result<(), String> {
     Ok(())
 }
 
-/// Every value of every column: a line naming them, then one line a row, the values apart by
-/// tabs (its sample, entry, then each column, stored then derived), each written as it is made
-/// from the columns as read; then the sample columns.
+/// Streams every row of every column (`sample`, `entry`, stored, derived) as tab-separated lines,
+/// followed by the sample columns.
 fn print_all(reader: &Reader) -> Result<(), String> {
     if reader.empty() {
         println!("{NO_COLUMNS}");
@@ -185,12 +183,11 @@ fn print_all(reader: &Reader) -> Result<(), String> {
         .collect();
     let samples_named: Vec<&str> = names(&data["samples"]).collect();
     let mut out = heads.join("\t") + "\n";
-    // The derived columns checked against their records first; then a run of rows at a time, every
-    // column of it read or worked out once, written, and let go.
+    // Verify derived columns first, then stream spans in bounded batches and flush every 64 KiB.
     let mut each = |first: usize, last: usize, columns: Vec<Held>| {
         use std::fmt::Write;
-        let samples = columns[0].bytes.as_chunks().0;
-        let entries = columns[1].bytes.as_chunks().0;
+        let samples = columns[0].bytes.as_chunks::<4>().0;
+        let entries = columns[1].bytes.as_chunks::<8>().0;
         for row in 0..last - first {
             let sample = samples_named.get(i32::from_le_bytes(samples[row]) as usize);
             let entry = i64::from_le_bytes(entries[row]);
@@ -213,14 +210,14 @@ fn print_all(reader: &Reader) -> Result<(), String> {
     Ok(())
 }
 
-/// The study's texts a file holds, by the flag that prints one alone: (flag, `made` key, title).
+/// Embedded study texts mapped by CLI flag: `(flag, made_key, banner_title)`.
 const TEXTS: [(&str, &str, &str); 3] = [
     ("--recipe", "recipe", "recipe.toml"),
     ("--samples", "samples", "samples.toml"),
     ("--lock", "lock", "samples.lock"),
 ];
 
-/// Print the parts the flags ask for, or everything (with `all`, every value); a header that fails its checks too.
+/// Prints the requested sections of `file` (or all sections when `flags` is empty), even if invalid.
 pub fn main(file: &str, flags: &[&str], all: bool) -> Result<(), String> {
     let (reader, checked) = Reader::inspect(file).map_err(|e| rowver::plain(file, &e))?;
     if let Err(why) = &checked {
@@ -237,7 +234,7 @@ pub fn main(file: &str, flags: &[&str], all: bool) -> Result<(), String> {
     if flags.is_empty() {
         let mut header = reader.header().clone();
         for (_, key, title) in TEXTS {
-            // A damaged header may hold anything where an object belongs: change only real texts.
+            // Only replace actual string fields so damaged headers with wrong JSON types don't break.
             if let Some(text @ Value::String(_)) = header.pointer_mut(&format!("/made/{key}/text"))
             {
                 *text = format!("[printed below as {title}]").into();
@@ -248,9 +245,10 @@ pub fn main(file: &str, flags: &[&str], all: bool) -> Result<(), String> {
             print_text(text);
             println!();
         }
-        return match all {
-            true => print_all(&reader),
-            false => print_columns(&reader),
+        return if all {
+            print_all(&reader)
+        } else {
+            print_columns(&reader)
         };
     }
     for (i, flag) in flags.iter().enumerate() {
@@ -261,10 +259,11 @@ pub fn main(file: &str, flags: &[&str], all: bool) -> Result<(), String> {
             "--files" => println!("{}", pretty(&reader.header()["made"]["files"])),
             "--columns" if all => print_all(&reader)?,
             "--columns" => print_columns(&reader)?,
-            flag => TEXTS
-                .iter()
-                .filter(|(own, _, _)| *own == flag)
-                .for_each(print_text),
+            flag => {
+                if let Some(entry) = TEXTS.iter().find(|(own, _, _)| *own == flag) {
+                    print_text(entry);
+                }
+            }
         }
     }
     Ok(())

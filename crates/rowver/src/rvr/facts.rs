@@ -1,35 +1,33 @@
-//! A flat column's facts (docs/FORMAT.md §4), compared as numbers: their forms and `nice` made
-//! again from `lim` on opening, and every fact made again from the values in full validation.
+//! Flat column summary statistics (`lim`, `nice`, `vals`; docs/FORMAT.md §4): structural
+//! validation on open, and exact comparison against recomputed values during full validation.
 
 use super::{field, MEND};
 use crate::decimal::{nice, Decimal};
 use crate::{invalid, Result};
 use serde_json::{Map, Value};
 
-/// A JSON number as the whole number it is, whatever its spelling.
+/// Parses a JSON number as an exact integer regardless of notation.
 fn whole(value: &Value) -> Option<i128> {
     Decimal::parse(&value.as_number()?.to_string())?.to_whole()
 }
 
-/// A JSON number as the finite double it reads as.
+/// Parses a JSON number as a finite `f64`.
 fn double(value: &Value) -> Option<f64> {
     value.as_f64().filter(|x| x.is_finite())
 }
 
-/// How `same` compares two numbers.
+/// Numeric comparison mode for `same`.
 #[derive(Clone, Copy)]
 pub(super) enum Numbers {
-    /// As the whole numbers they are.
+    /// Compare as exact integers.
     Whole,
-    /// As the doubles they read as (so `-0.0` is `0.0`).
+    /// Compare as finite `f64` values (so `-0.0 == 0.0`).
     Double,
-    /// As written: whole numbers (no fraction or exponent) as whole numbers, other numbers as
-    /// doubles, the one never equal to the other.
+    /// Compare integers as exact integers and floats as `f64`, never equal across kinds.
     Written,
 }
 
-/// Whether two values are the same, numbers compared as `numbers` says, lists in order, objects
-/// by key in any order, everything else as it is.
+/// Compares two JSON values structurally using `numbers` for numeric equality.
 pub(super) fn same(a: &Value, b: &Value, numbers: Numbers) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => match numbers {
@@ -53,23 +51,24 @@ pub(super) fn same(a: &Value, b: &Value, numbers: Numbers) -> bool {
     }
 }
 
-/// How a column of `kind`'s facts are compared: as whole numbers, or as doubles.
+/// Returns the numeric comparison mode for a column type (`Whole` for integers/booleans, `Double` for floats).
 pub(super) fn numbers(kind: &str) -> Numbers {
-    match crate::numeric::whole_kind(kind) {
-        true => Numbers::Whole,
-        false => Numbers::Double,
+    if crate::numeric::whole_kind(kind) {
+        Numbers::Whole
+    } else {
+        Numbers::Double
     }
 }
 
-/// Check a flat column's facts on opening: `lim` two numbers in order (whole numbers for a
-/// whole-number kind), `nice` the rule's for them, and `vals` (on a whole-number kind only)
-/// whole numbers ascending, at most 64, between `lim`'s ends, there whenever `lim` spans 64
-/// values or fewer.
+/// Validates a flat column's `lim`, `nice`, and optional `vals` metadata on file open.
 pub(super) fn forms(record: &Value, kind: &str, place: &str) -> Result<()> {
     let wholes = crate::numeric::whole_kind(kind);
-    let number = |value: &Value| match wholes {
-        true => whole(value).map(Decimal::whole),
-        false => double(value).map(Decimal::of),
+    let number = |value: &Value| {
+        if wholes {
+            whole(value).map(Decimal::whole)
+        } else {
+            double(value).map(Decimal::of)
+        }
     };
     let what = if wholes {
         "whole numbers"
@@ -86,19 +85,23 @@ pub(super) fn forms(record: &Value, kind: &str, place: &str) -> Result<()> {
             "{place}.lim must be two {what}, [min, max] (docs/FORMAT.md §4): {MEND}"
         )));
     };
-    let ordered = match wholes {
-        true => whole(&lim[0]) <= whole(&lim[1]),
-        false => double(&lim[0]) <= double(&lim[1]),
+    let ordered = if wholes {
+        whole(&lim[0]) <= whole(&lim[1])
+    } else {
+        double(&lim[0]) <= double(&lim[1])
     };
     if !ordered {
         return Err(invalid(format!("{place}.lim is {lim}, and its first end is its least value (docs/FORMAT.md §4): {MEND}")));
     }
     let want: Vec<Value> = nice(lo, hi, wholes)
         .iter()
-        .map(|end| match wholes {
-            true => serde_json::Number::from_i128(end.to_whole().unwrap_or_default())
-                .map_or(Value::Null, Value::Number),
-            false => serde_json::Number::from_f64(end.to_f64()).map_or(Value::Null, Value::Number),
+        .map(|end| {
+            if wholes {
+                serde_json::Number::from_i128(end.to_whole().unwrap_or_default())
+                    .map_or(Value::Null, Value::Number)
+            } else {
+                serde_json::Number::from_f64(end.to_f64()).map_or(Value::Null, Value::Number)
+            }
         })
         .collect();
     let have = field(record, place, "nice")?;
@@ -132,13 +135,14 @@ pub(super) fn forms(record: &Value, kind: &str, place: &str) -> Result<()> {
         };
         listed.len() <= 64 && listed.windows(2).all(|pair| pair[0] < pair[1]) && ends
     });
-    match fits {
-        true => Ok(()),
-        false => Err(invalid(format!("{place}.vals must be every distinct value, ascending, from lim's first end to its last, at most 64 of them (docs/FORMAT.md §4): {MEND}"))),
+    if fits {
+        Ok(())
+    } else {
+        Err(invalid(format!("{place}.vals must be every distinct value, ascending, from lim's first end to its last, at most 64 of them (docs/FORMAT.md §4): {MEND}")))
     }
 }
 
-/// Require a record's facts to be `want`'s, compared as numbers, `vals` there exactly when wanted.
+/// Checks that `record`'s `lim`, `nice`, and `vals` match recomputed statistics `want`.
 pub(crate) fn agree(
     record: &Value,
     want: &Map<String, Value>,

@@ -1,5 +1,5 @@
-//! A file's columns gathered a piece at a time, held compressed on disk until each is packed,
-//! so what is held in memory does not grow with the rows.
+//! On-disk column spool that buffers compressed pieces out-of-order and yields them in row order
+//! during packing, keeping peak memory independent of total row count.
 
 use super::column::{read_at, write_at, Piece, Pieces};
 use super::Values;
@@ -11,11 +11,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Where a piece goes among its column's pieces: which input, then which piece of it.
+/// Piece sort key within a column: `(input_index, piece_index)`.
 pub type Order = (usize, usize);
 
-/// Where one run of bytes lies in the spool, how many bytes it holds, and whether it is
-/// compressed.
+/// Byte range inside the spool file, uncompressed length, and compression flag.
 #[derive(Clone, Debug)]
 struct Span {
     at: u64,
@@ -24,10 +23,10 @@ struct Span {
     packed: bool,
 }
 
-/// How much of a run is compressed first to see whether the rest is worth compressing.
+/// Prefix sample size compressed first to decide whether a lane compresses well enough to store packed.
 const PROBE: usize = 16 << 10;
 
-/// One piece of a column: each byte lane of its values, and for a list column each row's count.
+/// Metadata for a single spooled column piece: shuffled byte lanes and optional jagged counts.
 #[derive(Clone, Debug)]
 struct Part {
     kind: String,
@@ -36,17 +35,17 @@ struct Part {
     counts: Option<Span>,
 }
 
-/// Pieces of columns in a file of their own, added in any order and packed in the order of their `order`.
+/// Disk-backed staging file holding column pieces written in parallel and later packed in `Order`.
 pub struct Spool {
     path: PathBuf,
     file: std::fs::File,
-    /// How many bytes it holds.
+    /// Current end-of-file write offset.
     end: Mutex<u64>,
     parts: Mutex<BTreeMap<(usize, Order), Part>>,
 }
 
 impl Spool {
-    /// An empty spool in a file at `path`, which stays when it is dropped.
+    /// Creates or truncates a persistent spool file at `path`.
     pub fn create(path: &Path) -> Result<Self> {
         let file = std::fs::File::options()
             .read(true)
@@ -62,7 +61,8 @@ impl Spool {
         })
     }
 
-    /// The spool at `path`, a plain file, holding only the pieces `held` gave, cut after the last; kept when dropped.
+    /// Reopens an existing regular spool file at `path`, restoring only the piece records in `held`
+    /// and truncating any trailing uncommitted data.
     pub fn reopen(path: &Path, held: &[&Value]) -> Result<Self> {
         let plain = || {
             std::fs::symlink_metadata(path)
@@ -80,7 +80,7 @@ impl Spool {
         }
         let file = std::fs::File::options().read(true).write(true).open(path)?;
         let opened = file.metadata()?;
-        // Not one put in its place as it was opened.
+        // Verify the path was not swapped with a symlink or different file during open.
         if plain().map(|there| crate::change::ids(&there)) != Some(crate::change::ids(&opened)) {
             return Err(not_plain());
         }
@@ -111,7 +111,7 @@ impl Spool {
                     counts => Some(span(counts)?),
                 },
             };
-            // One lane of every value per byte of its kind, and a count per row of a list.
+            // Verify lane count matches type width, each lane matches element count, and counts are 8-byte aligned.
             let fits = |span: &Span, bytes: usize| span.bytes == bytes;
             let lanes = width(&part.kind).ok()? == part.lanes.len();
             let lanes = lanes && part.lanes.iter().all(|lane| fits(lane, part.values));
@@ -157,7 +157,7 @@ impl Spool {
         })
     }
 
-    /// Every piece of every column the spool holds of the inputs `inputs`, for `reopen`.
+    /// Serializes metadata for all spooled pieces belonging to `inputs` so `reopen` can restore them.
     pub fn held(&self, inputs: &[usize]) -> Value {
         let copied: Vec<((usize, Order), Part)> = {
             let parts = crate::parallel::lock(&self.parts);
@@ -189,19 +189,19 @@ impl Spool {
         Value::Array(held.collect())
     }
 
-    /// Make what the spool holds durable on disk.
+    /// Syncs spool data to disk.
     pub fn sync(&self) -> Result<()> {
         Ok(self.file.sync_data()?)
     }
 
-    /// Add `bytes` at the end, compressed when `compress` and a sample of them shrinks by a fifth
-    /// (the low bytes of measured values are mostly noise, which costs time to compress for little).
+    /// Appends `bytes` to the spool, compressing only if `compress` is true and a `PROBE` prefix shrinks by >20%.
     fn put(&self, bytes: &[u8], compress: bool) -> Result<Span> {
         let probe = &bytes[..bytes.len().min(PROBE)];
         let worth = compress && codec::pack(probe).len() * 5 < probe.len() * 4;
-        let packed = match worth {
-            true => Cow::Owned(codec::pack(bytes)),
-            false => Cow::Borrowed(bytes),
+        let packed = if worth {
+            Cow::Owned(codec::pack(bytes))
+        } else {
+            Cow::Borrowed(bytes)
         };
         let at = {
             let mut end = crate::parallel::lock(&self.end);
@@ -217,18 +217,19 @@ impl Spool {
         })
     }
 
-    /// Read back what `put` added, which `holds` says.
+    /// Reads and decompresses `span` from the spool, using `holds` in error messages.
     fn get(&self, span: &Span, holds: &str) -> Result<Vec<u8>> {
         let mut packed = vec![0; span.size];
         read_at(&self.file, &mut packed, span.at)
             .map_err(|e| crate::about(&self.path, e.into()))?;
-        match span.packed {
-            true => codec::unpack(&packed, span.bytes, &self.path.display().to_string(), holds),
-            false => Ok(packed),
+        if span.packed {
+            codec::unpack(&packed, span.bytes, &self.path.display().to_string(), holds)
+        } else {
+            Ok(packed)
         }
     }
 
-    /// Hold a piece of column `column`, placed among its pieces by `order`.
+    /// Shuffles and appends one piece of `column` at sort key `order`.
     pub fn add(&self, column: usize, order: Order, values: Values) -> Result<()> {
         let (buffer, counts) = values.parts();
         let w = width(&buffer.kind)?;
@@ -252,7 +253,7 @@ impl Spool {
                     .iter()
                     .flat_map(|n| (*n as u64).to_le_bytes())
                     .collect();
-                // Read again for every lane of the offsets, so kept as they are.
+                // Store row counts uncompressed because they are read back in two passes (offsets + content).
                 self.put(&bytes, false)
             })
             .transpose()?;
@@ -274,7 +275,7 @@ impl Spool {
         }
     }
 
-    /// Every piece of column `column`, in order, or `None` when it has none; the spool lets them go.
+    /// Removes and returns all spooled pieces for `column` in `Order`, verifying uniform type and shape.
     pub fn take(&self, column: usize) -> Result<Option<Spooled<'_>>> {
         let parts: Vec<Part> = {
             let mut held = crate::parallel::lock(&self.parts);
@@ -302,7 +303,7 @@ impl Spool {
     }
 }
 
-/// The pieces a spool held of one column, read back as they are packed.
+/// Ordered `Pieces` view over all spooled pieces of a single column.
 pub struct Spooled<'a> {
     spool: &'a Spool,
     parts: Vec<Part>,

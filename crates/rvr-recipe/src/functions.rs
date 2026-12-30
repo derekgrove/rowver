@@ -1,6 +1,6 @@
-//! The named operations of an expression: reductions over each event's list, picks, and
-//! kinematics (the kinematic kernels are hep-columns'). The README's "Functions, exactly" defines
-//! each to the bit.
+//! Built-in recipe functions: per-event list reductions, masking, indexing, sorting, and
+//! physics kinematics (delegating vectorized kernels to `hep-columns`). See the README's
+//! "Functions, exactly" section for bit-exact rules.
 
 use crate::array::{adopt, lacking, not_truth, together, unlike, Array, Constant, Store, Values};
 use crate::kind::Kind;
@@ -69,8 +69,8 @@ pub(crate) fn same_map(
     })
 }
 
-/// Every value rounded to the nearest whole number, halves to even, in its own kind: whole numbers
-/// are whole already. True-or-false values are refused: NumPy makes them 16-bit floats to round.
+/// Round each value to the nearest integer (ties to even), preserving the column's [`Kind`].
+/// Rejects `b1` booleans (matching our difference from NumPy, which promotes booleans to float16).
 pub(crate) fn rounded(array: &Array) -> Result<Array> {
     let truth = match array {
         Array::Constant(constant) => matches!(constant, Constant::Truth(_)),
@@ -179,12 +179,12 @@ pub(crate) fn float_pair(
     )
 }
 
-/// Whether an array is a column of a kind without a sign, `b1` among them.
+/// Return true if `array` is a column of an unsigned kind (including `b1`).
 fn unsigned(array: &Array) -> bool {
     array.shape().is_some_and(|(kind, _)| kind.unsigned())
 }
 
-/// The size of each value without its sign; a kind without a sign, `b1` too, is unchanged.
+/// Elementwise absolute value (no-op for unsigned kinds including `b1`).
 pub(crate) fn magnitude(array: &Array) -> Result<Array> {
     if unsigned(array) {
         return Ok(array.clone());
@@ -192,8 +192,7 @@ pub(crate) fn magnitude(array: &Array) -> Result<Array> {
     same_map(array, "abs", i64::wrapping_abs, f64::abs)
 }
 
-/// The sign of each value: -1, 0, or 1, in the value's kind; for a float ±1, +0 for either zero,
-/// and NaN for NaN, as NumPy's `sign`.
+/// Elementwise sign (`-1`, `0`, or `1` in the input's kind; `+0.0` for `±0.0` and `NaN` for `NaN`, matching NumPy).
 pub(crate) fn sign(array: &Array) -> Result<Array> {
     let float = |value: f64| match value {
         _ if value.is_nan() => value,
@@ -206,8 +205,7 @@ pub(crate) fn sign(array: &Array) -> Result<Array> {
     same_map(array, "sign", i64::signum, float)
 }
 
-/// Each value negated: a float's sign turned over, a whole number subtracted from 0 in its kind
-/// (wrapping, as an unsigned kind does); a true-or-false value is refused.
+/// Elementwise unary negation (wrapping for integer kinds; rejects `b1` booleans).
 pub(crate) fn negated(array: &Array) -> Result<Array> {
     let truth =
         || problem("- needs a number, not a true-or-false value: write if(x, -1, 0), or not x");
@@ -294,16 +292,17 @@ pub(crate) fn sum(array: &Array) -> Result<Array> {
     }))
 }
 
-/// Whether any, or every, member of each event's list is true.
+/// Return whether any (or all, when `every` is true) element in each event's boolean list is true.
 pub(crate) fn any_all(array: &Array, every: bool) -> Result<Array> {
     let what = if every { "all" } else { "any" };
     let (offsets, values) = lists(array, what)?;
     let truths = values.truths(what)?;
     let test = |pair: &[usize]| {
         let mut span = truths[pair[0]..pair[1]].iter();
-        let holds = match every {
-            true => span.all(|v| *v != 0),
-            false => span.any(|v| *v != 0),
+        let holds = if every {
+            span.all(|v| *v != 0)
+        } else {
+            span.any(|v| *v != 0)
         };
         holds as i64
     };
@@ -313,8 +312,7 @@ pub(crate) fn any_all(array: &Array, every: bool) -> Result<Array> {
     )))
 }
 
-/// Run a list kernel on a column's numbers as they are held: floats as floats, and whole
-/// numbers as whole numbers, unsigned 64-bit ones as unsigned, so that none is rounded.
+/// Dispatch a `hep-columns` list kernel using the column's native scalar type (`f64`, `u64`, or `i64`) without rounding.
 macro_rules! in_own_numbers {
     ($values:expr, |$held:ident| $kernel:expr) => {
         match &$values.store {
@@ -329,8 +327,7 @@ macro_rules! in_own_numbers {
     };
 }
 
-/// The fixed value `what` uses when there is none, as a column of that one value in the kind it
-/// shares with values of `kind`.
+/// Convert scalar fallback `otherwise` into a 1-element [`Values`] promoted to its common kind with `kind`.
 fn fallback(otherwise: &Array, kind: Kind, what: &str) -> Result<Values> {
     let Array::Constant(otherwise) = otherwise else {
         return Err(problem(format!(
@@ -555,9 +552,10 @@ pub(crate) fn ranked(
         other_eta.as_floats(),
         other_phi.as_floats(),
     );
-    let ranked = match farthest {
-        true => hep_columns::tables::ranked_farthest,
-        false => hep_columns::tables::ranked_nearest,
+    let ranked = if farthest {
+        hep_columns::tables::ranked_farthest
+    } else {
+        hep_columns::tables::ranked_nearest
     };
     let found = ranked(
         offsets,
@@ -587,19 +585,19 @@ pub(crate) fn ranked(
     Ok(Array::of_lists(found.offsets, values))
 }
 
-/// Each event's list of particles, as floats: what the kinematic kernels take.
+/// Per-event particle four-vector columns converted to `f64` slices for `hep-columns` kernels.
 struct Particles<'a> {
     offsets: &'a Arc<Vec<usize>>,
-    /// The float kind a result of them takes.
+    /// Promoted floating-point output kind (`f4` or `f8`).
     kind: Kind,
     pt: Cow<'a, [f64]>,
     eta: Cow<'a, [f64]>,
     phi: Cow<'a, [f64]>,
-    /// None for massless particles.
+    /// Optional mass column (`None` treats particles as massless).
     mass: Option<Cow<'a, [f64]>>,
 }
 
-/// The particles of a call: pt, eta, phi, and mass when given, of one list, member by member.
+/// Extract aligned `(pt, eta, phi[, mass])` jagged lists for kinematic functions.
 fn particles<'a>(arguments: &'a [Array], what: &str) -> Result<Particles<'a>> {
     let (offsets, pt) = lists(&arguments[0], what)?;
     let mut held = vec![pt];
@@ -626,7 +624,7 @@ fn particles<'a>(arguments: &'a [Array], what: &str) -> Result<Particles<'a>> {
     })
 }
 
-/// Computed floats as a column of `kind`, each rounded to it once.
+/// Round `f64` outputs once to `kind` and wrap them in [`Values`].
 fn rounded_to(kind: Kind, mut values: Vec<f64>) -> Values {
     if kind != Kind::F8 {
         for value in &mut values {
@@ -636,7 +634,7 @@ fn rounded_to(kind: Kind, mut values: Vec<f64>) -> Values {
     Values::float(kind, values)
 }
 
-/// The invariant mass of each event's list of particles added together (fused `hep-columns` kernel).
+/// Invariant mass of the vector sum of each event's particles (fused `hep-columns` kernel).
 pub(crate) fn summed_mass(arguments: &[Array]) -> Result<Array> {
     let p = particles(arguments, "mass")?;
     let masses =
@@ -644,8 +642,7 @@ pub(crate) fn summed_mass(arguments: &[Array]) -> Result<Array> {
     Ok(Array::Event(rounded_to(p.kind, masses)))
 }
 
-/// What `of` measures (the pt, eta, phi or rapidity) of each event's list of particles added
-/// together, from pt, eta, phi, and a mass column when given; massless without one.
+/// Compute observable `of` (`pt`, `eta`, `phi`, or `rapidity`) on the vector sum of each event's particles.
 pub(crate) fn summed(arguments: &[Array], name: &str, of: fn(Momentum) -> f64) -> Result<Array> {
     let p = particles(arguments, name)?;
     let sums =
@@ -653,13 +650,13 @@ pub(crate) fn summed(arguments: &[Array], name: &str, of: fn(Momentum) -> f64) -
     Ok(Array::Event(rounded_to(p.kind, sums.map(of).collect())))
 }
 
-/// How many pairs one event's list may make: 65,536 (a list of 362 members makes 65,341).
+/// Per-event pair limit: 65,536 pairs (a list of 362 elements produces 65,341 pairs).
 pub(crate) const MOST_PAIRS: usize = 1 << 16;
 
-/// How many pairs the events worked on at once may make together, past which they are `crowded`.
+/// Per-batch pair limit above which evaluation returns `Crowded` to trigger batch halving.
 pub(crate) const RUN_PAIRS: usize = 1 << 26;
 
-/// `RUN_PAIRS`; in a debug build, `RVR_RUN_PAIRS` when set, so the tests can make a run crowded.
+/// Return [`RUN_PAIRS`], or `RVR_RUN_PAIRS` in debug builds so tests can force batch splitting.
 fn run_pairs() -> usize {
     #[cfg(debug_assertions)]
     if let Some(n) = std::env::var("RVR_RUN_PAIRS")
@@ -809,15 +806,16 @@ pub(crate) fn order(array: &Array, descending: bool, positions: bool) -> Result<
     })
 }
 
-/// Each event's list of numbers in ascending order, or descending.
+/// Sort each event's jagged list in ascending or descending order.
 fn sorted<T: PartialOrd + Copy>(
     offsets: &[usize],
     held: &[T],
     descending: bool,
 ) -> hep_columns::Jagged<T> {
-    match descending {
-        true => hep_columns::lists::sort_desc(offsets, held),
-        false => hep_columns::lists::sort_asc(offsets, held),
+    if descending {
+        hep_columns::lists::sort_desc(offsets, held)
+    } else {
+        hep_columns::lists::sort_asc(offsets, held)
     }
 }
 
@@ -878,91 +876,145 @@ pub(crate) fn join(arguments: &[Array]) -> Result<Array> {
     Ok(Array::of_lists(offsets, values))
 }
 
-/// Azimuthal separation `delta_phi(a, b)`, using `hep-columns` vectorized slice / event-broadcast kernels.
+/// Azimuthal separation `delta_phi(a, b)`, dispatching to `hep-columns` vectorized kernels when shapes align.
 pub(crate) fn delta_phi(a: &Array, b: &Array) -> Result<Array> {
-    use hep_columns::angles::{delta_phi, delta_phi_slice, delta_phi_to_event};
-    separation(
-        "delta_phi",
-        [a],
-        [b],
-        |[a], [b]| delta_phi_slice(a, b),
-        |offsets, [a], [b]| delta_phi_to_event(offsets, a, b),
-        |v| delta_phi(v[0], v[1]),
-    )
-}
-
-/// Angular separation `delta_r(eta1, phi1, eta2, phi2)`, using `hep-columns` vectorized slice / event-broadcast kernels.
-pub(crate) fn delta_r(eta1: &Array, phi1: &Array, eta2: &Array, phi2: &Array) -> Result<Array> {
-    use hep_columns::angles::{delta_r, delta_r_slice, delta_r_to_event};
-    separation(
-        "delta_r",
-        [eta1, phi1],
-        [eta2, phi2],
-        |[eta1, phi1], [eta2, phi2]| delta_r_slice(eta1, phi1, eta2, phi2),
-        |offsets, [eta1, phi1], [eta2, phi2]| delta_r_to_event(offsets, eta1, phi1, eta2, phi2),
-        |v| delta_r(v[0], v[1], v[2], v[3]),
-    )
-}
-
-/// How far apart the directions `first` and `second` are, each its `N` coordinates: by the kernel
-/// `slices` where all lie value beside value (one per event, or members of the same lists), by
-/// `to_event` where a list is measured against one direction per event, and otherwise by `each`,
-/// one value at a time.
-fn separation<const N: usize>(
-    what: &str,
-    first: [&Array; N],
-    second: [&Array; N],
-    slices: impl Fn([&[f64]; N], [&[f64]; N]) -> Vec<f64>,
-    to_event: impl Fn(&[usize], [&[f64]; N], [&[f64]; N]) -> hep_columns::Jagged<f64>,
-    each: impl Fn(&[f64]) -> f64,
-) -> Result<Array> {
-    let arrays = [first, second].concat();
-    let alike = |of: [&Array; N]| {
-        let same = |a: &Array| a.events() == of[0].events() && a.offsets() == of[0].offsets();
-        of.iter().all(|array| same(array))
-    };
-    let columns: Option<Vec<&Values>> = arrays.iter().map(|array| array.values()).collect();
-    let columns = columns
-        .filter(|_| first[0].events() == second[0].events() && alike(first) && alike(second));
-    let Some(columns) = columns else {
-        return formula(&arrays, what, each);
-    };
-    let kind = float_kind(&columns);
-    let floats: Vec<_> = columns.iter().map(|values| values.as_floats()).collect();
-    // The coordinates of the first direction, or of the second, from member `from` to `to`.
-    let one = |from: usize, to: usize| std::array::from_fn(|at| &floats[at][from..to]);
-    let two = |from: usize, to: usize| std::array::from_fn(|at| &floats[N + at][from..to]);
-    let (len, other_len) = (floats[0].len(), floats[N].len());
-    match (first[0].offsets(), second[0].offsets()) {
-        (None, None) => {
-            let apart = slices(one(0, len), two(0, len));
-            Ok(Array::Event(rounded_to(kind, apart)))
+    match (a, b) {
+        (Array::Event(av), Array::Event(bv)) if av.len() == bv.len() => {
+            let kind = float_kind(&[av, bv]);
+            let (af, bf) = (av.as_floats(), bv.as_floats());
+            let out = hep_columns::angles::delta_phi_slice(&af, &bf);
+            Ok(Array::Event(rounded_to(kind, out)))
         }
-        (Some(offsets), Some(others)) if offsets == others => {
-            let (base, end) = (offsets[0], offsets[offsets.len() - 1]);
-            let apart = rounded_to(kind, slices(one(base, end), two(base, end)));
-            match base {
-                0 => Ok(Array::laid_out(Some(offsets), apart)),
-                _ => Ok(Array::of_lists(
-                    offsets.iter().map(|o| o - base).collect(),
-                    apart,
-                )),
+        (
+            Array::Object {
+                offsets: ao,
+                values: av,
+            },
+            Array::Object {
+                offsets: bo,
+                values: bv,
+            },
+        ) if ao == bo => {
+            let kind = float_kind(&[av, bv]);
+            let base = ao.first().copied().unwrap_or(0);
+            let end = ao.last().copied().unwrap_or(0);
+            let (af, bf) = (av.as_floats(), bv.as_floats());
+            let out = rounded_to(
+                kind,
+                hep_columns::angles::delta_phi_slice(&af[base..end], &bf[base..end]),
+            );
+            if base == 0 {
+                Ok(Array::laid_out(Some(ao), out))
+            } else {
+                Ok(Array::of_lists(ao.iter().map(|&o| o - base).collect(), out))
             }
         }
-        (Some(offsets), None) => {
-            let apart = to_event(offsets, one(0, len), two(0, other_len));
-            Ok(Array::of_lists(
-                apart.offsets,
-                rounded_to(kind, apart.values),
-            ))
+        (
+            Array::Object {
+                offsets,
+                values: obj,
+            },
+            Array::Event(ev),
+        ) if offsets.len() == ev.len() + 1 => {
+            let kind = float_kind(&[obj, ev]);
+            let (of, ef) = (obj.as_floats(), ev.as_floats());
+            let out = hep_columns::angles::delta_phi_to_event(offsets, &of, &ef);
+            Ok(Array::of_lists(out.offsets, rounded_to(kind, out.values)))
         }
-        _ => formula(&arrays, what, each),
+        _ => formula(&[a, b], "delta_phi", |v| {
+            hep_columns::angles::delta_phi(v[0], v[1])
+        }),
     }
 }
 
-/// A formula applied value by value over several arrays: constants and one-per-event values
-/// are spread over any list among them, and the result is computed in 64 bits and rounded
-/// once to the float kind the arrays combine in.
+/// Angular separation `delta_r(eta1, phi1, eta2, phi2)`, dispatching to `hep-columns` vectorized kernels when shapes align.
+pub(crate) fn delta_r(eta1: &Array, phi1: &Array, eta2: &Array, phi2: &Array) -> Result<Array> {
+    match (eta1, phi1, eta2, phi2) {
+        (Array::Event(e1), Array::Event(p1), Array::Event(e2), Array::Event(p2))
+            if e1.len() == p1.len() && e1.len() == e2.len() && e1.len() == p2.len() =>
+        {
+            let kind = float_kind(&[e1, p1, e2, p2]);
+            let (e1f, p1f, e2f, p2f) = (
+                e1.as_floats(),
+                p1.as_floats(),
+                e2.as_floats(),
+                p2.as_floats(),
+            );
+            let out = hep_columns::angles::delta_r_slice(&e1f, &p1f, &e2f, &p2f);
+            Ok(Array::Event(rounded_to(kind, out)))
+        }
+        (
+            Array::Object {
+                offsets: o1,
+                values: e1,
+            },
+            Array::Object {
+                offsets: o2,
+                values: p1,
+            },
+            Array::Object {
+                offsets: o3,
+                values: e2,
+            },
+            Array::Object {
+                offsets: o4,
+                values: p2,
+            },
+        ) if o1 == o2 && o1 == o3 && o1 == o4 => {
+            let kind = float_kind(&[e1, p1, e2, p2]);
+            let base = o1.first().copied().unwrap_or(0);
+            let end = o1.last().copied().unwrap_or(0);
+            let (e1f, p1f, e2f, p2f) = (
+                e1.as_floats(),
+                p1.as_floats(),
+                e2.as_floats(),
+                p2.as_floats(),
+            );
+            let out = rounded_to(
+                kind,
+                hep_columns::angles::delta_r_slice(
+                    &e1f[base..end],
+                    &p1f[base..end],
+                    &e2f[base..end],
+                    &p2f[base..end],
+                ),
+            );
+            if base == 0 {
+                Ok(Array::laid_out(Some(o1), out))
+            } else {
+                Ok(Array::of_lists(o1.iter().map(|&o| o - base).collect(), out))
+            }
+        }
+        (
+            Array::Object {
+                offsets: o1,
+                values: e1,
+            },
+            Array::Object {
+                offsets: o2,
+                values: p1,
+            },
+            Array::Event(e2),
+            Array::Event(p2),
+        ) if o1 == o2 && o1.len() == e2.len() + 1 && e2.len() == p2.len() => {
+            let kind = float_kind(&[e1, p1, e2, p2]);
+            let (e1f, p1f, e2f, p2f) = (
+                e1.as_floats(),
+                p1.as_floats(),
+                e2.as_floats(),
+                p2.as_floats(),
+            );
+            let out = hep_columns::angles::delta_r_to_event(o1, &e1f, &p1f, &e2f, &p2f);
+            Ok(Array::of_lists(out.offsets, rounded_to(kind, out.values)))
+        }
+        _ => formula(&[eta1, phi1, eta2, phi2], "delta_r", |v| {
+            hep_columns::angles::delta_r(v[0], v[1], v[2], v[3])
+        }),
+    }
+}
+
+/// Apply `function` elementwise over `arrays` in `f64`, broadcasting scalars and per-event arrays
+/// to match any jagged argument and rounding once to the promoted float kind.
 pub(crate) fn formula(
     arrays: &[&Array],
     what: &str,

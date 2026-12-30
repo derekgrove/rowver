@@ -1,24 +1,24 @@
 use crate::{invalid, Result};
 use rvr_recipe::Kind;
 
-/// Bytes per value of a kind: 8 for `f8`, 1 for `b1`; refused for a word that is no kind.
+/// Returns the byte width of a column type (e.g., 8 for `f8`, 1 for `b1`).
 pub fn width(kind: &str) -> Result<usize> {
     Kind::named(kind).map(Kind::width).map_err(|_| invalid(format!("{kind:?} is not a supported format type (expected f8, f4, i8, i4, i2, i1, u8, u4, u2, u1, or b1): re-press the study")))
 }
 
-/// The first byte of `b1` values that is neither 0 nor 1; none for another kind.
+/// Returns the first invalid boolean byte (`> 1`) in a `b1` array, or `None` for other types.
 pub(crate) fn untrue(kind: &str, values: &[u8]) -> Option<u8> {
     (kind == "b1")
         .then(|| values.iter().find(|byte| **byte > 1).copied())
         .flatten()
 }
 
-/// Whether a kind holds whole numbers (every kind but `f4` and `f8`).
+/// Returns whether a column type stores integers or booleans (any type except `f4` and `f8`).
 pub(crate) fn whole_kind(kind: &str) -> bool {
     !Kind::named(kind).is_ok_and(Kind::float)
 }
 
-/// The width of a float kind and the bits of its one quiet NaN (docs/FORMAT.md §4); `None` for a whole kind.
+/// Returns the byte width and canonical quiet NaN bit pattern for a float type (docs/FORMAT.md §4).
 pub(crate) fn quiet_nan(kind: &str) -> Option<(usize, u64)> {
     match kind {
         "f8" => Some((8, rvr_recipe::QUIET_NAN_F8)),
@@ -27,7 +27,7 @@ pub(crate) fn quiet_nan(kind: &str) -> Option<(usize, u64)> {
     }
 }
 
-/// Whether the bits of a value of a kind are a NaN other than the one quiet NaN.
+/// Returns whether `bits` encodes a NaN other than the canonical quiet NaN for `kind`.
 pub(crate) fn other_nan(kind: &str, bits: u64) -> bool {
     let nan = match kind {
         "f8" => f64::from_bits(bits).is_nan(),
@@ -36,7 +36,8 @@ pub(crate) fn other_nan(kind: &str, bits: u64) -> bool {
     nan && quiet_nan(kind).is_some_and(|(_, one)| bits != one)
 }
 
-/// Each value of a kind's little-endian `bytes` written to `out` as exact text, `, ` between them, another NaN than the quiet one with its bits.
+/// Appends comma-separated text representations of little-endian `bytes` to `out`.
+/// Non-canonical NaNs include their hexadecimal bit pattern.
 pub fn push_shown(kind: &str, bytes: &[u8], out: &mut String) -> Result<()> {
     use std::fmt::Write;
     let w = width(kind)?;
@@ -70,23 +71,23 @@ pub fn push_shown(kind: &str, bytes: &[u8], out: &mut String) -> Result<()> {
     Ok(())
 }
 
-/// Call `each` on every value of the float kind `kind` in little-endian `bytes`, in order.
+/// Calls `each` on every little-endian float in `bytes` in order.
 pub(crate) fn each_float(kind: &str, bytes: &[u8], mut each: impl FnMut(f64)) {
     match kind {
         "f8" => {
-            for b in bytes.as_chunks().0 {
+            for b in bytes.as_chunks::<8>().0 {
                 each(f64::from_le_bytes(*b));
             }
         }
         _ => {
-            for b in bytes.as_chunks().0 {
+            for b in bytes.as_chunks::<4>().0 {
                 each(f32::from_le_bytes(*b).into());
             }
         }
     }
 }
 
-/// Call `each` on every value of `bytes` in order, exactly, as a whole number.
+/// Calls `each` on every little-endian integer or boolean in `bytes` in order as `i128`.
 pub(crate) fn each_integer(kind: &str, bytes: &[u8], mut each: impl FnMut(i128)) -> Result<()> {
     macro_rules! scan {
         ($t:ty) => {

@@ -3,10 +3,10 @@ use crate::numeric::width;
 use crate::{invalid, Result};
 use serde_json::Value;
 
-/// Where an array record is in the header, written out only when it is said.
+/// Diagnostic location of an array record in the header, formatted only on error.
 pub(crate) enum Place<'a> {
     Named(&'static str),
-    /// A column, by name or index, and its `offsets` or `content` for a jagged one.
+    /// Column by name or index, plus `"offsets"` or `"content"` for jagged columns.
     Column(Option<&'a str>, usize, Option<&'static str>),
 }
 
@@ -25,8 +25,8 @@ impl std::fmt::Display for Place<'_> {
     }
 }
 
-/// Every array record of `data` in record order (a jagged column's offsets, then content), with its
-/// place and the kind of its values.
+/// Lists all array records in `data` in record order (`sample`, `entry`, then each column's arrays)
+/// along with their diagnostic location and scalar value type.
 pub(crate) fn records(data: &Value) -> Vec<(&Value, Place<'_>, &str)> {
     let mut out = vec![
         (&data["sample"], Place::Named("data.sample"), "i4"),
@@ -34,36 +34,33 @@ pub(crate) fn records(data: &Value) -> Vec<(&Value, Place<'_>, &str)> {
     ];
     for (index, column) in super::items(&data["cols"]).iter().enumerate() {
         let name = column["name"].as_str();
-        match column["kind"] == "jagged" {
-            true => {
-                let content = column["content"]["kind"].as_str().unwrap_or("u1");
-                out.extend([
-                    (
-                        &column["offsets"],
-                        Place::Column(name, index, Some("offsets")),
-                        "i8",
-                    ),
-                    (
-                        &column["content"],
-                        Place::Column(name, index, Some("content")),
-                        content,
-                    ),
-                ]);
-            }
-            false => out.push((
+        if column["kind"] == "jagged" {
+            let content = column["content"]["kind"].as_str().unwrap_or("u1");
+            out.extend([
+                (
+                    &column["offsets"],
+                    Place::Column(name, index, Some("offsets")),
+                    "i8",
+                ),
+                (
+                    &column["content"],
+                    Place::Column(name, index, Some("content")),
+                    content,
+                ),
+            ]);
+        } else {
+            out.push((
                 column,
                 Place::Column(name, index, None),
                 column["kind"].as_str().unwrap_or("u1"),
-            )),
+            ));
         }
     }
     out
 }
 
-/// Check the arrays, in any order, fill the bytes from `at` 0 with no gap and no overlap (list
-/// columns that record one offsets array alike share it), each at
-/// least its chunk table and a frame of 13 bytes a lane per chunk (docs/FORMAT.md §7, §12), and
-/// `sample`'s and `entry`'s fields; where they end.
+/// Verifies that array byte spans partition `[0, end)` without gaps or overlaps (deduplicating
+/// shared jagged offsets arrays) and meet minimum chunk-table/frame sizes (docs/FORMAT.md §7, §12).
 pub(super) fn layout(data: &Value) -> Result<u64> {
     exactly(
         &data["sample"],
@@ -83,7 +80,7 @@ pub(super) fn layout(data: &Value) -> Result<u64> {
         ))
     })?;
     let mut placed = Vec::new();
-    // The offsets arrays met, by where they lie: a list column's may be an earlier one's (§7).
+    // Track seen offsets spans so jagged columns sharing one offsets array count its bytes once (§7).
     let mut offsets: std::collections::HashMap<(u64, u64), &Value> =
         std::collections::HashMap::new();
     let mut alike: std::collections::HashMap<&str, (u64, String)> =
@@ -104,9 +101,9 @@ pub(super) fn layout(data: &Value) -> Result<u64> {
         if size < least {
             return Err(invalid(format!("{place}.size is {size}, and its {chunks} chunks take at least {least} bytes: a chunk table of {} bytes, and a frame of 13 bytes or more a lane per chunk (docs/FORMAT.md §7): {MEND}", chunks.saturating_mul(8 * w + 32))));
         }
-        // One array recorded alike by each column that shares it takes its bytes once.
+        // Identical offsets arrays shared across jagged columns occupy a single span on disk.
         if listed && size > 0 {
-            // Equal offsets are one array: two arrays of one `sha256` are the same lists kept twice.
+            // Two offsets arrays with the same SHA-256 must point to the same byte offset (§4).
             let (first, column) = alike
                 .entry(record["sha256"].as_str().unwrap_or_default())
                 .or_insert_with(|| (at, place.clone()));
@@ -121,7 +118,7 @@ pub(super) fn layout(data: &Value) -> Result<u64> {
         }
         placed.push((at, size, place));
     }
-    // In the order they lie, each array begins where the ones before it end.
+    // Sort by file offset and verify arrays are contiguous from 0 with no gaps or overlaps.
     placed.sort_by_key(|(at, _, _)| *at);
     let mut end = 0_u64;
     for (at, size, place) in placed {
@@ -135,7 +132,7 @@ pub(super) fn layout(data: &Value) -> Result<u64> {
     Ok(end)
 }
 
-/// Check the arrays, which `layout` found to end at `end`, fill the `length` bytes from byte 8 to the header, unless the file is empty.
+/// Checks that the layout end matches the file's array section length (unless the file is emptied).
 pub(super) fn fill(end: u64, length: usize) -> Result<()> {
     if length != 0 && end != length as u64 {
         return Err(invalid(format!("array records end at byte {end} after byte 8, whereas the file has {length} bytes before the header (docs/FORMAT.md §1, §7): the file is truncated or corrupt; re-copy or re-press it")));
@@ -143,7 +140,7 @@ pub(super) fn fill(end: u64, length: usize) -> Result<()> {
     Ok(())
 }
 
-/// Where the arrays a `data` section lays out end: the furthest end of any; `None` past what a count holds.
+/// Returns the maximum `at + size` across all array records in `data`, or `None` on overflow.
 pub(crate) fn end(data: &Value) -> Option<u64> {
     records(data).iter().try_fold(0_u64, |end, (record, _, _)| {
         Some(

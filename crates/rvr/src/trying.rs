@@ -1,6 +1,5 @@
-//! `rvr try`: one expression over the first events of a study's sample, printed event by event,
-//! to see what it gives before pressing. It reads the recipe for the names it defines, and with
-//! `--kept` shows only the events the recipe's cuts keep.
+//! `rvr try`: evaluates one expression on the first events of a study sample and prints the
+//! results event by event, using `[define]` aliases from `recipe.toml` (and `[keep]` cuts with `--kept`).
 
 use crate::gather::kept;
 use crate::open::{entries as located, first_readable, hint, sample_in, Branches};
@@ -15,10 +14,10 @@ pub(crate) const USAGE: &str = "usage:
       what EXPRESSION gives on the first N events (10) of the first sample (or NAME) of the
       study in DIR (.); --kept shows only the events the recipe's [keep] cuts keep";
 
-/// How many entries are read at a time while looking for kept events.
+/// Chunk size scanned per iteration when filtering with `--kept`.
 const RUN: u64 = 10_000;
 
-/// `rvr try` with its options: the exit status.
+/// Entry point for `rvr try`; returns the CLI exit status.
 pub fn main(options: &Options) -> u8 {
     let wanted = match options
         .value("--events")
@@ -44,7 +43,7 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
     if crate::tables::offer(dir, &texts.recipe, "try", "go on with the try")? {
         texts = crate::texts::read(dir)?;
     }
-    // Read as a press reads it: its validators, then the agreement check.
+    // Validate study texts through the same agreement checks that `rvr press` uses.
     let checked = crate::plan::checked(&texts, &Choose::Options(Default::default()))?;
     let (recipe, lock) = (checked.recipe, checked.lock);
     let index = sample_in(&lock, options.value("--sample"))?;
@@ -74,7 +73,7 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
         .collect();
     let mut metadata = fields(&sample.metadata);
     metadata.insert("file".into(), Constant::Text(at.clone()));
-    // A total is known once every event is read: here it stands in as 1, as in a press's trial.
+    // Totals are only finalized across all files, so substitute `1` here just as trial evaluation does.
     let mut read = std::collections::BTreeSet::new();
     rvr_recipe::fields_of(&expression, &mut read);
     for total in recipe
@@ -89,9 +88,10 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
     let shown_name = at.rsplit('/').next().unwrap_or(at);
     let (mut shown, mut first, mut kind) = (0, 0, None);
     while shown < wanted && first < total {
-        let last = match only_kept {
-            true => (first + RUN).min(total),
-            false => (first + (wanted - shown) as u64).min(total),
+        let last = if only_kept {
+            (first + RUN).min(total)
+        } else {
+            (first + (wanted - shown) as u64).min(total)
         };
         let entries = (last - first) as usize;
         let within = |(error, part): (rvr_recipe::Error, std::ops::Range<usize>)| {
@@ -102,24 +102,23 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
                 hint(&error, &names, &recipe)
             )
         };
-        // In fewer entries at a time where their pairs would be too many together.
+        // Evaluate in bounded sub-runs via `over_runs` when pair combinatorics grow large.
         let branches = Branches::over(&root, &tree, first as i64, last as i64);
-        // The cuts first, then the expression over the events they keep alone, as a press works a column out.
-        let keep = match only_kept {
-            true => {
-                let mut cuts = |run: &dyn Columns, from: usize, to: usize| {
-                    kept(
-                        &recipe,
-                        &Scope::new(run, &metadata, &recipe.defines),
-                        vec![true; to - from],
-                        &mut vec![0; recipe.keep.len()],
-                    )
-                };
-                rvr_recipe::over_runs(&branches, entries, &mut cuts)
-                    .map_err(within)?
-                    .concat()
-            }
-            false => vec![true; entries],
+        // Apply `[keep]` cuts first, then evaluate the expression only on surviving events, matching `rvr press`.
+        let keep = if only_kept {
+            let mut cuts = |run: &dyn Columns, from: usize, to: usize| {
+                kept(
+                    &recipe,
+                    &Scope::new(run, &metadata, &recipe.defines),
+                    vec![true; to - from],
+                    &mut vec![0; recipe.keep.len()],
+                )
+            };
+            rvr_recipe::over_runs(&branches, entries, &mut cuts)
+                .map_err(within)?
+                .concat()
+        } else {
+            vec![true; entries]
         };
         let at: Vec<usize> = keep
             .iter()
@@ -137,17 +136,16 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
                 .evaluate(&expression)
                 .and_then(|value| per_event(value, to - from))
         };
-        let results = match at.len() == entries {
-            true => rvr_recipe::over_runs(&branches, entries, &mut work).map_err(within)?,
-            false => {
-                rvr_recipe::over_runs(&Picked::new(&branches, &at, entries), at.len(), &mut work)
-                    .map_err(crate::take::unpicked(&at))
-                    .map_err(within)?
-            }
+        let results = if at.len() == entries {
+            rvr_recipe::over_runs(&branches, entries, &mut work).map_err(within)?
+        } else {
+            rvr_recipe::over_runs(&Picked::new(&branches, &at, entries), at.len(), &mut work)
+                .map_err(crate::take::unpicked(&at))
+                .map_err(within)?
         };
         let result = Array::joined(results)
             .map_err(|e| within(crate::take::unpicked(&at)((e, 0..at.len()))))?;
-        // Shown as a column of it would hold them: a branch alone as read, any other each NaN the one quiet NaN.
+        // Canonicalize NaNs for computed expressions while preserving raw branch bits when referencing a branch alone.
         let result = if recipe.alone(&expression) {
             result
         } else {
@@ -181,7 +179,7 @@ fn run(options: &Options, wanted: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// What a result is: its kind and whether it holds one value or a list per event.
+/// Formats an evaluated array's element kind and per-event shape for the header line.
 fn described(array: &Array) -> String {
     match array {
         Array::Event(values) => format!("{}, one value per event", values.kind.name()),
@@ -190,7 +188,7 @@ fn described(array: &Array) -> String {
     }
 }
 
-/// One event's value as text, as rowver reads values: a number, true or false, or a list of them.
+/// Formats one event's evaluated value as text (scalar, boolean, or bracketed list).
 fn value(array: &Array, event: usize) -> String {
     let one = |values: &Values, at: usize| {
         let single = match &values.store {

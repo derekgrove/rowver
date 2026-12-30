@@ -1,5 +1,5 @@
-//! Opening a file a press reads: checked against the lock first (docs/SPEC.md §7.2.3), local or
-//! remote, and its tree's branches as an expression reads them.
+//! Input file opening for a press: verifies files against `samples.lock` (docs/SPEC.md §7.2.3),
+//! handles local and remote byte sources, and exposes ROOT tree branches to expression evaluation.
 
 use crate::held::Held;
 use crate::holes::{fault_of, Failed, Fault, Seen};
@@ -24,19 +24,19 @@ pub(crate) struct IoStats {
     pub fallbacks: Arc<AtomicU64>,
 }
 
-/// Where a study's files can be read from: its folder and its storage.
+/// Resources and counters shared across file opens during a press.
 pub(crate) struct Reach<'a> {
-    /// The storage behind the grid proxy, for remote files.
+    /// Grid-proxy-authenticated remote HTTP storage client, if initialized.
     pub storage: Option<&'a Storage>,
-    /// Why a remote file cannot be read, when there is no storage.
+    /// Error explanation if remote storage could not be initialized.
     pub offline: &'a str,
-    /// The study folder, which a relative path in the lock is relative to.
+    /// Study directory used to resolve relative local paths in `samples.lock`.
     pub dir: &'a Path,
-    /// What every read shares while it waits; it stops once an input ends the press.
+    /// Shared cancellation watch signaled when a fatal error stops the press.
     pub watch: Arc<Watch>,
-    /// Whether a local file is read whole for its adler32 before it is opened (a press's, not a look's).
+    /// When true, compute full-file Adler-32 checksums on local files before reading (used by `press`, not `try`/`branches`).
     pub whole: bool,
-    /// Where every file counts the bytes it reads (the bars').
+    /// Shared counter of total bytes read for progress bars.
     pub read: Arc<AtomicU64>,
     /// Internal byte and fallback counters for `RVR_STATS`.
     pub stats: Arc<IoStats>,
@@ -50,20 +50,19 @@ pub(crate) fn decompression_threads(workers: usize, files: usize) -> usize {
     (workers / active_files).max(1)
 }
 
-/// The branches of one open tree over the entries in hand, read when an expression first names them.
+/// Lazy branch reader over entries `first..last` of one open ROOT tree.
 pub(crate) struct Branches<'a, S: ByteSource> {
     file: &'a RootFile<S>,
     tree: &'a Tree,
     first: i64,
     last: i64,
     read: RefCell<HashMap<String, Array>>,
-    /// The first failure to read a branch, which tells a file that cannot be read from a recipe
-    /// that asks the wrong thing of it.
+    /// First `hep-root` read error encountered, used to distinguish unreadable files from recipe errors.
     failure: RefCell<Option<hep_root::Error>>,
 }
 
 impl<'a, S: ByteSource> Branches<'a, S> {
-    /// Entries `first..last` of a tree.
+    /// Creates a branch reader for entries `first..last` of `tree`.
     pub fn over(file: &'a RootFile<S>, tree: &'a Tree, first: i64, last: i64) -> Self {
         let read = RefCell::new(HashMap::new());
         Branches {
@@ -76,19 +75,19 @@ impl<'a, S: ByteSource> Branches<'a, S> {
         }
     }
 
-    /// Reading the branch `name` failed with `error`, `why` in words: it is kept when it is the first.
+    /// Records the first `hep-root` error and returns a formatted recipe error for branch `name`.
     fn failed(&self, name: &str, why: String, error: hep_root::Error) -> rvr_recipe::Error {
         self.failure.borrow_mut().get_or_insert(error);
         rvr_recipe::problem(format!("{name}: {why}"))
     }
 
-    /// The first failure to read a branch, if one failed.
+    /// Takes and returns the first branch read error recorded, if any.
     pub fn failure(&self) -> Option<hep_root::Error> {
         self.failure.take()
     }
 }
 
-/// A hep-root number kind as a `.rvr` kind.
+/// Converts a `hep-root` column kind to its corresponding `.rvr` `Kind`.
 pub(crate) fn kind_of(kind: hep_root::columns::Kind) -> Kind {
     Kind::named(resolve::kind_name(kind)).expect("every hep-root kind has a .rvr name")
 }
@@ -111,7 +110,7 @@ impl<S: ByteSource> Columns for Branches<'_, S> {
         };
         let held = Values::from_bytes(kind_of(values.kind), &values.bytes);
         let array = match &values.counts {
-            // Counts that do not add up to the values read are the file's bytes, not the recipe.
+            // Count totals that do not match the element count indicate corrupt file bytes, not a recipe bug.
             Some(counts) => Array::object(counts, held)
                 .map_err(|e| self.failed(name, e.0.clone(), hep_root::Error::format(0, e.0)))?,
             None => Array::Event(held),
@@ -123,8 +122,7 @@ impl<S: ByteSource> Columns for Branches<'_, S> {
     }
 }
 
-/// Whether a branch may be asked for: its name appears in the recipe, or among the sample's text
-/// fields (for `branch(sample.FIELD)`).
+/// Returns whether `branch` may be accessed by the recipe directly or via `branch(sample.FIELD)`.
 pub(crate) fn mentioned(
     mentions: &BTreeSet<String>,
     sample: &BTreeMap<String, Constant>,
@@ -136,7 +134,7 @@ pub(crate) fn mentioned(
             .any(|value| matches!(value, Constant::Text(text) if text == branch))
 }
 
-/// Refuse a file that differs from what the lock recorded of it.
+/// Returns a `Fault::Changed` error if `bytes` or `adler32` disagrees with the lock entry `file`.
 pub(crate) fn changed(
     file: &File,
     bytes: Option<u64>,
@@ -148,21 +146,22 @@ pub(crate) fn changed(
     }
 }
 
-/// Check one input against the lock and open it from `read_at` (its path, or its door's HTTPS URL),
-/// a failure said by the lock's name for it; one gone says to put it back and `then`, or to resolve again and run `command`.
+/// Verifies one input file against `samples.lock` and opens it from `read_at` (local path or HTTPS URL).
+/// On a missing local file, error hints use `(then, command)` for the follow-up action.
 pub(crate) fn open(
     reach: &Reach,
     file: &File,
     read_at: &str,
     (then, command): (&str, &str),
 ) -> Result<RootFile<Held>, Failed> {
-    match read_at.contains("://") {
-        true => open_remote(reach, file, read_at),
-        false => open_local(reach, file, read_at, (then, command)),
+    if read_at.contains("://") {
+        open_remote(reach, file, read_at)
+    } else {
+        open_local(reach, file, read_at, (then, command))
     }
 }
 
-/// `open` of a local file.
+/// Opens and verifies a local input file.
 fn open_local(
     reach: &Reach,
     file: &File,
@@ -170,9 +169,9 @@ fn open_local(
     (then, command): (&str, &str),
 ) -> Result<RootFile<Held>, Failed> {
     let at = &file.at;
-    // A relative path is the lock's own: relative to the study folder.
+    // Resolve relative paths from `samples.lock` against the study directory.
     let path = resolve::local(read_at, reach.dir).map_err(|why| Failed::new(Fault::Save, why))?;
-    // A file whose folder is not there either may be on a disk not mounted: not the file's fault.
+    // A missing parent directory suggests an unmounted volume (Save) rather than a deleted file (Gone).
     let folder = path.parent().is_none_or(Path::exists);
     let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound if !folder => Failed::new(Fault::Save, format!(
@@ -183,10 +182,9 @@ fn open_local(
             )),
             _ => Failed::new(Fault::Save, rowver::plain_io(at, &e)),
         })?;
-    // A file that cannot be read for want of rights, or on a mount that went, is not the
-    // file's fault.
+    // Permission errors or lost mounts abort the press (Save) rather than recording a file hole.
     let unreadable = |e: std::io::Error| Failed::new(Fault::Save, rowver::plain_io(at, &e));
-    // Read whole for its adler32 only when the lock has one to compare with, and a press asks.
+    // Compute the full-file Adler-32 only when the lock records one and `reach.whole` is enabled.
     let adler32 = match file.adler32 {
         Some(_) if reach.whole => {
             let (adler32, scanned) = adler32_file_scanned(&path).map_err(unreadable)?;
@@ -209,14 +207,14 @@ fn open_local(
     opened(reach, file, Box::new(local), None, None)
 }
 
-/// `open` of a remote file, by its door's HTTPS URL.
+/// Opens and verifies a remote input file via its WebDAV door HTTPS URL.
 fn open_remote(reach: &Reach, file: &File, https: &str) -> Result<RootFile<Held>, Failed> {
     let at = &file.at;
-    // Storage that could not be set up is not the file's fault: every remote file would fail the same.
+    // Missing storage initialization affects all remote files, so classify as Save rather than a hole.
     let offline = || Failed::new(Fault::Save, format!("{at}: {}", reach.offline));
     let storage = reach.storage.ok_or_else(offline)?;
-    // The storage's size and adler32 are asked while the file is opened at the size the lock
-    // gives; a changed file is reported before anything the opening found.
+    // Query remote size/Adler-32 in parallel with opening the ROOT header; check size/digest first
+    // so a modified remote file is reported as Changed before any open error.
     std::thread::scope(|scope| {
         let digest = scope.spawn(|| storage.digest_at(at, https));
         let seen = Arc::new(Seen::default());
@@ -237,7 +235,7 @@ fn open_remote(reach: &Reach, file: &File, https: &str) -> Result<RootFile<Held>
     })
 }
 
-/// Where the sample `named` is among the `names` of `file` (the first sample when none is named).
+/// Returns the index of `named` in `names` (defaulting to `0` when `named` is `None`).
 pub(crate) fn sample_at(names: &[&str], named: Option<&str>, file: &str) -> Result<usize, String> {
     if names.is_empty() {
         return Err(format!(
@@ -253,13 +251,13 @@ pub(crate) fn sample_at(names: &[&str], named: Option<&str>, file: &str) -> Resu
     })
 }
 
-/// Where the sample `named` is in the lock (the first sample when none is named).
+/// Returns the index of `named` in `lock` (defaulting to the first sample when `named` is `None`).
 pub(crate) fn sample_in(lock: &Lock, named: Option<&str>) -> Result<usize, String> {
     let names: Vec<&str> = lock.samples.iter().map(|s| s.name.as_str()).collect();
     sample_at(&names, named, "samples.lock")
 }
 
-/// The first of a sample's files with entries, opened, with its entry in the lock.
+/// Opens the first non-empty file of `lock.samples[sample]`, returning the open ROOT file and lock entry.
 pub(crate) fn first_readable<'a>(
     lock: &'a Lock,
     sample: usize,
@@ -284,17 +282,17 @@ pub(crate) fn first_readable<'a>(
         stats: Default::default(),
         decompression_threads: 1,
     };
-    let url = match file.at.contains("://") {
-        true => crate::samples::remote::https(&file.at)?,
-        false => file.at.clone(),
+    let url = if file.at.contains("://") {
+        crate::samples::remote::https(&file.at)?
+    } else {
+        file.at.clone()
     };
     open(&reach, file, &url, ("run rvr try again", "rvr try"))
         .map(|root| (root, file))
         .map_err(|failed| failed.why)
 }
 
-/// Open a checked input and refuse one whose ROOT UUID is not the lock's; `again` and `seen` as
-/// `Held`'s.
+/// Wraps `source` in `Held`, opens it as a `RootFile`, and verifies its ROOT UUID matches `file`.
 fn opened(
     reach: &Reach,
     file: &File,
@@ -330,7 +328,7 @@ fn opened(
     Ok(root)
 }
 
-/// Where a failure is among entries from `first`: its event's entry, or the entries of the `part` it was read in.
+/// Formats the failing entry index (or chunk range) relative to `first`.
 pub(crate) fn entries(
     error: &rvr_recipe::Error,
     first: u64,
@@ -345,9 +343,7 @@ pub(crate) fn entries(
     }
 }
 
-/// What to do about a failure reading a file's events: a name that is not a branch, with the
-/// nearest branches and defined names; a damaged file (hep-root says `decompression failed`, or
-/// names a compression algorithm it does not know).
+/// Formats a recovery hint for an event read error (nearest branch/define suggestion or damage guidance).
 pub(crate) fn hint(error: &rvr_recipe::Error, branches: &[String], recipe: &Recipe) -> String {
     if let Some(name) = error.missing() {
         let defined = recipe.defines.keys().map(String::as_str);
@@ -357,14 +353,14 @@ pub(crate) fn hint(error: &rvr_recipe::Error, branches: &[String], recipe: &Reci
         let near = rvr_recipe::meant(name.trim(), names.into_iter());
         return format!(".{near} rvr branches lists every branch the file has.");
     }
-    match error.0.contains("decompression failed") || error.0.contains("compression algorithm") {
-        false => String::new(),
-        true => ". The file is damaged there: if another copy of it exists, put it in its place, run rvr samples resolve samples.toml, then rvr press --fill.".into(),
+    if error.0.contains("decompression failed") || error.0.contains("compression algorithm") {
+        ". The file is damaged there: if another copy of it exists, put it in its place, run rvr samples resolve samples.toml, then rvr press --fill.".into()
+    } else {
+        String::new()
     }
 }
 
-/// Connect to what the files need: the storage behind the grid proxy, for remote files. With no
-/// remote file, nothing; with storage that cannot be set up, the reason a remote file cannot be read.
+/// Initializes remote HTTP storage if any input in `files` is remote; otherwise returns `(None, "")`.
 pub(crate) fn connect(files: &[&File], watch: &Arc<Watch>) -> (Option<Storage>, String) {
     if !files.iter().any(|file| file.at.contains("://")) {
         return (None, String::new());
@@ -399,7 +395,7 @@ mod tests {
         assert!(changed(&file(Some("0a1b2c3d")), Some(10), None).is_ok());
         assert!(changed(&file(Some("0a1b2c3d")), Some(10), Some("0a1b2c3e".into())).is_err());
         assert!(changed(&file(Some("0a1b2c3d")), Some(11), Some("0a1b2c3d".into())).is_err());
-        // A storage that gives no size is not taken to say 0 bytes.
+        // A remote storage server omitting file size does not mean 0 bytes.
         assert!(changed(&file(Some("0a1b2c3d")), None, Some("0a1b2c3d".into())).is_ok());
     }
 

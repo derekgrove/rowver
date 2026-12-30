@@ -1,4 +1,4 @@
-//! Walk an expression's tree over the columns of one run of events.
+//! Tree-walking evaluator for recipe expressions over a batch of events.
 
 use crate::array::{lacking, not_truth, Array, Constant, Operator};
 use crate::functions as f;
@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-/// Every function an expression can call, with the fewest and most values it takes (`usize::MAX`: any number).
+/// Built-in recipe functions paired with their inclusive `(min_args, max_args)` arity (`usize::MAX` = variadic).
 pub const FUNCTIONS: &[(&str, usize, usize)] = &[
     ("count", 1, 1),
     ("sum", 1, 1),
@@ -83,8 +83,7 @@ pub const FUNCTIONS: &[(&str, usize, usize)] = &[
     ("stored", 2, 2),
 ];
 
-/// Why `name` cannot be called with `count` values, when it cannot: no function has that name, or
-/// it takes another number of values.
+/// Return an error message if `name` is unknown or does not accept `count` arguments.
 pub(crate) fn uncallable(name: &str, count: usize) -> Option<String> {
     let Some(&(_, least, most)) = FUNCTIONS.iter().find(|(known, ..)| *known == name) else {
         let near = crate::meant(name, FUNCTIONS.iter().map(|(known, ..)| *known));
@@ -107,21 +106,21 @@ pub(crate) fn uncallable(name: &str, count: usize) -> Option<String> {
     Some(format!("{name} takes {takes}{which}, not {count}"))
 }
 
-/// Where an expression's columns come from.
+/// Column source backing expression evaluation.
 pub trait Columns {
-    /// The named column over the events in hand, or `None` when there is no such column.
+    /// Load column `name` for the current event batch, or return `None` if absent.
     fn column(&self, name: &str) -> Result<Option<Array>>;
-    /// Whether there is a column of this name, without reading it.
+    /// Return true if column `name` exists without loading its data.
     fn has(&self, name: &str) -> bool;
 }
 
-/// Which rows of other columns a `Picked` holds.
+/// Row selection strategy for [`Picked`].
 enum Rows<'a> {
     Run(usize, usize),
     At(&'a [usize]),
 }
 
-/// Some rows of other columns, each column cut once when first asked for; the columns themselves when every row is kept.
+/// Lazy row-sliced view over a [`Columns`] provider (passes through without slicing when all rows are selected).
 pub struct Picked<'a> {
     columns: &'a dyn Columns,
     rows: Rows<'a>,
@@ -130,7 +129,7 @@ pub struct Picked<'a> {
 }
 
 impl<'a> Picked<'a> {
-    /// The rows at `positions` (ascending, distinct) of `columns`, which cover `rows`.
+    /// Select sorted distinct row indices `positions` from `columns` (which holds `rows` total events).
     pub fn new(columns: &'a dyn Columns, positions: &'a [usize], rows: usize) -> Self {
         Picked {
             columns,
@@ -140,7 +139,7 @@ impl<'a> Picked<'a> {
         }
     }
 
-    /// Rows `from..to` of `columns`, which cover `rows`.
+    /// Select contiguous row range `from..to` from `columns` (which holds `rows` total events).
     pub(crate) fn run(columns: &'a dyn Columns, from: usize, to: usize, rows: usize) -> Self {
         Picked {
             columns,
@@ -172,7 +171,8 @@ impl Columns for Picked<'_> {
     }
 }
 
-/// `work` over the `rows` rows of `columns` with `in_runs`, each part its slice; a failure with the rows it lies in.
+/// Evaluate `work` over `0..rows` via [`crate::in_runs`], passing a sliced [`Picked`] view for each subrange;
+/// on failure, returns the error along with the failing subrange.
 pub fn over_runs<T>(
     columns: &dyn Columns,
     rows: usize,
@@ -186,19 +186,18 @@ pub fn over_runs<T>(
     done.map_err(|e| (e, part))
 }
 
-/// Everything an expression can refer to: the columns, the sample's metadata, and the recipe's defined names.
+/// Evaluation context combining columns, sample metadata, and memoized `[define]` aliases.
 pub struct Scope<'a> {
     pub columns: &'a dyn Columns,
-    /// The sample's metadata fields.
+    /// Sample metadata fields accessible as `sample.<key>`.
     pub sample: &'a BTreeMap<String, Constant>,
     pub defines: &'a BTreeMap<String, Expression>,
-    /// Each defined name's value, or why it has none, once worked out, so that a name used many
-    /// times is worked out once; `None` while it is being worked out.
+    /// Memoized `[define]` results (`None` marks an in-progress evaluation to detect cycles).
     known: RefCell<BTreeMap<String, Option<Result<Array>>>>,
 }
 
 impl<'a> Scope<'a> {
-    /// A scope over these columns, this sample's metadata and these defined names.
+    /// Create an evaluation scope from columns, sample metadata, and `[define]` expressions.
     pub fn new(
         columns: &'a dyn Columns,
         sample: &'a BTreeMap<String, Constant>,
@@ -212,7 +211,7 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// Each defined name worked out so far without fault, with its value.
+    /// Return all `[define]` entries successfully evaluated in this scope so far.
     pub fn worked_out(&self) -> Vec<(String, Array)> {
         self.known
             .borrow()
@@ -221,7 +220,7 @@ impl<'a> Scope<'a> {
             .collect()
     }
 
-    /// The same scope, the defined names `known` already worked out over these same events.
+    /// Pre-populate memoized `[define]` values computed earlier over the same event rows.
     pub fn knowing(self, known: impl IntoIterator<Item = (String, Array)>) -> Self {
         self.known.borrow_mut().extend(
             known
@@ -231,12 +230,12 @@ impl<'a> Scope<'a> {
         self
     }
 
-    /// Evaluate a condition to one truth value for each of `events` events.
+    /// Evaluate a boolean expression into one `bool` per event for `events` events.
     pub fn mask(&self, expression: &Expression, events: usize) -> Result<Vec<bool>> {
         Self::condition(self.evaluate(expression)?, events)
     }
 
-    /// A condition's value as one truth value for each of `events` events.
+    /// Convert an evaluated condition [`Array`] into a `Vec<bool>` of length `events`.
     pub fn condition(value: Array, events: usize) -> Result<Vec<bool>> {
         match value {
             Array::Constant(Constant::Truth(truth)) => Ok(vec![truth; events]),
@@ -295,7 +294,7 @@ impl<'a> Scope<'a> {
         })
     }
 
-    /// Resolve a bare name: a defined name, worked out once, or else a column.
+    /// Resolve a bare identifier: memoized `[define]` alias if present, otherwise a column lookup.
     fn name(&self, name: &str) -> Result<Array> {
         let Some(defined) = self.defines.get(name) else {
             return self.column(name);
@@ -308,12 +307,11 @@ impl<'a> Scope<'a> {
                 ))),
             };
         }
-        let value = match self.columns.has(name) {
-            true => Err(crate::clash(name)),
-            false => {
-                self.known.borrow_mut().insert(name.to_owned(), None);
-                self.evaluate(defined)
-            }
+        let value = if self.columns.has(name) {
+            Err(crate::clash(name))
+        } else {
+            self.known.borrow_mut().insert(name.to_owned(), None);
+            self.evaluate(defined)
         };
         self.known
             .borrow_mut()
@@ -321,7 +319,7 @@ impl<'a> Scope<'a> {
         value
     }
 
-    /// Call a function: its name and number of values are checked before any value is worked out.
+    /// Evaluate a function call, validating name and argument count before evaluating arguments.
     fn call(&self, name: &str, arguments: &[Expression]) -> Result<Array> {
         if self.defines.contains_key(name) {
             return Err(problem(format!(
@@ -331,7 +329,7 @@ impl<'a> Scope<'a> {
         if let Some(why) = uncallable(name, arguments.len()) {
             return Err(problem(why));
         }
-        // A fixed condition works out only the value it chooses.
+        // Short-circuit `if(...)` when the condition is a constant boolean.
         if name == "if" {
             let condition = self.evaluate(&arguments[0])?;
             return match condition {
@@ -352,16 +350,19 @@ impl<'a> Scope<'a> {
         self.apply(name, &arrays)
     }
 
-    /// Work a function out over its values, once each is worked out: a frame of its own, off the
-    /// path an expression's depth is walked along.
+    /// Dispatch a built-in function over its evaluated arguments.
+    // Marked `#[inline(never)]` to keep this large match off the recursive `evaluate` stack frame.
     #[inline(never)]
     fn apply(&self, name: &str, arrays: &[Array]) -> Result<Array> {
         let one = |function: fn(&Array) -> Result<Array>| function(&arrays[0]);
         let float = |function: fn(f64) -> f64| f::float_map(&arrays[0], function);
-        // What `of` measures of each event's list added together, or of each pair of it.
-        let kinematic = |of: fn(Momentum) -> f64, pairs: bool| match pairs {
-            true => f::pair_summed(arrays, name, of),
-            false => f::summed(arrays, name, of),
+        // Compute a kinematic observable of summed four-vectors (whole event list or each pair).
+        let kinematic = |of: fn(Momentum) -> f64, pairs: bool| {
+            if pairs {
+                f::pair_summed(arrays, name, of)
+            } else {
+                f::summed(arrays, name, of)
+            }
         };
         let text = |array: &Array, what: &str| match array {
             Array::Constant(Constant::Text(text)) => Ok(text.clone()),

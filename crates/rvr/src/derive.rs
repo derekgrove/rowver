@@ -1,5 +1,5 @@
-//! `rvr derive FILE`: add, drop and rename the derived columns of a pressed file, keeping the
-//! recipe it carries in step; and the records of a press's derived columns. rowver works them out.
+//! `rvr derive FILE`: adds, drops, or renames derived columns on a pressed file while keeping
+//! its embedded recipe in sync; evaluation itself lives in `rowver::rvr::derived`.
 
 use crate::options::Options;
 use rowver::rvr::derived::records;
@@ -17,8 +17,8 @@ pub(crate) const USAGE: &str = "usage:
   rvr derive FILE --rename OLD NEW
       give a derived column another name; its expression stays as it is";
 
-/// Take the derived columns `names` out of a press's header and out of the `[derived]` table of
-/// the recipe it carries: what a press read, kept when those derived columns failed.
+/// Removes derived columns `names` from `header` and its embedded recipe `[derived]` table
+/// (used when a press drops failed derived columns while preserving stored columns).
 pub(crate) fn without(header: &mut Value, names: &[String]) -> Result<(), String> {
     let text = header["made"]["recipe"]["text"]
         .as_str()
@@ -31,8 +31,7 @@ pub(crate) fn without(header: &mut Value, names: &[String]) -> Result<(), String
         .filter(|(name, _)| !names.contains(name))
         .cloned()
         .collect();
-    // A [derived] table not written a line per column is changed in the recipe's TOML instead,
-    // written again whole: the recipe loses its comments and layout, not its order.
+    // Fall back to regenerating the TOML document if `[derived]` is not formatted one entry per line.
     let text = edited(
         &text,
         &|lines, table| drop_lines(lines, table, names),
@@ -46,7 +45,7 @@ pub(crate) fn without(header: &mut Value, names: &[String]) -> Result<(), String
     Ok(())
 }
 
-/// Put `text` in `header` as the recipe its file carries, with the checksums over it.
+/// Updates `header["made"]["recipe"]["text"]` and recomputes `made.recipe.sha256` and `made.sha256`.
 fn carry(header: &mut Value, text: &str) -> Result<(), String> {
     let made = &mut header["made"];
     made["recipe"]["text"] = text.into();
@@ -56,33 +55,34 @@ fn carry(header: &mut Value, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Put the records of its derived columns in `header`, which has no `derived` when there are none.
+/// Updates `header["derived"]`, removing the key when `records` is empty.
 fn record(header: &mut Value, records: Vec<Value>) {
     let root = header.as_object_mut().expect("a header is an object");
-    match records.is_empty() {
-        true => root.shift_remove("derived"),
-        false => root.insert("derived".into(), json!({ "columns": records })),
-    };
+    if records.is_empty() {
+        root.shift_remove("derived");
+    } else {
+        root.insert("derived".into(), json!({ "columns": records }));
+    }
 }
 
-/// `text` as a TOML string on one line, as SPEC §8.8 writes a column: JSON's escapes are TOML's, but for DEL, which TOML escapes too.
+/// Formats `text` as a single-line TOML basic string (matching JSON escapes plus `\u007F` for DEL).
 fn one_line(text: &str) -> String {
     serde_json::Value::from(text)
         .to_string()
         .replace('\u{7f}', "\\u007F")
 }
 
-/// `name` as a TOML key: bare when TOML lets it be, else quoted.
+/// Formats `name` as a bare TOML key when legal, otherwise as a quoted key.
 fn key(name: &str) -> String {
     let bare = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    match !name.is_empty() && name.chars().all(bare) {
-        true => name.to_owned(),
-        false => toml::Value::from(name).to_string(),
+    if !name.is_empty() && name.chars().all(bare) {
+        name.to_owned()
+    } else {
+        toml::Value::from(name).to_string()
     }
 }
 
-/// A recipe's TOML written again with `[derived]` holding `kept`: every table, and every key in it, in
-/// the order read, a value that is a table written inline; refused unless it reads as the same recipe.
+/// Regenerates `text` from parsed TOML with `[derived]` replaced by `kept`, verifying semantic equivalence.
 fn written_again(text: &str, recipe: &Recipe, kept: &[(String, String)]) -> Result<String, String> {
     let mut root: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
     let derived = kept.iter().cloned();
@@ -97,7 +97,7 @@ fn written_again(text: &str, recipe: &Recipe, kept: &[(String, String)]) -> Resu
             out.extend(table.iter().map(line));
         }
     }
-    // Its lines end as the text's did.
+    // Preserve CRLF line endings if the original recipe used them.
     if text.contains("\r\n") {
         out = out.replace('\n', "\r\n");
     }
@@ -107,7 +107,7 @@ fn written_again(text: &str, recipe: &Recipe, kept: &[(String, String)]) -> Resu
     }
 }
 
-/// Sign `header` when there is a key.
+/// Signs `header` with `signer` if a signing key is configured.
 pub(crate) fn signed(header: &mut Value, signer: Option<&[u8; 32]>) -> Result<(), String> {
     match signer {
         Some(secret) => rowver::sign::sign(header, secret)
@@ -116,7 +116,7 @@ pub(crate) fn signed(header: &mut Value, signer: Option<&[u8; 32]>) -> Result<()
     }
 }
 
-/// `signed`, and refused unless every reader would open it: for a new file (a change in place checks its own).
+/// Signs `header` and validates it with `checked_to_write` before writing a new file.
 pub(crate) fn sealed(header: &mut Value, signer: Option<&[u8; 32]>) -> Result<(), String> {
     signed(header, signer)?;
     let text = serde_json::to_vec(header).map_err(|e| e.to_string())?;
@@ -125,7 +125,7 @@ pub(crate) fn sealed(header: &mut Value, signer: Option<&[u8; 32]>) -> Result<()
         .map_err(|e| e.to_string())
 }
 
-/// Write `from` again at `to` with `header`, sealed.
+/// Signs, validates, and writes `from` to `to` with replacement `header`.
 pub(crate) fn rewritten(
     from: &Path,
     to: &Path,
@@ -137,7 +137,7 @@ pub(crate) fn rewritten(
     rowver::write::rewrite(from, to, header).map_err(|e| e.to_string())
 }
 
-/// Remove the lines of these names from a recipe's `[derived]` table.
+/// Removes the lines for `names` from `[derived]` in `lines`.
 fn drop_lines(
     lines: &mut Vec<String>,
     table: (usize, usize),
@@ -153,7 +153,7 @@ fn drop_lines(
     Ok(())
 }
 
-/// Refuse a name a derived column of this file cannot have, saying why.
+/// Checks that `name` is a valid, unused derived column identifier in `header` and `recipe`.
 fn free(header: &Value, recipe: &Recipe, name: &str, path: &Path) -> Result<(), String> {
     if !plain(name) || RESERVED.contains(&name) {
         return Err(format!(
@@ -190,7 +190,7 @@ fn free(header: &Value, recipe: &Recipe, name: &str, path: &Path) -> Result<(), 
     ))
 }
 
-/// `rvr derive` with its options: the exit status (2 for a wrong use of it).
+/// Runs `rvr derive` and returns its exit code (2 for invalid arguments).
 pub fn main(options: &Options) -> u8 {
     let (path, change) = match asked(options) {
         Ok(asked) => asked,
@@ -199,17 +199,17 @@ pub fn main(options: &Options) -> u8 {
     crate::report("derive", run(path, change).map(|()| 0))
 }
 
-/// What `rvr derive` is asked to change, its words read.
+/// Parsed `rvr derive` operation.
 enum Asked<'a> {
-    /// `--drop NAME…`, each name once.
+    /// `--drop NAME…` with duplicate names deduplicated.
     Drop(Vec<String>),
     /// `--rename OLD NEW`.
     Rename(&'a str, &'a str),
-    /// `'NAME = EXPRESSION'…`, each split at its first `=`.
+    /// `'NAME = EXPRESSION'…` split at the first `=`.
     Add(Vec<(&'a str, &'a str)>),
 }
 
-/// The file derive changes and what it changes, or how its words do not fit its flags (wrong use).
+/// Parses `options` into the target file path and `Asked` operation.
 fn asked(options: &Options) -> Result<(&Path, Asked<'_>), String> {
     let (path, rest) = options
         .words
@@ -244,7 +244,7 @@ fn asked(options: &Options) -> Result<(&Path, Asked<'_>), String> {
     Ok((Path::new(path), change))
 }
 
-/// The line of the `[derived]` table that holds `name`, by its index among `lines`.
+/// Finds the line index defining `name` within `[derived]` range `table`.
 fn line_of(lines: &[String], table: (usize, usize), name: &str) -> Result<usize, String> {
     let written = [name.to_owned(), format!("\"{name}\""), format!("'{name}'")];
     let holds = |at: &usize| {
@@ -256,8 +256,7 @@ fn line_of(lines: &[String], table: (usize, usize), name: &str) -> Result<usize,
     })
 }
 
-/// Where the `[derived]` table of a recipe's lines is: its heading's index, and the index of the
-/// line after it ends.
+/// Finds the `(header_line, end_line)` slice indices of the `[derived]` table in `lines`.
 fn table(lines: &[&str]) -> Option<(usize, usize)> {
     let heading = lines.iter().position(|line| {
         crate::tables::header(line.trim(), &crate::tables::TABLES) == Some("derived")
@@ -268,18 +267,18 @@ fn table(lines: &[&str]) -> Option<(usize, usize)> {
     Some((heading, end))
 }
 
-/// The first line of the `[derived]` table at `table` that is not a derived column on a line of its
-/// own, `NAME = "EXPRESSION"`: what it is instead.
+/// Returns a description of the first entry in `[derived]` that is not a single-line `NAME = "EXPR"` assignment.
 fn spread(lines: &[&str], table: (usize, usize)) -> Option<String> {
     (table.0 + 1..table.1).map(|at| lines[at]).filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#')).find_map(|line| {
         let (key, value) = line.split_once('=').map_or((None, ""), |(key, value)| (Some(key.trim()), value.trim_start()));
-        // Only the line whose value opens a string of several lines names its key: one inside it never does.
+        // Only the line opening a multiline string identifies a key; continuation lines do not.
         let opens = value.starts_with("\"\"\"") || value.starts_with("'''");
         match (line.parse::<toml::Table>(), key) {
             (Ok(read), _) if read.len() == 1 && read.values().all(toml::Value::is_str) => None,
-            (Ok(read), Some(key)) if read.values().any(toml::Value::is_table) => match dotted(key) {
-                true => Some(format!("{key} is a dotted key")),
-                false => Some(format!("{key} is a table, not text")),
+            (Ok(read), Some(key)) if read.values().any(toml::Value::is_table) => if dotted(key) {
+                Some(format!("{key} is a dotted key"))
+            } else {
+                Some(format!("{key} is a table, not text"))
             },
             (Ok(_), Some(key)) => Some(format!("{key}'s value is not text")),
             (Err(_), Some(key)) if opens => Some(format!("{key} is a string written over more than one line")),
@@ -288,7 +287,7 @@ fn spread(lines: &[&str], table: (usize, usize)) -> Option<String> {
     })
 }
 
-/// Whether a key as written is dotted: a `.` outside its quotes.
+/// Returns whether a TOML key contains an unquoted dot (`.`).
 fn dotted(key: &str) -> bool {
     let mut quote = None;
     key.chars().any(|c| match (quote, c) {
@@ -305,11 +304,10 @@ fn dotted(key: &str) -> bool {
     })
 }
 
-/// A change to a recipe's lines, given where its `[derived]` table lies.
+/// Line-level edit callback applied to the recipe's `[derived]` table.
 type Edit<'a> = dyn Fn(&mut Vec<String>, (usize, usize)) -> Result<(), String> + 'a;
 
-/// The recipe's text with its `[derived]` table changed as `edit` says, refused when the
-/// table then does not read as `expected`.
+/// Applies line-level `edit` to `[derived]` in `text` and verifies the resulting recipe matches `expected`.
 fn edited(text: &str, edit: &Edit, expected: &[(String, String)]) -> Result<String, String> {
     let lines: Vec<&str> = text.lines().collect();
     let mut owned: Vec<String> = lines.iter().map(|line| (*line).to_owned()).collect();
@@ -333,7 +331,7 @@ fn edited(text: &str, edit: &Edit, expected: &[(String, String)]) -> Result<Stri
         return Err(format!("rvr derive changes the [derived] table of the recipe a file carries a line at a time, and {what}: write each derived column on a line of its own in recipe.toml (a line per column, NAME = \"EXPRESSION\"), and press again"));
     }
     edit(&mut owned, table)?;
-    // Its lines end as the recipe's do.
+    // Preserve CRLF vs LF line endings from the original recipe.
     let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut text = owned.join(end);
     text.push_str(end);
@@ -344,7 +342,7 @@ fn edited(text: &str, edit: &Edit, expected: &[(String, String)]) -> Result<Stri
     Ok(text)
 }
 
-/// The recipe a pressed file carries.
+/// Embedded recipe and header context of a pressed `.rvr` file being updated.
 struct Carried<'a> {
     path: &'a Path,
     header: &'a Value,
@@ -352,17 +350,17 @@ struct Carried<'a> {
     text: String,
 }
 
-/// What a change makes of a file's derived columns.
+/// Result of editing the embedded recipe's `[derived]` table.
 struct Changed {
-    /// Every derived column it has now, with its expression.
+    /// Updated `(name, expression)` list.
     derived: Vec<(String, String)>,
-    /// The recipe it carries now.
+    /// Updated embedded recipe TOML text.
     text: String,
-    /// What was done, as `Dropped twice from`.
+    /// Action prefix for the summary message (e.g. `"Dropped twice from"`).
     said: String,
 }
 
-/// The first of the `derived` columns whose expression uses `name`.
+/// Returns the first derived column in `derived` whose expression references `name`, if any.
 fn user<'a>(name: &str, derived: &'a [(String, String)]) -> Option<&'a str> {
     let uses = |expression: &str| {
         let mut used = BTreeSet::new();
@@ -378,7 +376,7 @@ fn user<'a>(name: &str, derived: &'a [(String, String)]) -> Option<&'a str> {
 }
 
 impl Carried<'_> {
-    /// The recipe without the derived columns `names`, which no other may use.
+    /// Drops `names` from `[derived]`, failing if any remaining derived column depends on them.
     fn drop(&self, names: &[String]) -> Result<Changed, String> {
         let mut derived = self.recipe.derived.clone();
         for name in names {
@@ -400,7 +398,7 @@ impl Carried<'_> {
         })
     }
 
-    /// The recipe with the derived column `old`, which no other may use, named `new`.
+    /// Renames `old` to `new` in `[derived]`, failing if another derived column references `old`.
     fn rename(&self, old: &str, new: &str) -> Result<Changed, String> {
         let mut derived = self.recipe.derived.clone();
         let at = derived.iter().position(|(name, _)| name == old);
@@ -425,15 +423,16 @@ impl Carried<'_> {
         })
     }
 
-    /// The recipe with these derived columns added, each after those before it.
+    /// Appends `lines` to `[derived]`, validating that each name is unique and legal.
     fn add(&self, lines: Vec<(&str, &str)>) -> Result<Changed, String> {
         let mut derived = self.recipe.derived.clone();
         let mut added: Vec<(&str, String)> = Vec::new();
         for (name, expression) in lines {
-            // Written as in recipe.toml, NAME = "EXPRESSION", it is that string.
-            let quoted = match expression.starts_with('"') {
-                true => format!("v = {expression}").parse::<toml::Table>().ok(),
-                false => None,
+            // Unquote TOML-quoted expressions (e.g. `NAME = "EXPR"`).
+            let quoted = if expression.starts_with('"') {
+                format!("v = {expression}").parse::<toml::Table>().ok()
+            } else {
+                None
             };
             let quoted = quoted.as_ref().and_then(|table| table.get("v")?.as_str());
             let expression = quoted.unwrap_or(expression).to_owned();
@@ -450,7 +449,7 @@ impl Carried<'_> {
             added.push((name, expression));
         }
         let edit = |lines: &mut Vec<String>, table: (usize, usize)| {
-            // After the table's last line of its own: not a comment heading the next table.
+            // Insert right after the last non-blank, non-comment line inside `[derived]`.
             let own = |at: &usize| {
                 !lines[*at].trim().is_empty() && !lines[*at].trim_start().starts_with('#')
             };
@@ -475,12 +474,12 @@ impl Carried<'_> {
     }
 }
 
-/// Change the derived columns of the file at `path` as asked.
+/// Applies `change` to the pressed file at `path` under an exclusive writer lock.
 fn run(path: &Path, change: Asked) -> Result<(), String> {
-    // Held from its first read to its last write: no other writer changes it meanwhile (SPEC §8.12).
+    // Hold the exclusive file lock across read, evaluation, and header commit (SPEC §8.12).
     let locked = crate::locked(path)?;
     let file = locked.reader().map_err(|e| rowver::plain(path, &e))?;
-    // A file is changed, and signed again, only when its derived columns are what it records.
+    // Verify existing derived columns match their records before modifying or re-signing the file.
     let secret = crate::key::secret()?;
     rowver::rvr::derived::checked(&file).map_err(|e| rowver::plain(path, &e))?;
     let mut header = file.header().clone();
@@ -497,7 +496,7 @@ fn run(path: &Path, change: Asked) -> Result<(), String> {
     let mut kept = items(&header["derived"]["columns"]).to_vec();
     let held = kept.len();
     if let Asked::Rename(old, new) = change {
-        // The record is kept as it is, under its new name: its values have not changed.
+        // Reuse the existing metadata record under the new name since column values are unchanged.
         for record in kept.iter_mut().filter(|record| record["name"] == old) {
             record["name"] = new.into();
         }
@@ -519,7 +518,7 @@ fn run(path: &Path, change: Asked) -> Result<(), String> {
     };
     let recipe = carried.recipe;
     let records = records(&file, &derived, &kept).map_err(|e| e.to_string())?;
-    // Of one kind in every sample, those that kept no row too, as a press checks (FORMAT §10).
+    // Ensure newly added derived columns have a uniform type across all samples, even 0-row ones (FORMAT §10).
     if records.len() > held {
         let lock = header["made"]["lock"]["text"].as_str().unwrap_or_default();
         let lock = rowver::study::lock::Lock::read(lock)
@@ -537,10 +536,10 @@ fn run(path: &Path, change: Asked) -> Result<(), String> {
     let was = root.and_then(|root| root.shift_remove("signature"));
     let was = was.as_ref().and_then(|signature| signature["key"].as_str());
     let signed = crate::key::resigned(secret.as_ref(), was);
-    // Its new header, which every reader opens (the change checks it), is written in the file itself (SPEC §8.12).
+    // Sign and commit the updated header atomically in place (SPEC §8.12).
     self::signed(&mut header, secret.as_ref())
         .map_err(|why| format!("{} could not be written: {why}", path.display()))?;
-    // Begun from the header read under the lock above, not read again.
+    // Reuse the tail snapshot already read under `locked`.
     let change = rowver::change::Change::of(&locked, &file).map_err(|e| rowver::plain(path, &e))?;
     change
         .finish(&header)

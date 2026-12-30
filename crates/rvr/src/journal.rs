@@ -1,5 +1,6 @@
-//! What a press has finished, in `<target>.partial/` beside the spool, so that one stopped carries
-//! on (SPEC §7.5): a line for the press, then each input finished, trusted only up to a checkpoint.
+//! Resumable press journal in `<target>.partial/` beside the spool (SPEC §7.5).
+//! Stores a header line describing the press followed by per-input completion records, trusted
+//! only up to the last durable checkpoint marker.
 
 use crate::take::Taken;
 use rowver::change::folder as parent;
@@ -15,21 +16,20 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How often finished inputs are made durable (a checkpoint costs two syncs of ~4 ms: too much per file).
+/// Checkpoint sync interval (each checkpoint performs two ~4 ms fsyncs, too costly per file).
 pub const EVERY: Duration = Duration::from_secs(2);
 
-/// The journal's name in the folder, and the spool's.
+/// Journal and spool filenames inside `<target>.partial/`.
 const JOURNAL: &str = "journal.jsonl";
 const SPOOL: &str = "spool";
 
-/// The folder a press stages `target` in: its name with `.partial` added.
+/// Returns the staging directory path (`<target>.partial`) for `target`.
 pub fn folder(target: &Path) -> PathBuf {
     rowver::write::beside(target, ".partial")
 }
 
-/// The mode of a folder staging `target`: no wider open than the file there, as what it holds may be
-/// a copy of it (each who may read it may open the folder), and written by its owner alone, as a
-/// link another put there would be written through.
+/// Computes Unix permissions for the staging directory: owner-writable only, and no more
+/// world/group-readable than `target` itself so staged copies cannot leak restricted files.
 #[cfg(unix)]
 fn folder_mode(target: &Path) -> u32 {
     match std::fs::metadata(target) {
@@ -41,7 +41,7 @@ fn folder_mode(target: &Path) -> u32 {
     }
 }
 
-/// Make the folder `folder`, staging `target`, as `folder_mode` says.
+/// Creates the staging directory `folder` with permissions derived from `target`.
 fn private_folder(folder: &Path, target: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -55,7 +55,7 @@ fn private_folder(folder: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Narrow `folder`, staging `target` (`there` its metadata), to `folder_mode`, its other bits kept.
+/// Restricts `folder`'s permission bits to at most `folder_mode(target)`, preserving special bits.
 fn narrow(folder: &Path, target: &Path, there: &std::fs::Metadata) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -73,18 +73,18 @@ fn narrow(folder: &Path, target: &Path, there: &std::fs::Metadata) -> std::io::R
     Ok(())
 }
 
-/// Refuse `folder`, there already, when it is a link or a file, or wider open than `target` and not
-/// to be narrowed; one gone since is asked again, as its journal is opened.
+/// Verifies an existing staging directory is a real directory (not a symlink or file) and narrows
+/// its permissions if needed; returns `Ok` if it disappeared concurrently (handled on open).
 fn own(folder: &Path, target: &Path) -> Result<(), String> {
     let Ok(there) = std::fs::symlink_metadata(folder) else {
         return Ok(());
     };
-    // What is there is emptied, so a link (to a folder elsewhere) or a file is not taken.
+    // Refuse symlinks or plain files because staging deletes contents inside this directory.
     if !there.is_dir() {
         let (folder, target) = (folder.display(), target.display());
         return Err(format!("{folder} is a link or a file, not a folder, and rvr stages {target} only in a folder of its own, as it removes what that holds: remove {folder}, then try again."));
     }
-    // What it holds may be a copy of the file: a folder wider open is narrowed, or refused.
+    // Narrow overly permissive directories so staged copies remain no more readable than `target`.
     match narrow(folder, target, &there) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             let (shown, file) = (folder.display(), target.display());
@@ -94,12 +94,12 @@ fn own(folder: &Path, target: &Path) -> Result<(), String> {
     }
 }
 
-/// Why `target` cannot be written when the folder it is in is not there.
+/// Formats the error message when `target`'s parent directory does not exist.
 pub fn no_folder(target: &Path) -> String {
     format!("{} cannot be written: directory {} does not exist. Create it or pass --out pointing to an existing directory.", target.display(), parent(target).display())
 }
 
-/// Remove `path`, a folder or a file, if it is there.
+/// Removes `path` (whether directory, file, or symlink), ignoring `NotFound`.
 fn remove(path: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
@@ -109,7 +109,7 @@ fn remove(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Whether a press is under way in `folder` now: one holds its journal locked.
+/// Returns whether a press currently holds an exclusive lock on `folder`'s journal.
 pub fn under_way(folder: &Path) -> bool {
     let Ok(file) = File::open(folder.join(JOURNAL)) else {
         return false;
@@ -120,22 +120,23 @@ pub fn under_way(folder: &Path) -> bool {
     )
 }
 
-/// The folder a press is staged in, locked through its journal; removed when dropped unless `keep`.
-// The journal is read and written through the descriptor locked, shared, and no other opened while
-// it is held: where flock is POSIX locks (Linux NFS), closing any descriptor of it lets the lock go.
+/// Exclusive lock on a press's staging directory via its journal file; removes the directory on
+/// drop unless `keep` is set.
+// All reads and writes share this single locked descriptor so closing another fd cannot release
+// POSIX fcntl locks on filesystems like Linux NFS.
 pub struct Staged {
-    /// The folder.
+    /// Staging directory path.
     pub folder: PathBuf,
     journal: Arc<File>,
-    /// Whether the folder stays when the press ends, for the next press to pick up.
+    /// When true, preserves the staging directory on drop so a later press can resume from it.
     pub keep: Cell<bool>,
-    // Written after `journal`, so dropped after it: fields go in the order written.
+    // Declared after `journal` so Rust drops it after closing the journal file handle.
     emptied: Emptied,
 }
 
-/// A folder to remove, if nothing is in it, when this is dropped.
-// NFS and AFS keep a file removed while it is open, under another name, until it is closed: the
-// folder of a journal removed while held locked is empty, and goes, only once the journal is closed.
+/// Removes an empty staging directory on drop, after the journal file handle has been closed.
+// On NFS/AFS, unlinking an open file creates a silly-renamed placeholder until close, so the
+// staging directory only becomes empty and removable once `journal` is closed.
 struct Emptied(Option<PathBuf>);
 
 impl Drop for Emptied {
@@ -146,7 +147,7 @@ impl Drop for Emptied {
     }
 }
 
-/// Why `target` could not be staged in `folder`, and what to do: a full disk wants space, not rights.
+/// Formats a staging failure for `target` in `folder`, tailoring advice for full-disk errors.
 fn unstaged(target: &Path, folder: &Path, e: &std::io::Error) -> String {
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};
     let (target, folder) = (target.display(), folder.display());
@@ -159,15 +160,14 @@ fn unstaged(target: &Path, folder: &Path, e: &std::io::Error) -> String {
 }
 
 impl Staged {
-    /// The folder `target` is staged in, made when missing and locked, or why another press has it.
+    /// Creates (if needed) and exclusively locks the staging directory for `target`.
     pub fn lock(target: &Path) -> Result<Staged, String> {
         let folder = folder(target);
         let failed = |e: std::io::Error| unstaged(target, &folder, &e);
-        // A lock held for a moment is rvr status asking, or a press ending (its folder going, so
-        // the journal locked may no longer be the one there): asked again.
+        // Retry briefly in case `rvr status` holds a transient shared lock or a finishing press is
+        // removing the staging directory concurrently.
         for _ in 0..5 {
-            // Only the staging folder is made: a target in a folder that is not there is a mistake.
-            // No wider open than the file there, as what it holds may be a copy of it.
+            // Create only `<target>.partial`, never missing parent directories; restrict permissions to match `target`.
             match private_folder(&folder, target) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Err(no_folder(target))
@@ -184,14 +184,14 @@ impl Staged {
             let mut options = File::options();
             let journal = options.read(true).write(true).create(true).truncate(false);
             let journal = match journal.open(&at) {
-                // The folder went as it was opened (a press ending): asked again.
+                // Retry if a finishing press deleted the directory right before open.
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 opened => opened.map_err(failed)?,
             };
-            // A filesystem that has no locks is pressed on without one.
+            // Proceed without locking if the filesystem does not support file locks.
             let locked = !matches!(journal.try_lock(), Err(std::fs::TryLockError::WouldBlock));
             if locked && still_there(&journal, &at) {
-                // A press that ends before it is staged leaves a journal it found, and no folder it made.
+                // Preserve an existing non-empty journal if we exit before staging; clean up empty folders we just created.
                 let keep = journal.metadata().map_err(failed)?.len() > 0;
                 return Ok(Staged {
                     folder,
@@ -210,7 +210,7 @@ impl Staged {
     }
 }
 
-/// Whether `file` is the file at `path` still (not one removed while it was opened, nor a link put in its place).
+/// Returns whether the open `file` descriptor still refers to the same inode currently at `path`.
 fn still_there(file: &File, path: &Path) -> bool {
     #[cfg(unix)]
     {
@@ -229,24 +229,24 @@ fn still_there(file: &File, path: &Path) -> bool {
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        // Under the lock still. A folder that did not go (see `Emptied`) is tried again once the
-        // journal is closed: every `Journal` of it is dropped before it, so this closes it.
+        // Still holding the lock here. If removal fails (e.g. NFS open-file placeholder), `emptied`
+        // retries `remove_dir` right after `journal` is closed (all `Journal` clones drop first).
         if !self.keep.get() && remove(&self.folder).is_err() {
             self.emptied.0 = Some(self.folder.clone());
         }
     }
 }
 
-/// What an earlier press of this one finished, ready to go on with.
+/// Resumable state recovered from a previous interrupted press.
 pub struct Picked {
     done: Done,
-    /// What each input finished gave, by its place in the press.
+    /// Completed input summaries indexed by input position.
     pub taken: BTreeMap<usize, Taken>,
     spool: Spool,
 }
 
-/// What an earlier press of this one (`press`) left in `staged`, or `None`, saying why it starts
-/// over; a build that `carries` no press picks up nothing.
+/// Attempts to resume an interrupted matching press from `staged`, printing a message and
+/// returning `None` if starting over (or if `carries` is false).
 pub fn pick_up(staged: &Staged, press: &Value, carries: bool) -> Option<Picked> {
     let folder = &staged.folder;
     let over = |why: &str| {
@@ -290,7 +290,7 @@ pub fn pick_up(staged: &Staged, press: &Value, carries: bool) -> Option<Picked> 
     }
 }
 
-/// The spool and journal of a press (`press`) of `target` staged in `staged`: `picked`'s, or new ones.
+/// Initializes (or resumes from `picked`) the spool and journal inside `staged` for `target`.
 pub fn stage(
     target: &Path,
     staged: &Staged,
@@ -311,7 +311,7 @@ pub fn stage(
     };
     let unwritten = |e: std::io::Error| failed(e.into());
     let file = staged.journal.clone();
-    // Everything but the journal, held locked, and a spool picked up goes.
+    // Remove everything in the staging directory except the locked journal (and resumed spool).
     let clear = |keep: &[&str]| -> Result<(), String> {
         for entry in std::fs::read_dir(folder).map_err(unwritten)? {
             let path = entry.map_err(unwritten)?.path();
@@ -339,8 +339,7 @@ pub fn stage(
         );
         return Ok((spool, journal));
     }
-    // An old journal is emptied on disk before its spool goes, so its checkpoints never come back
-    // beside another press's values.
+    // Truncate and sync the old journal before removing the old spool so stale checkpoints cannot match new data.
     if staged.keep.get() {
         file.set_len(0)
             .and_then(|()| file.sync_data())
@@ -353,29 +352,30 @@ pub fn stage(
     Ok((spool, journal))
 }
 
-/// What an earlier press of the same study finished.
+/// Checkpointed progress recovered from an earlier press of the same study.
 pub struct Done {
-    /// Each input finished, by its place in the press: its journal line.
+    /// Completed input records covered by checkpoints, keyed by input index.
     pub inputs: BTreeMap<usize, Value>,
-    /// When its journal was last written, UTC.
+    /// Last modification timestamp of the journal file in UTC.
     pub when: String,
-    /// How many inputs the journal names as finished, a checkpoint covering them or not.
+    /// Total number of input lines present in the journal (with or without a trailing checkpoint).
     pub named: usize,
-    /// Where its last checkpoint line ends: what follows is not trusted, and is cut off.
+    /// Byte offset immediately after the last checkpoint line; trailing bytes are truncated on resume.
     end: u64,
 }
 
-/// What a press finds in its folder.
+/// Result of comparing an existing staging journal against the current press identity.
 pub enum Found {
-    /// No journal, or none that can be read.
+    /// No readable journal exists.
     Nothing,
-    /// The journal of this press.
+    /// Journal matches the current press.
     Same(Done),
-    /// Another press's, and how it differs.
+    /// Journal belongs to a different press, with a human-readable explanation of what differs.
     Other(String),
 }
 
-/// The journal's whole lines, each with where it ends, and when it was written; a line cut short is left out.
+/// Parses complete newline-terminated JSON lines from `file`, returning `(value, end_offset)` pairs
+/// and the file's UTC modification time, stopping at any truncated trailing line.
 fn lines(mut file: &File) -> Option<(Vec<(Value, u64)>, String)> {
     let mut bytes = Vec::new();
     file.seek(SeekFrom::Start(0))
@@ -398,7 +398,7 @@ fn lines(mut file: &File) -> Option<(Vec<(Value, u64)>, String)> {
     Some((lines, when))
 }
 
-/// The inputs the checkpoints among `lines` cover (the lines after the first, which ends at `end`).
+/// Collects all input lines confirmed by a subsequent `checkpoint` marker (after the header ending at `end`).
 fn covered(lines: impl Iterator<Item = (Value, u64)>, when: String, mut end: u64) -> Done {
     let (mut inputs, mut held, mut named) = (BTreeMap::new(), Vec::new(), 0);
     for (line, at) in lines {
@@ -418,12 +418,12 @@ fn covered(lines: impl Iterator<Item = (Value, u64)>, when: String, mut end: u64
     }
 }
 
-/// The journal in `folder`, read against `press` (this press's first line).
+/// Reads the journal in `folder` and compares its press header against `press`.
 pub fn read(folder: &Path, press: &Value) -> Found {
     found(unfinished(folder), press)
 }
 
-/// An unfinished press, read against `press` (this press's first line).
+/// Compares a parsed unfinished journal against `press`.
 fn found(unfinished: Option<(Value, Done)>, press: &Value) -> Found {
     match unfinished {
         None => Found::Nothing,
@@ -432,14 +432,13 @@ fn found(unfinished: Option<(Value, Done)>, press: &Value) -> Found {
     }
 }
 
-/// An unfinished press in `folder`, whatever press it is: its first line, and what its checkpoints cover.
+/// Reads any unfinished journal in `folder`, returning its press header and checkpointed state.
 pub fn unfinished(folder: &Path) -> Option<(Value, Done)> {
     unfinished_in(&File::open(folder.join(JOURNAL)).ok()?)
 }
 
-/// Why the press whose journal is read through `file` left its folder for nothing, if it did: it
-/// was stopped once its file was in place (its last line names the file now at `target`), or it
-/// would make what is there (`current`, the Plan of a file current), however far it got.
+/// Checks whether the journal in `file` is obsolete because its output was already renamed into
+/// `target` or because `target` is already up to date with the same press plan (`current`).
 fn left_in(file: &File, target: &Path, current: Option<&Value>) -> Option<String> {
     let shown = target.display();
     let placed = last_line(file).and_then(|line| line.get("placed").cloned());
@@ -455,12 +454,12 @@ fn left_in(file: &File, target: &Path, current: Option<&Value>) -> Option<String
     makes.then(|| format!("the press stopped there would make {shown} as it is"))
 }
 
-/// `left_in`, the journal in `folder` opened to be read.
+/// Opens the journal in `folder` and checks whether it is obsolete via [`left_in`].
 pub fn left(folder: &Path, target: &Path, current: Option<&Value>) -> Option<String> {
     left_in(&File::open(folder.join(JOURNAL)).ok()?, target, current)
 }
 
-/// The last whole line of the journal read through `file`, if it is short (as a `placed` note is).
+/// Parses the final complete JSON line from the last 4 KiB of `file` (used for short `placed` notes).
 fn last_line(mut file: &File) -> Option<Value> {
     let len = file.metadata().ok()?.len();
     let mut tail = Vec::new();
@@ -471,7 +470,7 @@ fn last_line(mut file: &File) -> Option<Value> {
     serde_json::from_slice(line).ok()
 }
 
-/// The device, inode, size and modification time of the file at `path`, which a move keeps.
+/// Returns `[dev, ino, size, mtime, mtime_nsec]` for `path` on Unix to identify a file across renames.
 fn identity(path: &Path) -> Option<Value> {
     #[cfg(unix)]
     {
@@ -487,10 +486,10 @@ fn identity(path: &Path) -> Option<Value> {
     }
 }
 
-/// Remove the staging folder of `target` a press left for nothing, saying so (SPEC §7.5.7).
+/// Removes an obsolete staging directory for `target` and prints why it was removed (SPEC §7.5.7).
 pub fn tidy(target: &Path, current: Option<&Value>) {
     let folder = folder(target);
-    // Any other stays as it is, one with no journal untouched.
+    // Leave directories without a journal or owned by an active press untouched.
     if !folder.join(JOURNAL).is_file() || under_way(&folder) {
         return;
     }
@@ -505,7 +504,7 @@ pub fn tidy(target: &Path, current: Option<&Value>) {
     }
 }
 
-/// `unfinished`, its journal read through `file`.
+/// Parses the press header and checkpointed inputs from an open journal `file`.
 fn unfinished_in(file: &File) -> Option<(Value, Done)> {
     let (lines, when) = lines(file)?;
     let mut lines = lines.into_iter();
@@ -514,7 +513,7 @@ fn unfinished_in(file: &File) -> Option<(Value, Done)> {
     Some((press, covered(lines, when, end)))
 }
 
-/// What differs between two presses' first lines, in words.
+/// Describes which fields differ between two press headers.
 fn differs(was: &Value, now: &Value) -> String {
     let said = [
         ("recipe", "recipe.toml changed"),
@@ -533,13 +532,14 @@ fn differs(was: &Value, now: &Value) -> String {
         .filter(|(key, _)| was.get(key) != now.get(key))
         .map(|(_, said)| *said)
         .collect();
-    match changed.is_empty() {
-        true => "it is another press's".into(),
-        false => changed.join(", and "),
+    if changed.is_empty() {
+        "it is another press's".into()
+    } else {
+        changed.join(", and ")
     }
 }
 
-/// The journal line of input `input`, finished as `taken` says, its values in the spool as `held`.
+/// Builds a JSON journal record for completed `input` with its `taken` summary and spool `held` metadata.
 pub fn line(input: usize, taken: &Taken, held: Value) -> Value {
     json!({
         "input": input,
@@ -552,7 +552,7 @@ pub fn line(input: usize, taken: &Taken, held: Value) -> Value {
     })
 }
 
-/// What a journal line says an input gave, or `None` when it is not a line `line` wrote.
+/// Decodes a `Taken` summary from a journal input line, or `None` if malformed.
 pub fn taken(line: &Value) -> Option<Taken> {
     let numbers = line["cutflow"].as_array()?.iter().map(Value::as_u64);
     Some(Taken {
@@ -564,28 +564,28 @@ pub fn taken(line: &Value) -> Option<Taken> {
     })
 }
 
-/// The journal of a press under way, written at each checkpoint.
+/// Append-only journal for an active press, flushed atomically at each checkpoint.
 pub struct Journal {
     waiting: Mutex<Waiting>,
-    /// The journal's file, held by one checkpoint at a time.
+    /// Open journal file, serialized across checkpoints.
     file: Mutex<Arc<File>>,
     path: PathBuf,
 }
 
-/// The lines of the inputs finished since the last checkpoint, and how many inputs it holds in all.
+/// Pending input lines queued since the last checkpoint, plus total finished count.
 struct Waiting {
     lines: Vec<String>,
     finished: usize,
 }
 
-/// Cut `file` off at `end`, to be written on from there.
+/// Truncates `file` to `end` and seeks to that offset for subsequent appends.
 fn cut(mut file: &File, end: u64) -> std::io::Result<()> {
     file.set_len(end)?;
     file.seek(SeekFrom::Start(end)).map(drop)
 }
 
 impl Journal {
-    /// The journal in `file` (at `path`): a new one whose first line is `press`, or `done`'s, written on.
+    /// Opens a fresh journal with header `press`, or truncates and resumes an existing one from `done`.
     fn on(
         mut file: Arc<File>,
         path: PathBuf,
@@ -608,18 +608,17 @@ impl Journal {
         })
     }
 
-    /// An input finished, as `line` says: made durable by the next checkpoint.
+    /// Queues a completed input line to be written on the next checkpoint.
     pub fn finished(&self, line: &Value) {
         let mut waiting = lock(&self.waiting);
         waiting.lines.push(line.to_string());
         waiting.finished += 1;
     }
 
-    /// Make every input finished so far durable: how many there are.
+    /// Syncs the spool and appends all queued input lines plus a checkpoint marker, returning total finished inputs.
     pub fn checkpoint(&self, spool: &Spool) -> Result<usize, String> {
         let mut file = lock(&self.file);
-        // The lines taken are of inputs whose values are in the spool already, so they are covered
-        // by its sync; inputs finishing meanwhile wait for the next checkpoint.
+        // Only drain lines whose spool writes are already complete; concurrent completions wait for the next checkpoint.
         let (lines, finished) = {
             let mut waiting = lock(&self.waiting);
             (std::mem::take(&mut waiting.lines), waiting.finished)
@@ -646,7 +645,7 @@ impl Journal {
             Ok(()) => Ok(finished),
             Err(e) => {
                 let why = rowver::plain_io(&self.path, &e);
-                // Left as the last checkpoint left it, its lines wait for the next.
+                // Rewind the file to the previous checkpoint and re-queue the unwritten lines.
                 if let Ok(start) = start {
                     let _ = cut(&file, start);
                 }
@@ -656,22 +655,22 @@ impl Journal {
         }
     }
 
-    /// Note that `staged` is about to be moved into place (not made durable): where the note begins.
+    /// Appends a non-synced `placed` identity marker before renaming `staged` into place, returning its start offset.
     pub fn placing(&self, staged: &Path) -> Option<u64> {
         let it = identity(staged)?;
         let mut file = lock(&self.file);
         let at = file.stream_position().ok()?;
-        // Begun, it is taken back if the move fails, written whole or not.
+        // If the rename fails, `unplaced` truncates back to `at` even if the write was partial.
         let _ = writeln!(file, "{}", json!({ "placed": it }));
         Some(at)
     }
 
-    /// Take back the note `placing` began `at`, the move not made (its inode may be another file's).
+    /// Truncates back a `placed` marker written at `at` after a failed rename (so its inode cannot match a later file).
     pub fn unplaced(&self, at: u64) {
         let _ = cut(&lock(&self.file), at);
     }
 
-    /// A checkpoint `every` until `ended` closes; one that fails is tried again at the next.
+    /// Runs periodic checkpoints every `every` until `ended` disconnects, retrying failed checkpoints on the next tick.
     pub fn keep_up(&self, spool: &Spool, every: Duration, ended: Receiver<()>) {
         while let Err(RecvTimeoutError::Timeout) = ended.recv_timeout(every) {
             let _ = self.checkpoint(spool);
@@ -717,11 +716,11 @@ mod tests {
         let folder = staged.folder.clone();
         drop(staged);
         assert!(!folder.exists());
-        // What NFS and AFS leave of a press that ended: the folder, with nothing in it.
+        // Simulate an empty leftover directory after NFS/AFS releases an unlinked open file.
         std::fs::create_dir(&folder).unwrap();
         drop(Emptied(None));
         assert!(folder.is_dir());
-        // Another press's by then, its journal in it: left.
+        // If another press has already created a journal inside, do not remove the directory.
         std::fs::write(folder.join(JOURNAL), b"").unwrap();
         drop(Emptied(Some(folder.clone())));
         assert!(folder.join(JOURNAL).is_file());
@@ -745,7 +744,7 @@ mod tests {
         journal.placing(&file);
         staged.keep.set(true);
         drop((journal, spool, staged));
-        // Stopped before the move: not left, and tidied away by nothing.
+        // Stopped before rename: not yet obsolete, so `tidy` must leave it alone.
         assert!(left(&folder(&target), &target, None).is_none());
         tidy(&target, None);
         assert!(folder(&target).is_dir());
@@ -753,7 +752,7 @@ mod tests {
         assert!(left(&folder(&target), &target, None).is_some());
         tidy(&target, None);
         assert!(!folder(&target).exists());
-        // A move that failed takes its note back: the file it named may be another's by then.
+        // Roll back the `placed` marker if the rename fails so its inode cannot match a later file.
         std::fs::remove_file(&target).unwrap();
         let staged = Staged::lock(&target).unwrap();
         let (spool, journal) = stage(&target, &staged, &json!({"inputs": 1}), None).unwrap();
@@ -779,15 +778,16 @@ mod tests {
         std::fs::write(dir.join("elsewhere/kept.txt"), b"kept").unwrap();
         let target = dir.join("study.rvr");
         std::fs::write(&target, b"").unwrap();
-        // A link to a folder, a link to nothing, and a file are refused, and what they lead to is kept.
+        // Refuse symlinks (to a directory or dangling) and regular files without touching their targets.
         for (link, to) in [
             (true, dir.join("elsewhere")),
             (true, dir.join("nowhere")),
             (false, PathBuf::new()),
         ] {
-            match link {
-                true => std::os::unix::fs::symlink(&to, folder(&target)).unwrap(),
-                false => std::fs::write(folder(&target), b"").unwrap(),
+            if link {
+                std::os::unix::fs::symlink(&to, folder(&target)).unwrap();
+            } else {
+                std::fs::write(folder(&target), b"").unwrap();
             }
             assert!(
                 Staged::lock(&target)
@@ -800,7 +800,7 @@ mod tests {
             std::fs::read(dir.join("elsewhere/kept.txt")).unwrap(),
             b"kept"
         );
-        // A folder there is narrowed to the file's mode when locked.
+        // Existing staging directory permissions are narrowed to match `target` on lock.
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::create_dir(folder(&target)).unwrap();
         std::fs::set_permissions(folder(&target), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -814,7 +814,7 @@ mod tests {
             0o700
         );
         drop(staged);
-        // Written by its owner alone, even for a file others may write.
+        // Group/other write bits are always stripped even if `target` is group-writable.
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o664)).unwrap();
         std::fs::create_dir(folder(&target)).unwrap();
         std::fs::set_permissions(folder(&target), std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -828,7 +828,7 @@ mod tests {
             0o755
         );
         drop(staged);
-        // A link in the journal's place is refused, and what it leads to is kept.
+        // Refuse a symlink in the journal file's place without touching its target.
         std::fs::create_dir(folder(&target)).unwrap();
         std::os::unix::fs::symlink(
             dir.join("elsewhere/kept.txt"),
@@ -863,13 +863,13 @@ mod tests {
         journal.finished(&line(2, &taken(4), json!([])));
         assert_eq!(journal.checkpoint(&spool), Ok(1));
         journal.finished(&line(0, &taken(5), json!([])));
-        // A press under way holds its folder: another is refused, and status sees it.
+        // Active press holds the lock: concurrent lock fails and `under_way` returns true.
         assert!(Staged::lock(&target).is_err_and(|why| why.contains("is under way")));
         assert!(under_way(&staged.folder));
         staged.keep.set(true);
         drop((journal, spool, staged));
         assert!(!under_way(&folder(&target)));
-        // A line cut short by a crash.
+        // Simulate a line truncated by a crash.
         let path = folder(&target).join(JOURNAL);
         write!(
             File::options().append(true).open(&path).unwrap(),
@@ -886,9 +886,8 @@ mod tests {
             panic!("another press")
         };
         assert_eq!(why, "recipe.toml changed");
-        // Written on from its checkpoint, what followed it is gone; a line waits for a checkpoint
-        // no longer than `every`, with no input finishing after it.
-        // Picked up, what else the folder holds goes, a link with what it leads to kept.
+        // Resuming truncates past the last checkpoint, clears stale files (preserving symlink
+        // targets), and checkpoints new completions within `every`.
         std::fs::write(dir.join("kept.txt"), b"kept").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("kept.txt"), folder(&target).join("pressed.rvr"))
@@ -914,7 +913,7 @@ mod tests {
                 .map(|(press, done)| (press["inputs"].clone(), done.inputs.len())),
             Some((3.into(), 2))
         );
-        // Dropped unkept, the folder goes.
+        // Dropping with `keep == false` removes the staging directory.
         drop((journal, spool, staged));
         assert!(!folder(&target).exists());
         std::fs::remove_dir_all(&dir).unwrap();

@@ -1,6 +1,6 @@
-//! The last of a press: every file read, the rows joined in the lock's order, the file's header
-//! made, its columns packed from the spool (or copied from the earlier file), its derived columns
-//! worked out, signed, and put in place whole (docs/SPEC.md §7.5.1, §7.7.3, §7.8).
+//! Final assembly stage of a press: joins per-file outputs in `samples.lock` order, packs stored
+//! columns from the spool (or copies reused columns), evaluates derived columns, signs the header,
+//! and installs the finished `.rvr` file atomically (docs/SPEC.md §7.5.1, §7.7.3, §7.8).
 
 use crate::plan::{Base, Plan};
 use crate::samples::some;
@@ -13,32 +13,32 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::path::Path;
 
-/// What the core hands over once every file is read.
+/// Completed input data and writer hooks handed from `crate::core` to final assembly.
 pub(crate) struct Done<'a> {
-    /// What each file of the Plan's `work` gave, in order.
+    /// Per-input summaries matching `plan.work` order.
     pub taken: Vec<Taken>,
-    /// Where their kept values are.
+    /// On-disk spool containing buffered kept column chunks.
     pub spool: &'a write::Spool,
-    /// When the press began.
+    /// Press start timestamp for elapsed-time reporting.
     pub started: std::time::Instant,
-    /// Whether the file is made durable before it is put in place.
+    /// When true, fsync the finished file before renaming it into place.
     pub worth: bool,
-    /// What a failure that keeps what was read says.
+    /// Wraps post-read write errors with resume instructions preserving the staging folder.
     pub stuck: &'a dyn Fn(String) -> String,
-    /// The press's journal, told when its file is about to be put in place.
+    /// Active press journal, notified immediately before atomic rename into place.
     pub journal: &'a crate::journal::Journal,
 }
 
-/// What a press counts over every file.
+/// Aggregate entry, hole, and cutflow counts across all inputs in a press.
 struct Tally {
     read: u64,
-    /// Every hole, with its sample.
+    /// Recorded holes paired with their owning sample name.
     holes: Vec<(String, Value)>,
     cutflow: Vec<u64>,
 }
 
-/// How many events one sample kept, its file records, and the entries chosen in its holes; its
-/// files added to `listed`, the `data.files` records.
+/// Aggregates row counts, `made.files` records, and missing entries for one sample while appending
+/// its `data.files` entries to `listed`.
 fn joined(
     sample: &Sample,
     plan: &Plan,
@@ -65,20 +65,20 @@ fn joined(
     Ok((rows, records, missing))
 }
 
-/// Every sample joined.
+/// Aggregated sample metadata, file tables, and tallies ready for header construction.
 struct Joined {
-    /// Each sample, with its rows.
+    /// Sample row counts for `data.samples`.
     samples: Vec<write::Sample>,
-    /// The `data.files` records, in order.
+    /// Ordered file row counts for `data.files`.
     listed: Vec<Value>,
-    /// The `made.files` records, by sample.
+    /// Per-sample provenance map for `made.files`.
     files: Map<String, Value>,
     tally: Tally,
-    /// The entries chosen that each sample misses.
+    /// Missing chosen entries per sample (in lock order).
     missing: Vec<u64>,
 }
 
-/// The study's samples, and the records and the tally of their files, from what each file gave.
+/// Joins all per-input `Taken` results into sample-level summaries, totals, and tallies.
 fn samples(plan: &Plan, taken: Vec<Taken>) -> Result<Joined, String> {
     let mut tally = Tally {
         read: 0,
@@ -99,14 +99,14 @@ fn samples(plan: &Plan, taken: Vec<Taken>) -> Result<Joined, String> {
         let mut metadata = sample.metadata.clone();
         metadata.insert("events_read".into(), (sample.events_read - lacks).into());
         metadata.insert("events_total".into(), sample.events_total.into());
-        // A sample's totals are its files' totals summed, in their order, from 0.
+        // Sum each sample's `[totals]` in file order starting from 0.0.
         for total in &plan.recipe.totals {
             let sum = records
                 .values()
                 .filter_map(|record| record["totals"][&total.name].as_f64())
                 .fold(0.0, |sum, more| sum + more);
             if !sum.is_finite() {
-                // Pressed again, it would stop here again: the recipe is mended, and the press starts over.
+                // Non-finite sample sum requires editing the recipe before re-pressing.
                 return Err(format!("[totals] {}: its sum over sample {} is not a finite number, as its files' totals add up past what a double holds: mend [totals] {} so that its events give smaller values, then press again, which starts over", total.name, sample.name, total.name));
             }
             metadata.insert(total.name.clone(), sum.into());
@@ -117,7 +117,7 @@ fn samples(plan: &Plan, taken: Vec<Taken>) -> Result<Joined, String> {
             json!({"events": plan.asked[index].record(), "files": records, "metadata": metadata}),
         );
     }
-    // What each sample misses is said only in a file with holes, and then on every sample.
+    // Emit `events_missing` on every sample iff the file has at least one hole.
     if !tally.holes.is_empty() {
         for (sample, lacks) in plan.lock.samples.iter().zip(&missing) {
             files[&sample.name]["metadata"]["events_missing"] = (*lacks).into();
@@ -132,48 +132,51 @@ fn samples(plan: &Plan, taken: Vec<Taken>) -> Result<Joined, String> {
     })
 }
 
-/// Each stored column, copied from the earlier file or packed from the spool, of the Plan's kind
-/// when no file kept an event of it.
+/// Builds the ordered column `Source` list: copied from the earlier file when reused, otherwise
+/// taken from the spool (or an empty typed column if zero rows were kept).
 fn columns<'a>(
     plan: &'a Plan,
     spool: &'a write::Spool,
 ) -> Result<Vec<(String, write::Source<'a>)>, rowver::Error> {
-    // The columns read are in the spool in their order.
-    let mut read = 0..;
-    let sources = plan.recipe.columns.iter().zip(&plan.kinds).enumerate();
-    sources
-        .map(|(index, ((name, _), (kind, listed)))| {
-            let source = match &plan.from {
-                Base::Columns(earlier) if earlier.reused[index] => {
-                    write::Source::Copied(earlier.file(), name.clone())
-                }
-                _ => spool
-                    .take(read.next().unwrap_or_default())?
-                    .map_or_else(|| none(*kind, *listed), write::Source::Spooled),
-            };
-            Ok((name.clone(), source))
-        })
-        .collect()
+    // Non-reused columns appear in the spool in recipe order.
+    let mut spooled_index = 0;
+    let mut out = Vec::with_capacity(plan.recipe.columns.len());
+    for (index, ((name, _), (kind, listed))) in
+        plan.recipe.columns.iter().zip(&plan.kinds).enumerate()
+    {
+        let source = match &plan.from {
+            Base::Columns(earlier) if earlier.reused[index] => {
+                write::Source::Copied(earlier.file(), name.clone())
+            }
+            _ => {
+                let piece = spool.take(spooled_index)?;
+                spooled_index += 1;
+                piece.map_or_else(|| none(*kind, *listed), write::Source::Spooled)
+            }
+        };
+        out.push((name.clone(), source));
+    }
+    Ok(out)
 }
 
-/// A column of no rows, of this kind, `listed` when each event has a list of them.
+/// Builds an empty `write::Source` of type `kind` (flat or jagged according to `listed`).
 fn none(kind: rvr_recipe::Kind, listed: bool) -> write::Source<'static> {
     let content = NumericBuffer {
         kind: kind.name().into(),
         count: 0,
         bytes: Vec::new(),
     };
-    write::Source::Values(match listed {
-        true => write::Values::Jagged {
+    write::Source::Values(if listed {
+        write::Values::Jagged {
             counts: Vec::new(),
             content,
-        },
-        false => write::Values::Flat(content),
+        }
+    } else {
+        write::Values::Flat(content)
     })
 }
 
-/// What failed writing the file at `path`, or the file the failure names, without what to do:
-/// a press says that (`Done::stuck`).
+/// Formats a write error for `path` without recovery instructions (which `Done::stuck` appends).
 fn what(path: &Path, error: rowver::Error) -> String {
     match error {
         e @ (rowver::Error::Io(_) | rowver::Error::File(..)) => rowver::plain_what(path, &e),
@@ -181,14 +184,14 @@ fn what(path: &Path, error: rowver::Error) -> String {
     }
 }
 
-/// Where a press writes its arrays: a new file, or the file it builds on, in place (SPEC §8.12).
+/// Destination handle for written arrays: either a newly streamed file or an in-place edit (SPEC §8.12).
 enum Target<'p> {
     New(write::Laid),
     InPlace(Box<rowver::change::Change<'p>>),
 }
 
 impl Target<'_> {
-    /// The records of `derived` under `header`, worked out from the arrays written.
+    /// Evaluates derived column metadata against the arrays written to this target.
     fn derived(&self, header: &Value, derived: &[(String, String)]) -> Result<Vec<Value>, String> {
         match self {
             Target::New(laid) => laid.derived(header, derived),
@@ -198,8 +201,7 @@ impl Target<'_> {
     }
 }
 
-/// The data section of a press that only adds columns to the file `change` changes, their arrays
-/// written after the file's own (SPEC §8.2, §8.12): its records in the recipe's order.
+/// Appends newly computed columns in place via `change`, returning the updated and sealed `data` section (SPEC §8.2, §8.12).
 fn added(
     plan: &Plan,
     spool: &write::Spool,
@@ -223,8 +225,7 @@ fn added(
     Ok(data)
 }
 
-/// The entries read, or, in a debug build as `RVR_OTHER_ROWS` asks, none: so that a test sees what
-/// rows unlike the file's do.
+/// Debug-only fault-injection hook: replaces spooled entries with an empty array when `RVR_OTHER_ROWS` is set.
 fn unlike(entry: write::Source) -> write::Source {
     #[cfg(debug_assertions)]
     if std::env::var_os("RVR_OTHER_ROWS").is_some() {
@@ -233,8 +234,7 @@ fn unlike(entry: write::Source) -> write::Source {
     entry
 }
 
-/// The entries of each of the files `data` lists, in order, as the press building on `earlier` read
-/// them from it (each file's with its input, or left with `earlier` when it is read no more).
+/// Collects previously kept entry slices in `data.files` order for verifying in-place row alignment.
 fn kept_entries<'p>(
     plan: &'p Plan,
     earlier: &'p crate::reuse::Earlier,
@@ -260,7 +260,7 @@ fn kept_entries<'p>(
         .collect()
 }
 
-/// The entries the press read, which the spool holds after its columns; what fails is of `at`.
+/// Returns the spooled entry-index column (stored after the data columns in the spool), or empty if none.
 fn entry<'a>(plan: &Plan, done: &Done<'a>, at: &Path) -> Result<write::Source<'a>, String> {
     let spooled = done.spool.take(plan.reading.len());
     Ok(match spooled.map_err(|e| (done.stuck)(what(at, e)))? {
@@ -269,8 +269,7 @@ fn entry<'a>(plan: &Plan, done: &Done<'a>, at: &Path) -> Result<write::Source<'a
     })
 }
 
-/// Write the arrays of the file: its `data` section, and where they were written. `samples` and
-/// `listed` are the rows of each sample and of each file.
+/// Writes all column arrays (either streaming a new file to `staged` or appending in place), returning `data` and the `Target`.
 fn arrays<'p>(
     plan: &'p Plan,
     done: &Done,
@@ -290,7 +289,7 @@ fn arrays<'p>(
                 chunk_rows: plan.recipe.chunk_rows(),
             };
             let columns = columns(plan, done.spool).map_err(failed)?;
-            // One left by a crash, perhaps with the file's permissions (0444), is rvr's own, under the staging lock.
+            // Remove any leftover staged file from an earlier crash under the staging lock.
             let _ = std::fs::remove_file(staged);
             let (data, laid) =
                 write::stream(rows, columns, plan.workers, staged).map_err(failed)?;
@@ -298,14 +297,13 @@ fn arrays<'p>(
         }
     };
     let failed = |e| stuck(what(target, e));
-    // The file was locked before it was read, and is held still (SPEC §8.12).
+    // Target file lock was acquired before reading and remains held (SPEC §8.12).
     let locked = plan.locked.as_ref().ok_or_else(|| {
         stuck("a press in place holds no lock on its file (a bug in rvr: please report it)".into())
     })?;
-    // Begun from the header the plan read under the lock, not read again.
+    // Reuse the header already validated under lock when building the plan.
     let mut change = rowver::change::Change::of(locked, earlier.file()).map_err(failed)?;
-    // The rows read are the file's, in order, checked before anything is written: their
-    // entries against the file's, read and checked against its record as the plan was made.
+    // Verify newly computed rows match the existing file's sample and entry layout before modifying it.
     let data = &change.header()["data"];
     let read = kept_entries(plan, earlier, data);
     write::rows_agree(&samples, unlike(entry(plan, done, target)?), data, &read).map_err(|e| stuck(format!("{}: the rows read are not the file's rows: {e} (a bug in rvr; the file is as it was); please report it", target.display())))?;
@@ -313,8 +311,7 @@ fn arrays<'p>(
     Ok((data, Target::InPlace(Box::new(change))))
 }
 
-/// The file's `made` section, but for its checksum: what the press was given, and `files`, the
-/// records of what it read.
+/// Builds the `made` provenance header section (excluding `made.sha256`, computed after `sample_cols`).
 fn made(plan: &Plan, files: Map<String, Value>) -> Value {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -328,7 +325,7 @@ fn made(plan: &Plan, files: Map<String, Value>) -> Value {
         .iter()
         .map(|(n, _)| n.as_str())
         .collect();
-    // The keys are written in the order they are put in.
+    // Insert keys in canonical `.rvr` header order.
     let mut made = json!({ "study": plan.study });
     if let Some(title) = &plan.recipe.title {
         made["title"] = title.as_str().into();
@@ -343,16 +340,15 @@ fn made(plan: &Plan, files: Map<String, Value>) -> Value {
     made
 }
 
-/// Derived columns that could not be worked out: why, and those the file is written without.
+/// Details of derived columns omitted after a late evaluation failure so stored work is still saved.
 struct Underived {
     why: String,
     gone: Vec<String>,
 }
 
-/// Put the records of the recipe's derived columns in `header`, worked out once, from the arrays
-/// laid for the file. When one fails, the file is written without them, so that what was read is
-/// kept; a press that only adds columns (`adding`) keeps those the file held, of the same
-/// expressions.
+/// Evaluates `[derived]` columns and writes their metadata into `header`. If evaluation fails after
+/// reading inputs, omits the failing derived columns (preserving already-existing ones when `adding`)
+/// so the newly pressed stored columns are not lost.
 fn derive(
     plan: &Plan,
     into: &Target,
@@ -385,12 +381,11 @@ fn derive(
             None => gone.push(name.clone()),
         }
     }
-    // Adding, every derived column it held is the recipe's (SPEC §8.2): with none new, what
-    // failed is not one of them, and the press keeps what it read.
+    // When adding columns with no new derived columns, a failure here is unexpected — preserve staged work.
     if adding && gone.is_empty() {
         return Err(stuck(format!("{target} could not be written: {why}")));
     }
-    // Built on the file with nothing read, writing would keep nothing: it is left as it was.
+    // If no input files were read, leave the existing target file untouched rather than dropping derived columns.
     if !matches!(plan.from, Base::Nothing) && plan.reads().is_empty() {
         return Err(format!(
             "{why}. {target} is as it was: put right what is said above and press again."
@@ -401,7 +396,7 @@ fn derive(
     Ok(Some(Underived { why, gone }))
 }
 
-/// Seal the file `staged`, whose arrays are `laid`, with `header`, and put it at the target.
+/// Seals `header` onto `staged`, verifies no concurrent writer replaced `target`, and atomically renames it into place.
 fn put(
     plan: &Plan,
     done: &Done,
@@ -415,9 +410,7 @@ fn put(
             .map_err(|why| format!("{} could not be written: {why}", target.display()))?;
         write::write_laid(header, laid).map_err(|e| what(staged, e))
     };
-    // Not over a file another program moved there since the press locked the one it read,
-    // nor, where it holds no lock, over anything the path leads to, or anything else another
-    // program put there since the press began (SPEC §8.12).
+    // Refuse to overwrite a file created or swapped at `target` by another process since the press began (SPEC §8.12).
     let placed_at = std::cell::Cell::new(None);
     let ready = || {
         match &plan.locked {
@@ -428,8 +421,7 @@ fn put(
         placed_at.set(done.journal.placing(staged));
         Ok(())
     };
-    // A press of more than a few seconds is on disk before what would carry it on goes. A file it
-    // replaces may have taken hours to press: the new one is on disk before it goes.
+    // Sync before renaming whenever replacing an existing file or after a long press worth preserving.
     let sync = done.worth || plan.locked.is_some();
     let put = crate::files::in_place(staged, target, sync, write, ready, |at, e| {
         what(at, e.into())
@@ -444,7 +436,7 @@ fn put(
     Ok(())
 }
 
-/// Write the file the Plan presses, from what every file gave: the number of holes it has.
+/// Assembles, seals, signs, and writes the final `.rvr` file, returning the number of holes recorded.
 pub(crate) fn write(plan: &Plan, mut done: Done) -> Result<usize, String> {
     let (target, stuck, signer) = (&plan.target, done.stuck, plan.signer.as_ref());
     let staged = plan.staging.join("pressed.rvr");
@@ -467,10 +459,10 @@ pub(crate) fn write(plan: &Plan, mut done: Done) -> Result<usize, String> {
     if let Some(root) = header.as_object_mut() {
         root.extend(plan.tools.clone());
     }
-    // In place, whose signature it replaces is said, when it had one or has one now.
+    // Track signature transition text when modifying a file in place.
     let mut signed = None;
     match into {
-        // Made in the file itself, under its lock and journal: put back as it was if cut short (or its header refused).
+        // Commit in-place header update under lock and rollback journal.
         Target::InPlace(change) => {
             let was = change.header().get("signature");
             let was = was.map(|s| s["key"].as_str().unwrap_or_default().to_owned());
@@ -505,10 +497,9 @@ pub(crate) fn write(plan: &Plan, mut done: Done) -> Result<usize, String> {
     Ok(joined.tally.holes.len())
 }
 
-/// Say how many entries a press that wrote its file read, and how many each cut kept; nothing when
-/// it built on a file's columns, or read no sample.
+/// Prints the read-entry count and per-cut surviving counts (skipped for column-only reuse or zero new samples).
 fn cutflow(plan: &Plan, tally: &Tally, missing: &[u64]) {
-    // Building on a file of other samples, what was read is the new samples'.
+    // For incremental sample reuse, report totals over the newly pressed samples only.
     let added = match &plan.from {
         Base::Columns(_) => return,
         Base::Samples(fill) => fill.added.as_deref(),
@@ -533,16 +524,17 @@ fn cutflow(plan: &Plan, tally: &Tally, missing: &[u64]) {
         Some(added) => format!("{read} of the new {}", crate::core::named(added)),
         None => read,
     };
-    match plan.recipe.keep.is_empty() {
-        true => println!("Read {read}; with no cuts, every one is kept."),
-        false => println!("Read {read}; kept after each cut:"),
+    if plan.recipe.keep.is_empty() {
+        println!("Read {read}; with no cuts, every one is kept.");
+    } else {
+        println!("Read {read}; kept after each cut:");
     }
     for (cut, kept) in plan.recipe.keep.iter().zip(&tally.cutflow) {
         println!("  {:30} {:>13}", cut.name, count(*kept));
     }
 }
 
-/// Say the file a press wrote, `in_place` or anew, and its holes, each with its sample.
+/// Prints the final summary line for the written `.rvr` file and lists any holes recorded.
 fn said(
     plan: &Plan,
     holes: &[(String, Value)],

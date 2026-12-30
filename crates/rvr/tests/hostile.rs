@@ -1,5 +1,5 @@
-//! Every command given a damaged file or a damaged study: refused in words that name it, with
-//! nothing written, changed or left behind.
+//! Hostile-input integration tests: verifies every CLI command cleanly rejects damaged `.rvr`
+//! files, broken `samples.lock` files, and cyclic recipes without modifying the working directory.
 
 mod common;
 
@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 const SAMPLES: &str = "[[sample]]\nname = \"flat\"\nfiles = \"uproot_flat.root\"\n";
 const RECIPE: &str = "format = \"rvr-recipe\"\nversion = 1\n\n[define]\n\n[keep]\n\n[columns]\nbranches = [\"nJet\"]\n\n[totals]\n\n[derived]\n";
 
-/// The conformance corpus's fixture: a valid file of two samples.
+/// Reads the valid two-sample fixture from the conformance corpus.
 fn whole() -> Vec<u8> {
     let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/conformance/rvr/valid");
     std::fs::read(corpus.join("fixture.rvr")).unwrap()
 }
 
-/// Every file of `dir`, by name, with its bytes (rvr's own configuration folder left out).
+/// Snapshots every regular file in `dir` and its raw bytes (excluding subdirectories).
 fn holding(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let entries = std::fs::read_dir(dir).unwrap().map(Result::unwrap);
     entries
@@ -25,7 +25,7 @@ fn holding(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         .collect()
 }
 
-/// Run rvr in `dir`: it must fail, say `names`, and leave the folder as it was.
+/// Runs `rvr` in `dir`, asserting a clean refusal (exit 1 or 2), output containing `names`, and no filesystem side effects.
 fn refused(dir: &Path, args: &[&str], names: &str) -> String {
     let before = holding(dir);
     let (code, said) = rvr(dir, args);
@@ -95,7 +95,7 @@ fn a_file_with_a_damaged_frame_is_refused_wherever_its_values_are_read() {
     let header: serde_json::Value = serde_json::from_slice(text).unwrap();
     let met = &header["data"]["cols"][1];
     assert_eq!(met["name"], "MET");
-    // A byte of its first frame, past the four of the frame's magic and those of its header.
+    // Flip a payload byte inside the first compressed frame (past its 4-byte magic and frame header).
     let frame = 8 + met["at"].as_u64().unwrap() as usize;
     bytes[frame + 8] ^= 0xff;
     let dir = Study::new("hostile-frame");
@@ -109,7 +109,7 @@ fn a_file_with_a_damaged_frame_is_refused_wherever_its_values_are_read() {
         let said = refused(&dir, args, "bad.rvr");
         assert!(said.contains("MET"), "rvr {args:?}: {said}");
     }
-    // Its header is whole, and is shown.
+    // Header-only inspection still succeeds because the JSON header is intact.
     assert_eq!(rvr(&dir, &["header", "bad.rvr"]).0, 0);
 }
 

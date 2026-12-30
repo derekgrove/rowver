@@ -1,5 +1,5 @@
-//! Pressing again on the file an earlier press wrote (SPEC §8): only the columns that changed, or
-//! only the samples added, are read; the rest is the file's. The result is what a full press writes.
+//! Incremental press reuse (SPEC §8): reuses unchanged columns or unchanged samples from an
+//! existing `.rvr` file while producing bit-identical output to a full press.
 
 use crate::fill::{unplanned, Plan};
 use crate::plan::Base;
@@ -10,19 +10,18 @@ use rvr_recipe::{uses, Cut, Expression, Recipe};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// What an earlier press gives a new one.
+/// Reusable columns and kept entry indices extracted from an earlier `.rvr` file.
 pub struct Earlier {
     file: Reader,
-    /// Per output column, in the recipe's order: whether it is copied from the earlier file.
+    /// Per stored column in recipe order: true if the column can be copied unchanged from `file`.
     pub reused: Vec<bool>,
-    /// The kept entries of each file read, by sample and the file's `at`.
+    /// Previously kept source entry indices, keyed by `(sample_name, file_at)`.
     pub kept: HashMap<(String, String), Vec<u64>>,
-    /// Whether the recipe only adds columns, stored or derived, so they go in place (SPEC §8.2, §8.12).
+    /// True if the recipe only appends new stored or derived columns, allowing an in-place edit (SPEC §8.2, §8.12).
     pub in_place: bool,
 }
 
-/// The names the recipe defines that `roots` reach, directly or through others: the ones a press
-/// evaluates.
+/// Returns all `[define]` names transitively referenced by `roots`.
 pub(crate) fn reached(recipe: &Recipe, roots: &[&Expression]) -> Vec<String> {
     let mut found = BTreeSet::new();
     let mut todo: Vec<&Expression> = roots.to_vec();
@@ -40,7 +39,7 @@ pub(crate) fn reached(recipe: &Recipe, roots: &[&Expression]) -> Vec<String> {
     found.into_iter().collect()
 }
 
-/// The recipe cut down to the names it defines that `roots` reach.
+/// Builds a minimal `Recipe` containing only the `[define]` entries reachable from `roots`.
 fn reaching(recipe: &Recipe, roots: &[&Expression]) -> Recipe {
     let defines = reached(recipe, roots).into_iter().map(|name| {
         let defined = recipe.defines[&name].clone();
@@ -52,7 +51,7 @@ fn reaching(recipe: &Recipe, roots: &[&Expression]) -> Recipe {
     }
 }
 
-/// The recipe cut down to reading `columns`: no cuts, and only the defined names they reach.
+/// Slices `recipe` down to only `columns` and their reachable `[define]` dependencies (without cuts).
 pub fn only(recipe: &Recipe, columns: &[&String]) -> Recipe {
     let picked: Vec<(String, Expression)> = recipe
         .columns
@@ -74,7 +73,7 @@ pub fn only(recipe: &Recipe, columns: &[&String]) -> Recipe {
     }
 }
 
-/// The recipe cut down to its cuts and what they reach.
+/// Slices `recipe` down to `[keep]` cuts and their reachable `[define]` dependencies.
 pub fn cuts(recipe: &Recipe) -> Recipe {
     let roots: Vec<&Expression> = recipe.keep.iter().flat_map(Cut::expressions).collect();
     Recipe {
@@ -83,7 +82,7 @@ pub fn cuts(recipe: &Recipe) -> Recipe {
     }
 }
 
-/// The recipe cut down to its totals and the defined names they reach.
+/// Slices `recipe` down to `[totals]` expressions and their reachable `[define]` dependencies.
 pub fn totaled(recipe: &Recipe) -> Recipe {
     let roots: Vec<&Expression> = recipe.totals.iter().map(|total| &total.value).collect();
     Recipe {
@@ -93,13 +92,13 @@ pub fn totaled(recipe: &Recipe) -> Recipe {
 }
 
 impl Earlier {
-    /// The earlier file, which the columns it gives are copied from.
+    /// Returns the underlying `.rvr` reader from which reusable columns are copied.
     pub fn file(&self) -> &Reader {
         &self.file
     }
 }
 
-/// Whether a file's header is a press of this study's samples by this build of rvr, or why not.
+/// Verifies that `header` matches `texts.samples`, `lock`'s sample list, and the current `rvr` build.
 pub fn pressed_alike(
     header: &Value,
     texts: &crate::texts::Texts,
@@ -112,19 +111,20 @@ pub fn pressed_alike(
     same_build(&header["made"])
 }
 
-/// Whether a file holds the lock's samples, by name and in order.
+/// Verifies that `header`'s sample names match `lock`'s sample names in exact order.
 fn same_samples(header: &Value, lock: &Lock) -> Result<(), String> {
     let samples = &header["data"]["samples"];
     if !samples.is_array() {
         return Err("it has no samples".into());
     }
-    match names(samples).eq(lock.samples.iter().map(|s| s.name.as_str())) {
-        true => Ok(()),
-        false => Err("its samples are not the lock's".into()),
+    if names(samples).eq(lock.samples.iter().map(|s| s.name.as_str())) {
+        Ok(())
+    } else {
+        Err("its samples are not the lock's".into())
     }
 }
 
-/// Whether this build of rvr names one build (a known commit, its changes recorded: SPEC §12.3), or why not.
+/// Checks that this `rvr` binary has a clean, known git commit (SPEC §12.3).
 pub fn identified() -> Result<(), String> {
     match crate::press::commit() {
         "unknown" => Err("this rvr was built from no known commit (its commit is unknown), so what it made cannot be told from another build's: build it from a git checkout, or install a released rvr".into()),
@@ -133,9 +133,8 @@ pub fn identified() -> Result<(), String> {
     }
 }
 
-/// Whether this build of rvr made a file (its `made`), or why not.
-// Columns computed by another build (another version, commit or compiler) are not copied: the
-// new file names this build.
+/// Verifies that `made` was produced by this exact `rvr` build (version, commit, compiler, target).
+// Never copy columns produced by a different toolchain because the output header records this build.
 pub fn same_build(made: &Value) -> Result<(), String> {
     identified()?;
     by_rvr(made)?;
@@ -150,7 +149,7 @@ pub fn same_build(made: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether two `made.toolchain`s name one build: by the fields `builds` names, and rowver ("15" in every file that opens).
+/// Compares two `made.toolchain` objects across all build-identity fields.
 fn one_build(made: &Value, this: &Value) -> bool {
     [
         "program", "version", "commit", "compiler", "target", "rowver",
@@ -159,7 +158,7 @@ fn one_build(made: &Value, this: &Value) -> bool {
     .all(|key| made[key] == this[key])
 }
 
-/// Refuse a file (its `made`) that another program made: `it was made by PROGRAM VERSION, not rvr`.
+/// Verifies that `made.toolchain.program` is `"rvr"`.
 fn by_rvr(made: &Value) -> Result<(), String> {
     let text = |key: &str| made["toolchain"][key].as_str().unwrap_or("?");
     match text("program") {
@@ -171,17 +170,17 @@ fn by_rvr(made: &Value) -> Result<(), String> {
     }
 }
 
-/// Why a file at the target cannot be built on: for what it holds, or only for its build (SPEC §8.6).
+/// Reason an existing target file cannot be reused incrementally (SPEC §8.6).
 pub enum Unbuilt {
-    /// What it holds: why.
+    /// Content, schema, or study mismatch.
     Why(String),
-    /// Only the build that made it, said as `builds` says it.
+    /// Only the toolchain build differs (formatted by [`builds`]).
     Build(String),
 }
 
-/// What a file at the target gives a press of columns of `kinds`, or why it cannot (SPEC §8.6).
-// For its build only when all else would let it be built on. Its header is judged first: its
-// arrays are read only once it will be built on.
+/// Evaluates whether an existing target file can be reused for columns or samples (SPEC §8.6).
+// Checks header compatibility before reading any column arrays, and reports build mismatch only
+// when the file is otherwise fully reusable.
 pub fn read(
     file: rowver::Result<Reader>,
     texts: &crate::texts::Texts,
@@ -197,7 +196,7 @@ pub fn read(
     let file = file.map_err(Unbuilt::Why)?;
     let made = &file.header()["made"];
     let judged = judged(&file, texts, recipe, lock, asked).map_err(Unbuilt::Why)?;
-    // The columns it gives are of this press's kinds, which no build would change.
+    // Verify column storage types match before checking the build toolchain.
     let given: Vec<&str> = match &judged {
         Judged::Columns(reused, _) => copied(recipe, reused, true),
         Judged::Samples(..) => recipe.columns.iter().map(|(n, _)| n.as_str()).collect(),
@@ -213,22 +212,22 @@ pub fn read(
     filled(file, judged).map_err(Unbuilt::Why)
 }
 
-/// The names of the recipe's columns that are copied (`reused`), or, not `alike`, that are not.
+/// Returns stored column names where `reused[i] == alike`.
 fn copied<'a>(recipe: &'a Recipe, reused: &[bool], alike: bool) -> Vec<&'a str> {
     let columns = recipe.columns.iter().zip(reused);
     let columns = columns.filter(|(_, reused)| **reused == alike);
     columns.map(|((name, _), _)| name.as_str()).collect()
 }
 
-/// `FILE was made by BUILD; this is BUILD.`, each build named for what differs, or what keeps
-/// this build from building on any file (SPEC §8.6).
+/// Formats a toolchain mismatch message highlighting whichever build fields differ (SPEC §8.6).
 fn builds(path: &str, made: &Value, this: &Value) -> String {
     let named = |build: &Value, more: bool| {
         let text = |key: &str| build[key].as_str().unwrap_or("?");
         let (program, version, commit) = (text("program"), text("version"), text("commit"));
-        let more = match more {
-            true => format!(", {}, {}", text("compiler"), text("target")),
-            false => String::new(),
+        let more = if more {
+            format!(", {}, {}", text("compiler"), text("target"))
+        } else {
+            String::new()
         };
         format!("{program} {version} (commit {commit}{more})")
     };
@@ -242,15 +241,15 @@ fn builds(path: &str, made: &Value, this: &Value) -> String {
     }
 }
 
-/// What a file gives a press, judged from its header alone.
+/// Header-only reuse decision before loading row indices from disk.
 enum Judged {
-    /// Its rows, with these of its columns copied (`reused`), and whether it is only added to.
+    /// Reuse rows and `reused` columns; second bool indicates eligibility for in-place column addition.
     Columns(Vec<bool>, bool),
-    /// Its rows of the samples the lock holds as it did, and the samples added, read whole.
+    /// Reuse existing samples while pressing newly added samples (carrying their `Plan` entries and names).
     Samples(Vec<((String, String), Plan)>, Vec<String>),
 }
 
-/// What a file at the target gives this press, its build aside, or why it cannot: from its header.
+/// Determines from `file`'s header alone whether columns or samples can be reused (ignoring toolchain).
 fn judged(
     file: &Reader,
     texts: &crate::texts::Texts,
@@ -303,7 +302,7 @@ fn judged(
     Ok(Judged::Columns(reused, in_place))
 }
 
-/// What a file judged to be built on gives this press, its rows read.
+/// Loads row indices from `file` to materialize a [`Judged`] reuse decision into a [`Base`].
 fn filled(file: Reader, judged: Judged) -> Result<Base, String> {
     match judged {
         Judged::Columns(reused, in_place) => {
@@ -332,9 +331,8 @@ fn filled(file: Reader, judged: Judged) -> Result<Base, String> {
     }
 }
 
-/// Whether `recipe` only adds columns to the file of this header, stored or derived: every column
-/// it has kept as it is (`reused`) and in its order, every derived column with its expression, and
-/// one more at least.
+/// Returns whether `recipe` preserves every existing stored column (in order) and every derived
+/// column expression while adding at least one new stored or derived column.
 fn only_added(header: &Value, recipe: &Recipe, reused: &[bool]) -> bool {
     let kept = copied(recipe, reused, true);
     let derived = items(&header["derived"]["columns"]);
@@ -347,9 +345,8 @@ fn only_added(header: &Value, recipe: &Recipe, reused: &[bool]) -> bool {
     names(&header["data"]["cols"]).eq(kept) && derived_kept && more
 }
 
-/// When the lock's samples changed since the file was pressed, its rows of the samples the lock
-/// holds as it did (the same files, tree, metadata and event choice); the others are read whole.
-/// Its columns must be the recipe's.
+/// Evaluates sample-level reuse when `samples.toml` or `samples.lock` changed: reuses rows of
+/// identical samples and schedules newly added samples, requiring all stored columns to be unchanged.
 fn samples(
     file: &Reader,
     recipe: &Recipe,
@@ -497,7 +494,7 @@ n_hard = "count(hard_jet)"
         }
         assert!(!same(BASE, &added, "ht"), "a new column is read");
         assert!(same_cuts(BASE, &added));
-        // A changed defined name changes what reaches it, and only that.
+        // Changing a `[define]` invalidates only columns and cuts that transitively depend on it.
         let tighter = BASE.replace("Jet_pt > 30", "Jet_pt > 40");
         assert!(!same(BASE, &tighter, "n_jet"));
         assert!(same(BASE, &tighter, "MET"), "MET reaches no defined name");
@@ -510,13 +507,13 @@ n_hard = "count(hard_jet)"
         assert!(!same(BASE, &harder, "n_hard"));
         assert!(same(BASE, &harder, "n_jet"));
         assert!(same_cuts(BASE, &harder), "no cut reaches hard_jet");
-        // A column stored as another kind is changed.
+        // Changing a column's stored type invalidates that column.
         let stored = BASE.replace(
             "n_jet = \"count(good_jet)\"",
             "n_jet = { value = \"count(good_jet)\", stored = \"i2\" }",
         );
         assert!(!same(BASE, &stored, "n_jet"));
-        // Reading a column needs only what it reaches.
+        // Slicing a column keeps only its reachable `[define]` entries and drops cuts.
         let hard = String::from("n_hard");
         let read = only(&Recipe::read(BASE).unwrap(), &[&hard]);
         assert!(read.keep.is_empty());

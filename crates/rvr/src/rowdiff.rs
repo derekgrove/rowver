@@ -1,10 +1,9 @@
-//! `rvr diff A B --rows` (SPEC §9.4.1): the two files' events joined by identity, sample by
-//! sample, then compared value by value, one column at a time.
+//! `rvr diff A B --rows` (SPEC §9.4.1): joins events from two `.rvr` files per sample by identity
+//! key and compares shared columns value by value, one column at a time.
 //!
-//! What it holds: each file's key columns (by default its entries, and a rank of its files' ROOT
-//! UUIDs, 12 bytes a row), read whole, as every array is; the join, two row numbers (u32) and a
-//! flag per event both hold; and, while the values are compared, one column of each file (a derived
-//! one worked out alone, a chunk of its inputs at a time).
+//! Memory footprint: key columns (by default 12 bytes/row for file rank + entry), matched `(u32, u32)`
+//! row index pairs plus a difference flag per pair, and one active column from each file at a time
+//! (derived columns are evaluated chunk-by-chunk from their inputs).
 
 use crate::samples::some;
 use rowver::rvr::{derived, grouped as count, items, Held, Reader};
@@ -12,7 +11,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-/// A column read, with the width of its values.
+/// Loaded column paired with its element byte width.
 struct Col {
     held: Held,
     w: usize,
@@ -24,7 +23,7 @@ impl Col {
         Ok(Col { held, w })
     }
 
-    /// The bytes of row `r`: its value, or its list's values.
+    /// Returns the raw little-endian byte slice for row `r` (single element or full list).
     fn value(&self, r: usize) -> &[u8] {
         let (from, to) = match &self.held.offsets {
             Some(offsets) => (offsets[r], offsets[r + 1]),
@@ -33,14 +32,14 @@ impl Col {
         &self.held.bytes[from * self.w..to * self.w]
     }
 
-    /// Row `r` in words, as `rvr dump --all` prints it.
+    /// Formats row `r` using the same display rules as `rvr dump --all`.
     fn shown(&self, r: usize) -> String {
         let mut out = String::new();
         crate::dump::push_row(&self.held, r, &mut out);
         out
     }
 
-    /// Row `r`'s values as the hex of their bits, for two whose words are alike (as `b1` bytes past 1).
+    /// Formats row `r` as big-endian hex bit patterns (used when two differing values format identically, e.g. non-canonical bool bytes).
     fn bits(&self, r: usize) -> String {
         let hex = |value: &[u8]| {
             let bytes: Vec<u8> = value.iter().rev().copied().collect();
@@ -54,15 +53,14 @@ impl Col {
     }
 }
 
-/// What an event is known by in one file: its file's ROOT UUID and which of its sample's files with
-/// that UUID it is (as one rank over both files), and its entry; or the values of the key columns.
+/// Per-row join keys for one file: either default `(file_rank, source_entry)` or explicit `--key` columns.
 enum Keys {
     Entry { file: Vec<u32>, entry: Vec<i64> },
     Columns(Vec<Col>),
 }
 
 impl Keys {
-    /// How row `r` of these keys compares with row `s` of `other`'s.
+    /// Compares key `r` in `self` against key `s` in `other`.
     fn cmp(&self, r: usize, other: &Keys, s: usize) -> Ordering {
         match (self, other) {
             (Keys::Entry { file, entry }, Keys::Entry { file: f, entry: e }) => {
@@ -78,7 +76,7 @@ impl Keys {
         }
     }
 
-    /// Row `r`'s key in words.
+    /// Formats row `r`'s join key for human-readable diff output.
     fn said(&self, r: usize, names: &[String], files: &[Read]) -> String {
         match self {
             Keys::Entry { entry, .. } => {
@@ -98,18 +96,17 @@ impl Keys {
     }
 }
 
-/// What a file read is known by in both: its sample, its ROOT UUID, and which of its sample's files
-/// with that UUID it is (copies of one file share a UUID).
+/// Cross-file input identity: `(sample_name, root_uuid, occurrence_index)` to disambiguate duplicate UUIDs.
 type Identity = (String, String, usize);
 
-/// One file read.
+/// Row slice and identity for one source ROOT file recorded in an `.rvr` header.
 struct Read {
     rows: Range<usize>,
     path: String,
     identity: Identity,
 }
 
-/// One of the two files, opened, with each sample's rows and each file read.
+/// Opened `.rvr` file with its sample row ranges and source file metadata.
 struct Side<'a> {
     path: &'a str,
     reader: Reader,
@@ -157,13 +154,13 @@ impl<'a> Side<'a> {
         })
     }
 
-    /// The rows of the sample of this name.
+    /// Returns the row range of sample `name`, if present.
     fn sample(&self, name: &str) -> Option<&Range<usize>> {
         let mut samples = self.samples.iter();
         samples.find(|(n, _)| n == name).map(|(_, rows)| rows)
     }
 
-    /// The names of its columns: the stored ones, then the derived ones.
+    /// Lists all column names in this file: stored columns followed by derived columns.
     fn columns(&self) -> Vec<String> {
         let header = self.reader.header();
         let stored = items(&header["data"]["cols"]).iter();
@@ -172,15 +169,14 @@ impl<'a> Side<'a> {
         stored.chain(derived).collect()
     }
 
-    /// The column `name`, one it holds.
+    /// Reads the named column (must exist in this file).
     fn column(&self, name: &str) -> Result<Col, String> {
         let held = self.reader.column(name);
         let held = held.map_err(|e| rowver::plain(self.path, &e))?;
         Col::new(held.expect("a listed column reads"), self.path)
     }
 
-    /// The keys of its events: by default its rows' files (ranked in `ranks`) and entries; else
-    /// the columns named, each a stored flat column.
+    /// Loads join keys: `(file_rank, entry)` when `names` is empty, otherwise the specified flat stored columns.
     fn keys(&self, names: &[String], ranks: &BTreeMap<&Identity, u32>) -> Result<Keys, String> {
         let path = self.path;
         if names.is_empty() {
@@ -206,7 +202,7 @@ impl<'a> Side<'a> {
     }
 }
 
-/// The rows of one sample, ordered by key, or a row that shares its key with another.
+/// Sorts row indices in `rows` by `keys`, returning `Err(dup_row)` if any two rows have equal keys.
 fn ordered(keys: &Keys, rows: &Range<usize>) -> Result<Vec<u32>, usize> {
     let mut rows: Vec<u32> = (rows.start as u32..rows.end as u32).collect();
     rows.sort_by(|&r, &s| keys.cmp(r as usize, keys, s as usize));
@@ -217,28 +213,28 @@ fn ordered(keys: &Keys, rows: &Range<usize>) -> Result<Vec<u32>, usize> {
     }
 }
 
-/// A sample both files hold.
+/// Matched event pairs and difference tracking for one shared sample.
 struct Joined {
     name: String,
-    /// The events both hold: the row in A and the row in B, in A's row order.
+    /// Matched `(row_in_a, row_in_b)` pairs, sorted by `row_in_a`.
     pairs: Vec<(u32, u32)>,
-    /// How many events only A holds, and only B.
+    /// Count of unmatched events `[only_in_a, only_in_b]`.
     only: [usize; 2],
-    /// Whether each of `pairs` differs in some column.
+    /// Per-pair flag indicating whether any compared column differed.
     differs: Vec<bool>,
     first: Option<Difference>,
 }
 
-/// The first value found that differs in a sample.
+/// Earliest differing event/column recorded for a sample.
 struct Difference {
-    /// Which of the sample's pairs it is in.
+    /// Index into `Joined::pairs`.
     pair: usize,
     column: String,
-    /// Its value in A and in B, in words.
+    /// Formatted values `(in_a, in_b)`.
     values: (String, String),
 }
 
-/// Join the rows `a` and `b` that A and B hold of the sample `name`, by key.
+/// Merge-joins sorted row indices `a` and `b` for sample `name` using `keys`.
 fn join(name: &str, keys: &[Keys; 2], a: &[u32], b: &[u32]) -> Joined {
     let (mut pairs, mut only, (mut i, mut j)) = (Vec::new(), [0, 0], (0, 0));
     while i < a.len() || j < b.len() {
@@ -273,7 +269,7 @@ fn join(name: &str, keys: &[Keys; 2], a: &[u32], b: &[u32]) -> Joined {
     }
 }
 
-/// Compare two files' events; the exit status (SPEC §9.4.1).
+/// Entry point for `rvr diff --rows`; returns `0` if identical, `1` if different, `2` on error (SPEC §9.4.1).
 pub fn main(a: &str, b: &str, key: Option<&str>, sample: Option<&str>) -> u8 {
     match compare(a, b, key, sample) {
         Ok(same) => u8::from(!same),
@@ -284,8 +280,7 @@ pub fn main(a: &str, b: &str, key: Option<&str>, sample: Option<&str>) -> u8 {
     }
 }
 
-/// Whether the two files hold the same events with the same values, said event by event: those of
-/// the sample `only`, when it is given.
+/// Compares all matched events (or only sample `only`) between `a` and `b`, returning whether they match identically.
 fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bool, String> {
     let sides = [Side::open(a)?, Side::open(b)?];
     let names: Vec<String> = match key {
@@ -306,7 +301,7 @@ fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bo
             ));
         }
     }
-    // What is said of the two after the events of each sample.
+    // Notes printed after per-sample summaries (unmatched samples, unshared columns, type mismatches).
     let mut said = Vec::new();
     let wanted = |(name, _): &&(String, Range<usize>)| only.is_none_or(|only| only == name);
     let [first, second] = &sides;
@@ -333,7 +328,7 @@ fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bo
         let (rows, theirs) = (ordered(0, rows)?, ordered(1, theirs)?);
         joined.push(join(name, &keys, &rows, &theirs));
     }
-    // Every column both hold, one at a time: a derived one worked out alone, a chunk of its inputs at a time.
+    // Compare shared columns one at a time (derived columns evaluate chunk-by-chunk from inputs).
     let (in_a, in_b) = (first.columns(), second.columns());
     for (path, mine, theirs) in [(a, &in_a, &in_b), (b, &in_b, &in_a)] {
         let alone = mine.iter().filter(|name| !theirs.contains(name));
@@ -349,11 +344,10 @@ fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bo
         let (x, y) = (first.column(name)?, second.column(name)?);
         said.extend(compared(name, &x, &y, &mut joined));
     }
-    let by = match names.is_empty() {
-        true => {
-            "their file (its ROOT UUID, and which of the sample's files with it) and entry".into()
-        }
-        false => names.join(", "),
+    let by = if names.is_empty() {
+        "their file (its ROOT UUID, and which of the sample's files with it) and entry".into()
+    } else {
+        names.join(", ")
     };
     println!("Comparing the events of {a} (A) and {b} (B) by {by}:");
     let mut same = said.is_empty();
@@ -386,7 +380,7 @@ fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bo
     Ok(same)
 }
 
-/// The keys of the events of both files, alike in both.
+/// Builds compatible join keys for both sides and verifies matching column types when `--key` is used.
 fn keyed(sides: &[Side; 2], names: &[String]) -> Result<[Keys; 2], String> {
     let files = sides.iter().flat_map(|side| &side.files);
     let identities: BTreeSet<&Identity> = files.map(|file| &file.identity).collect();
@@ -402,8 +396,7 @@ fn keyed(sides: &[Side; 2], names: &[String]) -> Result<[Keys; 2], String> {
     Ok(keys)
 }
 
-/// Compare column `name` of A (`x`) and B (`y`) over the events both hold, flagging each that differs
-/// and keeping each sample's first; of another kind in each, it is not compared, which is said.
+/// Compares column `name` across all matched event pairs, recording differences and returning a note on type mismatch.
 fn compared(name: &str, x: &Col, y: &Col, joined: &mut [Joined]) -> Option<String> {
     let kind = |c: &Col| match c.held.offsets {
         Some(_) => format!("a list of {}", c.held.kind),

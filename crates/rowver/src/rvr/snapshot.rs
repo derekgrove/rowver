@@ -1,15 +1,15 @@
-//! `made` (docs/FORMAT.md §6): its fields and their values, the study's three texts against their
-//! checksums, and `made.sha256`.
+//! Validation of the header `made` section (docs/FORMAT.md §6): toolchain metadata, embedded
+//! study text checksums, and `made.sha256`.
 
 use super::{checksum, digest, exactly, list, nonempty, object, text, MEND};
 use crate::{invalid, Result};
 use serde_json::Value;
 use std::collections::HashSet;
 
-/// The texts a file carries of the study that made it, each with the SHA-256 of its text.
+/// Embedded study snapshot keys in `made`, each storing `text` and `sha256`.
 const TEXTS: [&str; 3] = ["recipe", "samples", "lock"];
 
-/// Whether `text` is a version `15.MINOR.PATCH`, each part digits with no leading zero.
+/// Returns whether `text` matches `15.MINOR.PATCH` with decimal components and no leading zeros.
 fn version(text: &str) -> bool {
     let parts: Vec<&str> = text.split('.').collect();
     let number = |part: &&str| {
@@ -20,8 +20,8 @@ fn version(text: &str) -> bool {
     parts.len() == 3 && parts[0] == crate::VERSION.to_string() && parts.iter().all(number)
 }
 
-/// Whether `text` is a commit as `made.toolchain.commit` names it: 40 lowercase hexadecimal
-/// digits, then `-dirty-` and 12 more or `-dirty` alone when the code had changes; or `unknown`.
+/// Returns whether `text` is a valid `made.toolchain.commit` value: 40 hex chars (optionally
+/// suffixed with `-dirty` or `-dirty-<12 hex>`) or `"unknown"`.
 fn commit(text: &str) -> bool {
     let hex = |text: &str, n| crate::study::hex(text, n);
     if text == "unknown" {
@@ -36,7 +36,7 @@ fn commit(text: &str) -> bool {
             || dirty.strip_prefix("-dirty-").is_some_and(|h| hex(h, 12)))
 }
 
-/// Whether `name` can be a study folder's name: nonempty, not `.` or `..`, with no `/`, `\` or control character.
+/// Returns whether `name` is a valid study directory name (non-empty, not `.`/`..`, no slashes or control chars).
 pub fn study_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
@@ -46,7 +46,7 @@ pub fn study_name(name: &str) -> bool {
             .any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
-/// Check what built a program, as `made.toolchain` records it (docs/FORMAT.md §6): what is wrong, if anything.
+/// Validates a `made.toolchain` JSON object (docs/FORMAT.md §6), returning an error description on failure.
 pub fn toolchain(toolchain: &Value) -> std::result::Result<(), String> {
     let place = "made.toolchain";
     let fields = [
@@ -91,8 +91,7 @@ pub fn toolchain(toolchain: &Value) -> std::result::Result<(), String> {
     Ok(())
 }
 
-/// Validate `made`: its fields, each value's form, the study's texts against their checksums, and
-/// `made.sha256`.
+/// Validates the `made` object: required fields, embedded study text checksums, and `made.sha256`.
 pub(super) fn validate(made: &Value) -> Result<()> {
     let fields = [
         "study",
@@ -157,7 +156,7 @@ pub(super) fn validate(made: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The columns the recipe pressed, in order.
+/// Returns the stored column names recorded in `made.recipe.columns`, in order.
 pub(super) fn pressed(made: &Value) -> Vec<&str> {
     super::items(&made["recipe"]["columns"])
         .iter()
@@ -165,7 +164,7 @@ pub(super) fn pressed(made: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// Ensure a pressed file holds exactly the recipe's columns, in its order.
+/// Checks that `data.cols` matches `made.recipe.columns` in exact name and order.
 pub(super) fn columns(made: &Value, columns: &[Value]) -> Result<()> {
     let names: Vec<&str> = columns
         .iter()

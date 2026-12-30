@@ -1,5 +1,5 @@
-//! Write `.rvr` files (docs/FORMAT.md): pack rows and columns a piece at a time from a spool, a
-//! file or memory (`stream`, `write_laid`), and write a file again, empty it or refill it.
+//! Streaming `.rvr` writer (docs/FORMAT.md): packs columns from memory, disk spools, or existing
+//! `.rvr` files (`stream`, `write_laid`), plus header rewriting, emptying, and refilling.
 
 use crate::json::{canonical, canonical_object};
 use crate::rvr::samples::{kind_of, value_checksum, RESERVED};
@@ -18,33 +18,33 @@ pub use column::Source;
 pub(crate) use column::{read_at, write_at, Measuring};
 pub use spool::{Order, Spool, Spooled};
 
-/// Values of one kind, as the little-endian bytes of that kind.
+/// Contiguous little-endian byte buffer of typed scalar values.
 #[derive(Debug)]
 pub struct NumericBuffer {
-    /// Their kind: `f4`, `i8`, `b1`.
+    /// Format scalar type (`f4`, `i8`, `b1`, etc.).
     pub kind: String,
-    /// How many values.
+    /// Number of scalar elements.
     pub count: usize,
-    /// Their bytes, `count` times the kind's width.
+    /// Raw little-endian bytes (`count * width(kind)`).
     pub bytes: Vec<u8>,
 }
 
-/// One column over every row: a value per row, or a list of values per row.
+/// In-memory column payload: either one scalar value per row or a variable-length list per row.
 #[derive(Debug)]
 pub enum Values {
-    /// One value per row.
+    /// One scalar value per row.
     Flat(NumericBuffer),
-    /// `counts[r]` values of `content` belong to row `r`, in order.
+    /// Variable-length lists: row `r` owns `counts[r]` consecutive elements of `content`.
     Jagged {
-        /// How many values each row holds.
+        /// Number of elements in each row's list.
         counts: Vec<usize>,
-        /// Every row's values, in row order.
+        /// Concatenated list elements in row order.
         content: NumericBuffer,
     },
 }
 
 impl Values {
-    /// Its values, and for a list column how many each row holds.
+    /// Splits into `(scalar_buffer, optional_row_counts)`.
     pub(crate) fn parts(self) -> (NumericBuffer, Option<Vec<usize>>) {
         match self {
             Values::Flat(buffer) => (buffer, None),
@@ -53,11 +53,11 @@ impl Values {
     }
 }
 
-/// A number that an `.rvr` array can hold.
+/// Scalar Rust type supported in `.rvr` column arrays.
 pub trait Scalar: Copy {
-    /// The header spelling of this type: `f4`, `i8`, `u4`, `b1`.
+    /// Format type string (e.g. `"f4"`, `"i8"`, `"u4"`, `"b1"`).
     const KIND: &'static str;
-    /// Append this value's little-endian bytes.
+    /// Appends this value's little-endian bytes to `bytes`.
     fn put(self, bytes: &mut Vec<u8>);
 }
 
@@ -81,7 +81,7 @@ impl Scalar for bool {
     }
 }
 
-/// Hold typed values as the little-endian bytes of their kind.
+/// Encodes a slice of typed scalars into a little-endian `NumericBuffer`.
 pub fn array<T: Scalar>(values: &[T]) -> NumericBuffer {
     let mut bytes = Vec::with_capacity(std::mem::size_of_val(values));
     for value in values {
@@ -94,37 +94,37 @@ pub fn array<T: Scalar>(values: &[T]) -> NumericBuffer {
     }
 }
 
-/// A sample as `data.samples` records it.
+/// Sample metadata entry for `data.samples`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sample {
-    /// What every tool calls it.
+    /// Programmatic sample name.
     pub name: String,
-    /// What a plot shows.
+    /// Human-readable plot label.
     pub label: String,
-    /// How many rows it has.
+    /// Number of kept rows in this sample.
     pub rows: usize,
 }
 
-/// Who the rows belong to: everything of a file but its columns.
+/// Row structure metadata (`samples`, `files`, `entry` numbers, and `chunk_rows`) passed to `stream`.
 pub struct Rows<'a> {
-    /// Each sample, in row order.
+    /// Samples in row order.
     pub samples: Vec<Sample>,
-    /// The files read, in row order, as `{"sample", "path", "rows"}`.
+    /// Source file records in row order (`{"sample", "path", "rows"}`).
     pub files: Vec<Value>,
-    /// Each row's entry number in its source tree, as `i8` values.
+    /// Per-row source tree entry numbers (`i8`).
     pub entry: Source<'a>,
-    /// The rows of one chunk of every array (docs/FORMAT.md §7).
+    /// Maximum rows per chunk (docs/FORMAT.md §7).
     pub chunk_rows: usize,
 }
 
-/// Where each sample's rows begin, then where the last ends.
+/// Computes cumulative row boundary offsets across `samples`.
 fn edges(samples: &[Sample]) -> Result<Vec<usize>> {
     crate::chunks::edges(samples.iter().map(|sample| sample.rows as u64)).ok_or_else(|| {
         invalid("the samples' rows add up past what a count holds: give each sample its own rows")
     })
 }
 
-/// `columns` made ready to pack; one is refused whose name is empty, given twice or one of `taken`, as `wrong` says.
+/// Validates column names against `taken` and prepares each `Source` for packing.
 fn readied<'a>(
     columns: Vec<(String, Source<'a>)>,
     taken: &[&str],
@@ -145,8 +145,9 @@ fn readied<'a>(
         .collect()
 }
 
-/// Pack these rows and columns on `workers` threads into `path`, created or truncated, and removed if packing fails: its data section, and the file.
-// The arrays lie from byte 8 on, one after another in record order; the header is `write_laid`'s.
+/// Streams `rows` and `columns` onto `workers` threads into `path`, returning `(data_json, Laid)`.
+/// The target file is deleted automatically on drop if `write_laid` is not called.
+// Arrays are written sequentially starting at byte 8; `write_laid` appends the header and footer.
 pub fn stream(
     rows: Rows,
     columns: Vec<(String, Source)>,
@@ -163,7 +164,7 @@ pub fn stream(
     let edges = edges(&rows.samples)?;
     bounded(rows.chunk_rows)?;
     let cut = crate::chunks::rows(&edges, rows.chunk_rows);
-    // Each file's row bounds, within which its entries strictly increase.
+    // Cumulative row boundaries per input file, used to verify strictly increasing entries per file.
     let held = rows.files.iter().map(|file| {
         file["rows"].as_u64().ok_or_else(|| invalid(format!("the data.files record {file} has no rows: give each file record its rows, a whole number")))
     });
@@ -180,7 +181,7 @@ pub fn stream(
         .truncate(true)
         .open(path)
         .map_err(about)?;
-    // From here on a failure drops this, and the file goes.
+    // Unlink `path` automatically if an error occurs before `write_laid` marks it finished.
     let mut laid = Laid {
         path: path.to_path_buf(),
         file: std::sync::Arc::new(file),
@@ -216,9 +217,8 @@ pub fn stream(
     Ok((data, laid))
 }
 
-/// Pack `ready` on `workers` threads into `out`, after the rows' own `sample` and `entry` arrays
-/// when `own` gives their entries and each file's row bounds (a new file): every record placed at
-/// the chunks `cut`, and where the arrays end; a failed read or write named against `path`.
+/// Packs optional `sample`/`entry` arrays plus `ready` columns into `out` on `workers` threads,
+/// returning finalized JSON records and the new array end offset.
 fn packing<'e>(
     mut out: column::Out,
     cut: &[crate::chunks::Rows],
@@ -254,9 +254,8 @@ fn packing<'e>(
     Ok((records, end))
 }
 
-/// Pack `columns` of the rows `data` lays out on `workers` threads into `file` (at `path`), their
-/// arrays from `at` (counted from byte 8) on, or only count their bytes with no file: each one's
-/// record, and where the arrays then end.
+/// Appends new `columns` after offset `at` (relative to byte 8) in an existing file matching `data`.
+/// Passing `file = None` validates and measures bytes without writing (used for 0-row files).
 pub(crate) fn added(
     file: Option<std::sync::Arc<std::fs::File>>,
     at: u64,
@@ -270,7 +269,7 @@ pub(crate) fn added(
     let ready = readied(columns, &taken, "empty, given twice, or one the file has")?;
     let cut = crate::chunks::of(data)?;
     let samples = items(&data["samples"]).len();
-    // A new list column whose offsets are those of one the file has shares that array.
+    // Pre-populate existing jagged offsets arrays so newly appended columns with matching offsets share them.
     let mut out = column::Out::new(file, at);
     for held in cols.iter().filter_map(|c| c["offsets"].as_object()) {
         out.share(held);
@@ -279,10 +278,8 @@ pub(crate) fn added(
     Ok((records.into_iter().map(Value::Object).collect(), end))
 }
 
-/// Refuse rows (`samples`, their `entry`) that are not, in order, those of `data`, whose files' entries are `read`.
-// `read` holds the entries of each of `data.files`, in order, as they were read and checked. Cut at
-// its chunks, the samples give its `sample` array's `sha256` (docs/FORMAT.md §7, §8), no array
-// written; the entries are compared with those read; the error says what differs.
+/// Verifies that newly produced rows (`samples`, `entry`) match an existing file's `data` and per-file entries `read`.
+// Checks row counts, sample-array SHA-256 against `data.sample.sha256` without writing arrays, and exact entry sequence.
 pub fn rows_agree(samples: &[Sample], entry: Source, data: &Value, read: &[&[u64]]) -> Result<()> {
     let cut = crate::chunks::of(data)?;
     let edges = edges(samples)?;
@@ -328,7 +325,7 @@ pub fn rows_agree(samples: &[Sample], entry: Source, data: &Value, read: &[&[u64
             if pieces.listed() { " in lists" } else { "" }
         )));
     }
-    // The file's own, row by row: of which of its files a row is.
+    // Map a global row index back to the index of the file in `data.files` that owns it.
     let of = |row: usize| {
         let mut end = 0;
         (0..files.len()).find(|at| {
@@ -351,7 +348,7 @@ pub fn rows_agree(samples: &[Sample], entry: Source, data: &Value, read: &[&[u64
     }
 }
 
-/// `data.sha256` made again from its arrays' records (docs/FORMAT.md §8): after columns are added or put in another order.
+/// Recomputes `data.sha256` from the array records in `data` (docs/FORMAT.md §8).
 pub fn data_sealed(data: &mut Value) -> Result<()> {
     let checksum = data_checksum(data).map_err(|place| {
         invalid(format!(
@@ -362,7 +359,7 @@ pub fn data_sealed(data: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// A file being written, its header still to come (`write_laid`): removed when dropped without one.
+/// In-progress `.rvr` file whose arrays have been written; removed on drop unless completed via `write_laid`.
 #[derive(Debug)]
 pub struct Laid {
     path: std::path::PathBuf,
@@ -380,7 +377,7 @@ impl Drop for Laid {
 }
 
 impl Laid {
-    /// The records of `derived` under `header`, worked out from these arrays before the header is written.
+    /// Evaluates `derived` expressions against the arrays already written and returns their header records.
     pub fn derived(&self, header: &Value, derived: &[(String, String)]) -> Result<Vec<Value>> {
         let file =
             crate::rvr::Reader::laid(&self.path, self.file.clone(), self.end, header.clone())?;
@@ -388,7 +385,7 @@ impl Laid {
     }
 }
 
-/// A flat column's facts (`lim`, `nice`, `vals`) from its values' little-endian bytes.
+/// Computes flat column summary statistics (`lim`, `nice`, and optional `vals`) from little-endian bytes.
 pub fn measured(kind: &str, bytes: &[u8]) -> Result<Map<String, Value>> {
     let width = crate::numeric::width(kind)?;
     if !bytes.len().is_multiple_of(width) {
@@ -402,7 +399,7 @@ pub fn measured(kind: &str, bytes: &[u8]) -> Result<Map<String, Value>> {
     Ok(seen.finish())
 }
 
-/// SHA-256 of every array's sha256, in record order, as one ASCII string; or the place of an array record with none.
+/// Computes the SHA-256 of concatenated array `sha256` hex strings in record order, or returns the missing record path.
 pub(crate) fn data_checksum(data: &Value) -> std::result::Result<String, String> {
     let mut all = String::new();
     for (record, place, _) in crate::rvr::arrays::records(data) {
@@ -416,7 +413,7 @@ pub(crate) fn data_checksum(data: &Value) -> std::result::Result<String, String>
     Ok(digest(all.as_bytes()))
 }
 
-/// The sample columns of the samples named: each metadata key of `made.files` that makes one, in order, but `taken`.
+/// Builds `data.sample_cols` entries from per-sample metadata in `files`, skipping reserved and `taken` names.
 pub fn sample_cols(samples: &[&str], files: &Value, taken: &[&str]) -> Result<Vec<Value>> {
     let metadata: Vec<Option<&Map<String, Value>>> = samples
         .iter()
@@ -444,12 +441,12 @@ pub fn sample_cols(samples: &[&str], files: &Value, taken: &[&str]) -> Result<Ve
     Ok(cols)
 }
 
-/// SHA-256 of a text as UTF-8, as `made.recipe`, `made.samples` and `made.lock` record it.
+/// Computes the SHA-256 hex digest of UTF-8 text (used for `made.recipe`, `made.samples`, and `made.lock`).
 pub fn text_checksum(text: &str) -> String {
     digest(text.as_bytes())
 }
 
-/// SHA-256 of the complete `made` section, excluding its own checksum.
+/// Computes the SHA-256 hex digest of canonical JSON for `made`, excluding its own `sha256` field.
 pub fn made_checksum(made: &Value) -> Result<String> {
     let text = match made.as_object() {
         Some(made) => canonical_object(made.iter().filter(|(key, _)| *key != "sha256"))?,
@@ -458,18 +455,16 @@ pub fn made_checksum(made: &Value) -> Result<String> {
     Ok(digest(text.as_bytes()))
 }
 
-/// Send what follows the arrays (docs/FORMAT.md §1): the header's text, its length and the magic;
-/// how many bytes they take.
+/// Writes a serialized JSON header, its 4-byte little-endian length, and trailing magic to `out` (docs/FORMAT.md §1).
 pub(crate) fn tail(mut out: impl Write, header: &Value) -> Result<u64> {
     framing(&mut out, serde_json::to_string(header)?.as_bytes(), FEWER)
 }
 
-/// What to do for a header longer than its length's four bytes hold, but for a tool key's.
+/// Default remediation advice when a header exceeds the 4-byte length limit (`u32::MAX`).
 pub(crate) const FEWER: &str =
     "press fewer samples, files or columns into one file, or give its tool keys less to hold";
 
-/// Send a header's `text` as the file holds it, then its length and the magic; how many bytes they
-/// take. A `text` too long is refused with `advice`.
+/// Writes raw header `text`, its 4-byte little-endian length, and trailing magic to `out`, returning bytes written.
 pub(crate) fn framing(mut out: impl Write, text: &[u8], advice: &str) -> Result<u64> {
     let length = length(text.len(), advice)?;
     out.write_all(text)?;
@@ -478,12 +473,12 @@ pub(crate) fn framing(mut out: impl Write, text: &[u8], advice: &str) -> Result<
     Ok(text.len() as u64 + 12)
 }
 
-/// A header's length as its four bytes hold it, refused past 2^32 − 1.
+/// Validates that a header byte length fits in `u32` (`<= 2^32 - 1`).
 pub(crate) fn length(bytes: usize, advice: &str) -> Result<u32> {
     u32::try_from(bytes).map_err(|_| invalid(format!("the header would be {} bytes, more than the 4,294,967,295 (2^32 − 1) its length's four bytes hold (docs/FORMAT.md §1): {advice}", crate::rvr::grouped(bytes as u64))))
 }
 
-/// Write `header` after the arrays of the file `stream` began, then its length and the magic (docs/FORMAT.md §1).
+/// Finalizes a `Laid` file by writing `header`, its length, and trailing magic, then truncating to exact size.
 pub fn write_laid(header: &Value, mut laid: Laid) -> Result<()> {
     let path = laid.path.clone();
     let mut out = std::io::BufWriter::new(&*laid.file);
@@ -499,7 +494,7 @@ pub fn write_laid(header: &Value, mut laid: Laid) -> Result<()> {
     Ok(())
 }
 
-/// Write the file at `from` again at `to` with another header, its arrays copied byte for byte.
+/// Copies all arrays verbatim from `from` into `to` and appends a replacement `header`.
 pub fn rewrite(from: impl AsRef<Path>, to: impl AsRef<Path>, header: &Value) -> Result<()> {
     use crate::about;
     let (from, to) = (from.as_ref(), to.as_ref());
@@ -518,21 +513,17 @@ pub fn rewrite(from: impl AsRef<Path>, to: impl AsRef<Path>, header: &Value) -> 
     out.flush().map_err(|e| about(to, e.into()))
 }
 
-/// Whether two paths name one file, through links: one device and inode (one path where the system has no inodes).
+/// Returns whether two paths refer to the same underlying file (by `(dev, ino)` on Unix, else canonical path).
 pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
     let (a, b) = (a.as_ref(), b.as_ref());
-    match cfg!(unix) {
-        true => {
-            matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if crate::change::ids(&a) == crate::change::ids(&b))
-        }
-        false => {
-            matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
-        }
+    if cfg!(unix) {
+        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if crate::change::ids(&a) == crate::change::ids(&b))
+    } else {
+        matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
     }
 }
 
-/// Copy the `length` bytes of `source` (the file at `from`) from byte `at` to `out` (at `to`), a
-/// mebibyte at a time: a failed read named against `from`, a failed write against `to`.
+/// Copies `length` bytes from `source` at offset `at` into `out` in 1 MiB chunks, attributing read/write errors to `from`/`to`.
 pub(crate) fn copied(
     source: &std::fs::File,
     at: u64,
@@ -553,8 +544,8 @@ pub(crate) fn copied(
     Ok(())
 }
 
-/// Let the arrays of the file `locked` go, its header kept byte for byte: how many bytes it gave back.
-// The file is written again beside it, as `FILE.empty-PID-N`, and moved over it (docs/FORMAT.md §1).
+/// Strips column arrays from `locked`, preserving its header verbatim, and returns bytes reclaimed.
+// Stages a header-only `FILE.empty-PID-N` beside the target and atomically renames it into place (docs/FORMAT.md §1).
 pub fn empty(locked: crate::change::Locked) -> Result<u64> {
     let path = locked.path().to_path_buf();
     let (_, start, tail) = locked.tail().map_err(|e| crate::about(&path, e))?;
@@ -573,7 +564,7 @@ pub fn empty(locked: crate::change::Locked) -> Result<u64> {
     Ok(start - 8)
 }
 
-/// Move the file at `staged` over `target` with `permissions` (the file there's, when it has one); a failure names its file.
+/// Optionally applies `permissions` to `staged` and atomically renames it over `target`.
 pub fn moved_over(
     staged: &Path,
     target: &Path,
@@ -585,15 +576,15 @@ pub fn moved_over(
     std::fs::rename(staged, target).map_err(|e| crate::tagged(target, e))
 }
 
-/// `path` with `suffix` added to its name.
+/// Appends `suffix` directly to `path`'s filename (preserving directory components).
 pub fn beside(path: &Path, suffix: &str) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     name.into()
 }
 
-/// Write at `to` the empty file `shell` locks with the arrays of `from`, each where the shell records it.
-// `from`'s data section is the shell's but where its arrays lie, so the file is the one emptied.
+/// Restores column arrays into `to` for an emptied file `shell` by copying matching arrays from `from`.
+// Verifies every array's `sha256` and `size` match before writing arrays in `shell`'s recorded offset order.
 pub fn refilled(
     shell: &crate::change::Locked,
     from: impl AsRef<Path>,
@@ -616,7 +607,7 @@ pub fn refilled(
         )));
     }
     crate::change::restored(from)?;
-    // Read through the descriptor that holds its lock: no other is opened while it is held.
+    // Read through the locked descriptor so no extra descriptor is opened while the lock is held.
     let (_, start, mut text) = locked.tail().map_err(|e| about(shell, e))?;
     if start != 8 {
         return Err(about(
@@ -627,7 +618,7 @@ pub fn refilled(
         ));
     }
     text.truncate(text.len() - 12);
-    // `from` opened once, and its header read and checked once.
+    // Open `from` once and validate both headers.
     let (source, _, from_text, _) = crate::rvr::head(from).map_err(|e| about(from, e))?;
     let header =
         |text: &[u8], path: &Path| crate::rvr::checked_header(text).map_err(|e| about(path, e));
@@ -648,8 +639,7 @@ pub fn refilled(
             return Err(invalid(format!("{} does not hold the arrays {} records ({place} differs): refill it from a press of its own study", from.display(), shell.display())));
         }
     }
-    // Each array where the shell lays it, and where it lies in `from`: in the shell's order, its
-    // arrays filling the bytes from 8 with no gap (its header was checked).
+    // Pair each array's target offset in `shell` with its source span in `from`, then sort by target offset.
     let ((_, laid), (_, lying)) = (
         crate::rvr::spans(&was).map_err(|e| about(shell, e))?,
         crate::rvr::spans(&now).map_err(|e| about(from, e))?,
@@ -663,7 +653,7 @@ pub fn refilled(
     let written = |e: std::io::Error| about(to, e.into());
     let mut out = std::io::BufWriter::new(std::fs::File::create(to).map_err(written)?);
     out.write_all(crate::rvr::MAGIC).map_err(written)?;
-    // An offsets array list columns share is recorded by each, and written once.
+    // Skip duplicate entries for shared jagged offsets arrays so each span is written once.
     let mut end = 0;
     for (shell_at, at, size) in spans {
         if shell_at < end {
@@ -676,12 +666,13 @@ pub fn refilled(
     out.flush().map_err(written)
 }
 
-/// Refuse a `chunk_rows` outside the bounds a chunk's rows lie in.
+/// Validates that `chunk_rows` is within `rvr_recipe::CHUNK_BOUNDS` (1,024..=16,777,216).
 pub(crate) fn bounded(chunk_rows: usize) -> Result<()> {
     let (fewest, most) = rvr_recipe::CHUNK_BOUNDS;
-    match (fewest..=most).contains(&chunk_rows) {
-        true => Ok(()),
-        false => Err(invalid(format!("chunk_rows is {chunk_rows}, and a chunk holds from 1,024 to 16,777,216 rows (docs/FORMAT.md §3): give the recipe's chunk_rows within them, or leave it out"))),
+    if (fewest..=most).contains(&chunk_rows) {
+        Ok(())
+    } else {
+        Err(invalid(format!("chunk_rows is {chunk_rows}, and a chunk holds from 1,024 to 16,777,216 rows (docs/FORMAT.md §3): give the recipe's chunk_rows within them, or leave it out")))
     }
 }
 

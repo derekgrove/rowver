@@ -1,6 +1,6 @@
-//! Damage done everywhere at once, beside the one-rule refusals of `refusals.rs`: a file cut at
-//! every length and changed at every byte, study texts with every character taken out, and row
-//! counts that overflow. Each is refused in words, or reads as it did; none panics.
+//! Hostile corruption and edge-case tests alongside `refusals.rs`: arbitrary truncations,
+//! exhaustive single-bit flips, study text deletions, and row-count overflows. Every case must
+//! return an error or decode identically without panicking.
 
 mod common;
 
@@ -12,21 +12,21 @@ use rowver::write::{array, rows_agree, stream, Rows, Sample, Source, Values};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// The fixture signed with a key of its own.
+/// Builds the fixture signed with a fixed test key.
 fn signed() -> Vec<u8> {
     let (mut header, arrays) = rebuilt(10.);
     rowver::sign::sign(&mut header, &[7; 32]).unwrap();
     to_bytes(&header, &arrays)
 }
 
-/// `bytes` with one bit of the byte at `at` changed, a different bit from one byte to the next.
+/// Returns a copy of `bytes` with one bit flipped at index `at`, cycling the bit position by `at % 8`.
 fn flipped(bytes: &[u8], at: usize) -> Vec<u8> {
     let mut changed = bytes.to_vec();
     changed[at] ^= 1 << (at % 8);
     changed
 }
 
-/// Run `check` on every number below `n`, on every core, and fail with the first problem it gives.
+/// Runs `check` in parallel across `0..n` and panics on the first returned error message.
 fn each_below(n: usize, check: impl Fn(usize) -> Result<(), String> + Sync) {
     let numbers: Vec<usize> = (0..n).collect();
     if let Err(problem) = map(&numbers, cores(), |at| check(*at)) {
@@ -34,7 +34,7 @@ fn each_below(n: usize, check: impl Fn(usize) -> Result<(), String> + Sync) {
     }
 }
 
-/// What a column read gave, to compare: its kind, its bytes and its offsets.
+/// Extracts `(kind, bytes, offsets)` from a `Held` column for equality assertions.
 fn contents(held: Held) -> (String, Vec<u8>, Option<Vec<usize>>) {
     let offsets = held.offsets.map(|offsets| offsets.to_vec());
     (held.kind, held.bytes, offsets)
@@ -69,14 +69,14 @@ fn no_change_to_a_byte_of_the_arrays_is_ever_read_as_another_value() {
         .map(|name| (name, read(&original, name).unwrap()))
         .collect();
 
-    // The arrays lie after the 8 bytes of the magic.
+    // Array payload begins immediately after the 8-byte leading magic.
     let (_, arrays) = parts(&whole);
     let still_valid = AtomicUsize::new(0);
     each_below(arrays.len(), |byte| {
         let at = 8 + byte;
         let changed = written(&flipped(&whole, at), "array-byte");
-        // A few changes leave a valid file: zstd can write one frame's bytes in several ways (its
-        // header has a bit decoders ignore, for one). The file then holds the same values.
+        // A few bit flips still validate (e.g. ignored bits in zstd frame headers), in which case
+        // the decoded values must remain identical.
         let valid = validate_file(&changed).is_ok();
         if valid {
             still_valid.fetch_add(1, Ordering::Relaxed);
@@ -84,8 +84,7 @@ fn no_change_to_a_byte_of_the_arrays_is_ever_read_as_another_value() {
         let Ok(reader) = Reader::open(&changed) else {
             return Ok(());
         };
-        // Leaving the chunk table's checksums to validation, as the Python package does, a reader
-        // still has each frame's own checksum to go by.
+        // Even in trusting mode (as used by the Python bindings), zstd per-frame checksums catch corruption.
         let reader = reader.trusting();
         for (name, want) in &wanted {
             match read(&reader, name) {
@@ -116,7 +115,7 @@ fn no_change_to_a_byte_of_the_arrays_is_ever_read_as_another_value() {
 #[test]
 fn a_change_to_any_byte_of_a_signed_header_is_refused_but_in_a_tool_key() {
     let whole = signed();
-    // The tool key the fixture holds: no checksum or signature covers it (FORMAT §11).
+    // Tool keys are excluded from header checksums and signatures (FORMAT §11).
     let tool = "fixture_tool";
     let without_tool = |header: &Value| {
         let mut header = header.clone();
@@ -163,7 +162,7 @@ fn a_signature_of_any_other_shape_is_refused() {
             json!(format!("{digits}0")),
             json!(format!(" {}", &digits[1..])),
             json!(digits.replacen(&digits[..1], "g", 1)),
-            // As many bytes as are asked for, in characters of two bytes each.
+            // Same byte length as valid hex, but composed of 2-byte UTF-8 characters.
             json!("é".repeat(digits.len() / 2)),
             json!("0".repeat(digits.len())),
             json!("f".repeat(digits.len())),
@@ -212,7 +211,7 @@ fn of_several_sample_columns_missing_the_first_of_the_metadata_is_named_each_tim
     }
 }
 
-/// A sample of this name and so many rows.
+/// Constructs a `Sample` descriptor with matching name and label.
 fn sample(name: &str, rows: usize) -> Sample {
     Sample {
         name: name.into(),
@@ -221,7 +220,7 @@ fn sample(name: &str, rows: usize) -> Sample {
     }
 }
 
-/// No entries at all, for rows only declared.
+/// Empty `i8` entry source for tests that only exercise row-count validation.
 fn no_entries() -> Source<'static> {
     Source::Values(Values::Flat(array::<i64>(&[])))
 }
@@ -264,7 +263,7 @@ fn rows_that_add_up_past_what_a_count_holds_are_refused_by_the_writer_its_target
 fn rows_that_overflow_never_agree_with_a_files() {
     let (header, _) = split(&golden());
     let data = &header["data"];
-    // Added up without a check, these wrap around to the five rows the file holds.
+    // Without overflow checking, these counts wrap modulo 2^64 to the file's 5 rows.
     let wrapping = [sample("A", usize::MAX), sample("B", 6)];
     let said = rows_agree(&wrapping, no_entries(), data, &[])
         .unwrap_err()
@@ -281,7 +280,7 @@ fn rows_that_overflow_never_agree_with_a_files() {
     assert!(said.contains("row counts overflow 2^64"), "{said}");
 }
 
-/// `text` without each of its characters in turn, and without each of its lines.
+/// Returns copies of `text` with each individual character or line deleted in turn.
 fn with_a_piece_gone(text: &str) -> Vec<String> {
     let characters = text.char_indices().map(|(at, c)| (at, at + c.len_utf8()));
     let mut line_end = 0;

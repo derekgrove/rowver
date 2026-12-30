@@ -1,6 +1,5 @@
-//! One array packed a chunk at a time (docs/FORMAT.md §7): its values taken in row order, a piece
-//! at a time, cut at the file's chunks, each chunk hashed and its lanes compressed, so no array is
-//! held whole.
+//! Streaming chunk-by-chunk array packer (docs/FORMAT.md §7): slices column pieces at chunk
+//! boundaries, hashes each chunk, compresses byte lanes in parallel, and writes sequentially.
 
 use super::facts::Facts;
 use super::spool::Spooled;
@@ -17,25 +16,24 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-/// Where `stream` takes a column from.
+/// Input source for a column passed to `write::stream` or `Change::pack`.
 pub enum Source<'a> {
-    /// Values held whole.
+    /// Complete column values held in memory.
     Values(Values),
-    /// What a spool held of it.
+    /// Disk-spooled column pieces.
     Spooled(Spooled<'a>),
-    /// Copied as it lies in a file of the same rows: its arrays, record and checksums.
+    /// Existing column copied chunk-by-chunk from an `.rvr` file with identical rows and chunks.
     Copied(&'a Reader, String),
 }
 
-/// One piece's values as they are at hand: little-endian, or in byte lanes (every value's first
-/// byte, then every value's second, and so on).
+/// Piece payload layout: either contiguous little-endian scalars or pre-shuffled byte lanes.
 pub(super) enum Piece<'a> {
     Raw(Cow<'a, [u8]>),
     Lanes(Vec<Cow<'a, [u8]>>),
 }
 
 impl Piece<'_> {
-    /// Its values little-endian, `w` bytes each.
+    /// Returns contiguous little-endian scalar bytes (`w` bytes per element), merging lanes if needed.
     fn whole(&self, w: usize) -> Cow<'_, [u8]> {
         match self {
             Piece::Raw(raw) => Cow::Borrowed(raw),
@@ -48,27 +46,27 @@ impl Piece<'_> {
     }
 }
 
-/// An array's values in row order, held in pieces, read on any thread.
+/// Thread-safe source of column values split into ordered pieces.
 pub(super) trait Pieces: Sync {
-    /// The kind of the values: `f4`, `i8`, `b1`.
+    /// Scalar element type (`f4`, `i8`, `b1`, etc.).
     fn kind(&self) -> &str;
-    /// How many pieces hold them.
+    /// Number of pieces in this column.
     fn pieces(&self) -> usize;
-    /// How many values piece `piece` holds.
+    /// Number of scalar elements in piece `piece`.
     fn values(&self, piece: usize) -> usize;
-    /// The values of piece `piece`, as they are at hand.
+    /// Reads the element payload of piece `piece`.
     fn piece(&self, piece: usize) -> Result<Piece<'_>>;
-    /// For a list column, how many values each row of piece `piece` holds.
+    /// Returns per-row element counts for piece `piece` if this is a jagged column.
     fn counts(&self, _piece: usize) -> Result<Option<Cow<'_, [usize]>>> {
         Ok(None)
     }
-    /// Whether it is a list column.
+    /// Returns true if this is a jagged (variable-length list) column.
     fn listed(&self) -> bool {
         false
     }
 }
 
-/// Values held whole, or lent: one piece.
+/// Single-piece adapter wrapping an in-memory `Values` buffer.
 pub(super) struct Whole<'a> {
     kind: String,
     w: usize,
@@ -77,7 +75,7 @@ pub(super) struct Whole<'a> {
 }
 
 impl Whole<'_> {
-    /// Require bytes that are exactly the values of a supported kind.
+    /// Validates `values`'s type and byte length and wraps it as a single-piece source.
     pub(super) fn new(values: Values, name: &str) -> Result<Self> {
         let (buffer, counts) = values.parts();
         let w = width(&buffer.kind)?;
@@ -114,7 +112,7 @@ impl Pieces for Whole<'_> {
     }
 }
 
-/// Read `buffer.len()` bytes of `file` from `at`, without moving a shared cursor.
+/// Reads exactly `buffer.len()` bytes from `file` at offset `at` without modifying the file cursor.
 pub(crate) fn read_at(file: &std::fs::File, buffer: &mut [u8], at: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::read_exact_at(file, buffer, at);
@@ -131,7 +129,7 @@ pub(crate) fn read_at(file: &std::fs::File, buffer: &mut [u8], at: u64) -> std::
     }
 }
 
-/// Write `bytes` into `file` at `at`, without moving a shared cursor.
+/// Writes all of `bytes` to `file` at offset `at` without modifying the file cursor.
 pub(crate) fn write_at(file: &std::fs::File, bytes: &[u8], at: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     return std::os::unix::fs::FileExt::write_all_at(file, bytes, at);
@@ -148,7 +146,7 @@ pub(crate) fn write_at(file: &std::fs::File, bytes: &[u8], at: u64) -> std::io::
     }
 }
 
-/// Piece `piece` as it is at hand, its lanes refused unless each holds its values.
+/// Reads piece `piece` from `pieces` and validates lane dimensions if returned in lane-shuffled form.
 fn piece<'a>(pieces: &'a dyn Pieces, piece: usize, w: usize) -> Result<Piece<'a>> {
     let held = pieces.piece(piece)?;
     if let Piece::Lanes(lanes) = &held {
@@ -162,24 +160,21 @@ fn piece<'a>(pieces: &'a dyn Pieces, piece: usize, w: usize) -> Result<Piece<'a>
     Ok(held)
 }
 
-/// Where arrays are written: a file from byte 8 + `at` on, `at` (docs/FORMAT.md §7) the place of
-/// the next byte. Chunks are handed over as they are cut, packed on a pool's threads, and written
-/// in the order they were handed over: so the next arrays are packed while earlier ones wait.
+/// Pipelined sequential array writer starting at file offset `8 + at` (docs/FORMAT.md §7).
+/// Compresses chunks asynchronously on a `Pool` and flushes them in submission order.
 pub(crate) struct Out {
     file: std::io::BufWriter<Placed>,
     pub(crate) at: u64,
     arrays: Vec<Array>,
     coming: VecDeque<Coming>,
-    /// How many chunks wait among what is coming, and their values' bytes.
+    /// Number of queued chunks and their total uncompressed byte size.
     chunks: usize,
     waiting: usize,
-    /// The offsets arrays written or known, by `sha256`: each one's record, for the next list
-    /// column of the same offsets to share (docs/FORMAT.md §7).
+    /// Map from offsets-array SHA-256 to its finalized record for deduplicating identical jagged offsets (§7).
     shared: HashMap<String, Map<String, Value>>,
 }
 
-/// An array written through `Out`: where it begins, its frames' bytes, its chunk table, its chunks'
-/// SHA-256s, and, with its file's samples, how many.
+/// Tracking state for one array written through `Out` (start offset, byte size, chunk table, and hashes).
 #[derive(Default)]
 struct Array {
     start: Option<u64>,
@@ -189,16 +184,14 @@ struct Array {
     samples: Option<usize>,
 }
 
-/// What waits to be written: a chunk of an array (its values' bytes, and its packing), the end of
-/// one, its chunk table, or a check of what every chunk before it held.
+/// Queued item in `Out`'s ordered write pipeline.
 enum Coming {
     Chunk(usize, usize, Pending<Stored>),
     End(usize),
     Check(Box<dyn FnOnce() -> Result<()>>),
 }
 
-/// A file written from a place on, through a descriptor others share and read at places of their own;
-/// with none, the bytes only counted.
+/// Positional `Write` adapter targeting `file` at `at` (or counting bytes only when `file` is `None`).
 struct Placed {
     file: Option<Arc<std::fs::File>>,
     at: u64,
@@ -218,7 +211,7 @@ impl Write for Placed {
 }
 
 impl Out {
-    /// Arrays written into `file` from its byte 8 + `at`; with no file, only their bytes counted.
+    /// Creates an `Out` writing from `8 + at`, or measuring bytes without I/O when `file` is `None`.
     pub(crate) fn new(file: Option<Arc<std::fs::File>>, at: u64) -> Self {
         let file = std::io::BufWriter::with_capacity(1 << 20, Placed { file, at: 8 + at });
         Self {
@@ -232,7 +225,7 @@ impl Out {
         }
     }
 
-    /// An offsets array a file already holds, by its record there: one a new list column may share.
+    /// Registers an existing non-empty offsets record so newly written jagged columns can share it.
     pub(crate) fn share(&mut self, record: &Map<String, Value>) {
         if let Some(sha256) = record
             .get("sha256")
@@ -245,8 +238,7 @@ impl Out {
         }
     }
 
-    /// The end of the offsets array `id`, as `ended` hands it over; or, when an array written
-    /// holds the same offsets, that one's record, and this one's bytes given back to the next array.
+    /// Finishes offsets array `id`, or rewinds and reuses an identical previously written offsets record.
     fn ended_or_shared(
         &mut self,
         id: usize,
@@ -267,14 +259,13 @@ impl Out {
         Ok(record)
     }
 
-    /// A new array: its id, for the chunks handed over for it.
+    /// Allocates a new array slot and returns its internal id.
     fn array(&mut self) -> usize {
         self.arrays.push(Array::default());
         self.arrays.len() - 1
     }
 
-    /// The end of array `id` handed over, with its file's `samples` when it has `by_sample`: its
-    /// record's `at`, `size` and checksums to come, which `placed` gives once it is written.
+    /// Queues the chunk table for array `id` and returns a placeholder record populated later by `placed`.
     fn ended(
         &mut self,
         id: usize,
@@ -293,7 +284,7 @@ impl Out {
         Ok(record)
     }
 
-    /// Every array written into the file.
+    /// Flushes the buffered writer to the underlying file.
     pub(crate) fn flushed(self) -> Result<()> {
         self.file
             .into_inner()
@@ -301,8 +292,7 @@ impl Out {
             .map_err(|e| e.into_error().into())
     }
 
-    /// Hand over what comes next, then write from the head until at most two chunks for each of
-    /// `workers` wait, and at most `AHEAD` bytes of them beyond the one at the head.
+    /// Enqueues `coming` and drains completed chunks while queued count exceeds `2 * workers` or `AHEAD` bytes.
     fn hand(&mut self, coming: Coming, workers: usize) -> Result<()> {
         if let Coming::Chunk(_, bytes, _) = &coming {
             (self.chunks, self.waiting) = (self.chunks + 1, self.waiting + bytes);
@@ -314,7 +304,7 @@ impl Out {
         Ok(())
     }
 
-    /// What is at the head written, once it is packed.
+    /// Waits for and writes the next item at the front of `self.coming`.
     fn next(&mut self) -> Result<()> {
         let at = self.at;
         match self.coming.pop_front() {
@@ -357,7 +347,7 @@ impl Out {
         Ok(())
     }
 
-    /// Everything handed over written.
+    /// Drains all queued chunks, chunk tables, and post-write checks.
     pub(crate) fn settle(&mut self) -> Result<()> {
         while !self.coming.is_empty() {
             self.next()?;
@@ -365,8 +355,8 @@ impl Out {
         Ok(())
     }
 
-    /// `record`, and a list column's arrays in it, given the place, size and checksums of each
-    /// array written here, once settled, over the chunks `rows`.
+    /// Replaces placeholder `(at, size, sha256, by_sample)` fields in `record` (and nested jagged parts)
+    /// with their final offsets and checksums after `settle`.
     pub(crate) fn placed(&self, record: &mut Map<String, Value>, rows: &[Rows]) -> Result<()> {
         for part in ["offsets", "content"] {
             if let Some(Value::Object(inner)) = record.get_mut(part) {
@@ -407,21 +397,20 @@ impl Write for Out {
     }
 }
 
-/// A chunk's SHA-256 and its lanes' frames; or why a chunk copied was refused.
+/// Result of compressing or copying one chunk: `(sha256_digest, compressed_lane_frames)`.
 type Stored = Result<([u8; 32], Frames)>;
 
-/// How many bytes of chunks may wait to be written, beyond the one at the head.
+/// Maximum uncompressed bytes kept in flight ahead of the writer (256 MiB).
 const AHEAD: usize = 256 << 20;
 
-/// One array cut a chunk at a time: each chunk handed to `out`, hashed and its lanes framed on the
-/// pool's threads and written in order, then its chunk table; with no `out`, each chunk only
-/// hashed, here (a derived column's).
+/// Accumulates chunks for a single array: hashes and compresses them via `Out`/`Pool`, or only
+/// computes SHA-256 digests when `out` is `None` (for derived column records).
 struct Chunked<'o, 'e> {
     w: usize,
-    /// Where it is written, the pool that packs it, and its id there.
+    /// Destination writer, worker pool, and array slot id (`None` when only hashing).
     out: Option<(&'o mut Out, &'o Pool<'e>, usize)>,
     hashes: Vec<[u8; 32]>,
-    /// A list column's offsets, written: shared when an array written is equal (docs/FORMAT.md §7).
+    /// True for non-empty jagged offsets arrays eligible for deduplication (docs/FORMAT.md §7).
     share: bool,
 }
 
@@ -439,7 +428,7 @@ impl<'o, 'e> Chunked<'o, 'e> {
         })
     }
 
-    /// The next chunk's values, little-endian, and its byte lanes when they are at hand.
+    /// Submits one chunk's little-endian `values` (and pre-shuffled `lanes`, if available) to hash and compress.
     fn chunk(&mut self, values: Vec<u8>, lanes: Option<Vec<Vec<u8>>>) -> Result<()> {
         let Some((out, pool, id)) = &mut self.out else {
             self.hashes.push(Sha256::digest(&values).into());
@@ -456,14 +445,13 @@ impl<'o, 'e> Chunked<'o, 'e> {
         out.hand(Coming::Chunk(*id, bytes, pending), pool.workers())
     }
 
-    /// Its record from the chunks of rows `rows`: its `sha256`, and, with `samples`, its
-    /// `by_sample`; written, its table handed over after its chunks, and its `at`, `size` and
-    /// checksums kept for `Out::placed` to give once it is written.
+    /// Finalizes the array record (queuing its chunk table if writing, or computing checksums if hashing only).
     fn finish(self, rows: &[Rows], samples: Option<usize>) -> Result<Map<String, Value>> {
         if let Some((out, pool, id)) = self.out {
-            return match self.share {
-                true => out.ended_or_shared(id, samples, pool.workers()),
-                false => out.ended(id, samples, pool.workers()),
+            return if self.share {
+                out.ended_or_shared(id, samples, pool.workers())
+            } else {
+                out.ended(id, samples, pool.workers())
             };
         }
         let mut record = Map::new();
@@ -476,9 +464,7 @@ impl<'o, 'e> Chunked<'o, 'e> {
     }
 }
 
-/// What a cutting makes of a column: written, a flat column's array, or a list column's offsets
-/// (from its counts alone) or its content, a list column being written one array at a time; or
-/// only measured, its array's checksums and, of a list column, its offsets' too.
+/// Output mode for `Cutting`: writing a flat column, jagged offsets, jagged content, or measuring only.
 enum Cut<'o, 'e> {
     Flat(Chunked<'o, 'e>),
     Offsets(Chunked<'o, 'e>),
@@ -486,15 +472,13 @@ enum Cut<'o, 'e> {
     Measured(Option<Chunked<'o, 'e>>, Chunked<'o, 'e>),
 }
 
-/// A column's values taken in row order, any number of rows at a time, and cut at the file's
-/// chunks: a flat column's array (with its facts), or a list column's offsets or content.
+/// Streaming chunk slicer that buffers incoming pieces until each chunk boundary and flushes completed chunks.
 struct Cutting<'o, 'e> {
     name: String,
     kind: String,
     w: usize,
     rows: Vec<Rows>,
-    /// The next chunk, the rows taken so far, and the chunk's values (and counts) gathered: in
-    /// byte lanes when the pieces come in lanes, so they are written as they come.
+    /// Current chunk index, total rows consumed, and in-progress chunk buffers (raw or lane-shuffled).
     next: usize,
     taken: usize,
     values: Vec<u8>,
@@ -506,7 +490,7 @@ struct Cutting<'o, 'e> {
 }
 
 impl<'o, 'e> Cutting<'o, 'e> {
-    /// A column `name` of values of `kind` over the chunks `rows`, and what is made of it.
+    /// Creates a chunk slicer for column `name` of scalar type `kind` over chunk spans `rows`.
     fn new(name: &str, kind: &str, rows: &[Rows], cut: Cut<'o, 'e>) -> Result<Self> {
         let flat = matches!(cut, Cut::Flat(_) | Cut::Measured(None, _));
         Ok(Self {
@@ -525,8 +509,7 @@ impl<'o, 'e> Cutting<'o, 'e> {
         })
     }
 
-    /// The next rows: their `n` values (none at hand when only a list column's offsets are
-    /// written), and for a list column how many each row holds.
+    /// Consumes the next piece's `n` values (omitted in `Cut::Offsets` mode) and optional jagged row `counts`.
     fn take(&mut self, values: Option<&Piece>, n: usize, counts: Option<&[usize]>) -> Result<()> {
         if let Some(values) = values {
             let (held, truths) = match values {
@@ -588,8 +571,7 @@ impl<'o, 'e> Cutting<'o, 'e> {
         Ok(())
     }
 
-    /// Values `from..to` of a piece added to the chunk gathered: in lanes once a piece came in
-    /// lanes, whole until then.
+    /// Appends elements `from..to` of `values` into the current chunk buffer (switching to lanes if needed).
     fn gather(&mut self, values: &Piece, from: usize, to: usize) {
         let w = self.w;
         match (values, &mut self.lanes) {
@@ -614,8 +596,8 @@ impl<'o, 'e> Cutting<'o, 'e> {
         }
     }
 
-    /// The chunk gathered, hashed and stored: its lanes put back together for its SHA-256 and
-    /// facts, when it came in lanes, and written as they are.
+    /// Flushes the completed chunk: updates flat statistics, submits values/lanes for hashing and compression,
+    /// and emits cumulative `i8` offsets for jagged columns.
     fn close(&mut self) -> Result<()> {
         let (array, offsets) = match &mut self.cut {
             Cut::Flat(array) | Cut::Content(array) => (Some(array), None),
@@ -653,9 +635,7 @@ impl<'o, 'e> Cutting<'o, 'e> {
         Ok(())
     }
 
-    /// The column's record, or of a list column what this cutting made of it: a flat column's
-    /// kind, array and facts; a list column's kind and both arrays' records, or `offsets` alone, or
-    /// `content` alone (with its kind and count).
+    /// Verifies all rows were consumed and returns the JSON metadata record for this `Cutting` mode.
     fn finish(self, samples: usize) -> Result<Map<String, Value>> {
         let rows = self.rows.last().map_or(0, |last| last.2);
         if self.next != self.rows.len()
@@ -699,12 +679,10 @@ impl<'o, 'e> Cutting<'o, 'e> {
     }
 }
 
-/// A piece read: its values (none when only its counts are wanted), and for a list column its counts.
+/// Prefetched piece data: optional values (omitted in `Cut::Offsets` mode) and optional jagged row counts.
 type Read<'e> = (Option<Piece<'e>>, Option<Cow<'e, [usize]>>);
 
-/// Feed every value of `pieces` to `cutting` a piece at a time, the next few read on `pool`
-/// while one is cut, each first handed to `check`; for a list column's offsets, only each piece's
-/// counts are read.
+/// Streams all pieces of `pieces` into `cutting` with read-ahead on `pool`, invoking `check` on each piece.
 fn fed<'e>(
     pieces: &'e dyn Pieces,
     cutting: &mut Cutting,
@@ -714,9 +692,10 @@ fn fed<'e>(
     let w = width(pieces.kind())?;
     let counts_only = matches!(cutting.cut, Cut::Offsets(_));
     let read = move |at: usize| -> Result<Read<'e>> {
-        let values = match counts_only {
-            true => None,
-            false => Some(piece(pieces, at, w)?),
+        let values = if counts_only {
+            None
+        } else {
+            Some(piece(pieces, at, w)?)
         };
         Ok((values, pieces.counts(at)?))
     };
@@ -728,7 +707,7 @@ fn fed<'e>(
     })
 }
 
-/// A sample's index as the `sample` array holds it, once for each of `rows` rows.
+/// Encodes `rows` copies of little-endian `i32` sample index `sample`.
 fn index(sample: usize, rows: usize) -> Result<Vec<u8>> {
     let index = i32::try_from(sample).map_err(|_| {
         invalid(format!(
@@ -739,7 +718,7 @@ fn index(sample: usize, rows: usize) -> Result<Vec<u8>> {
     Ok(index.to_le_bytes().repeat(rows))
 }
 
-/// Pack the `sample` array: each chunk holds its sample's index, which no checksum but its own has.
+/// Packs the `data.sample` (`i4`) system array across chunks `rows`.
 pub(super) fn sample(rows: &[Rows], out: &mut Out, pool: &Pool) -> Result<Map<String, Value>> {
     let mut array = Chunked::new("i4", Some((out, pool)))?;
     for (sample, first, end) in rows {
@@ -748,11 +727,10 @@ pub(super) fn sample(rows: &[Rows], out: &mut Out, pool: &Pool) -> Result<Map<St
     array.finish(rows, None)
 }
 
-/// The `sha256` of the `sample` array of rows of samples that end at `edges`, cut at the chunks
-/// `rows`, no array written: each stretch of a chunk within one sample its index repeated.
+/// Computes `data.sample.sha256` for sample row boundaries `edges` cut at chunks `rows` without writing an array.
 pub(super) fn sample_sha256(edges: &[usize], rows: &[Rows]) -> Result<String> {
     let mut array = Chunked::new("i4", None)?;
-    // The sample of the row at hand: edges[sample] <= row < edges[sample + 1], past samples of no rows.
+    // Advance `sample` so `edges[sample] <= row < edges[sample + 1]`, skipping empty samples.
     let mut sample = 0;
     for (_, first, end) in rows {
         let mut values = Vec::with_capacity((end - first) * 4);
@@ -773,11 +751,10 @@ pub(super) fn sample_sha256(edges: &[usize], rows: &[Rows]) -> Result<String> {
         .to_owned())
 }
 
-/// Where entries first differ: the row, the entry given there, and the file's (none past the end of either).
+/// First mismatch location between two entry sequences: `(row, given_entry, expected_entry)`.
 pub(super) type Differ = (usize, Option<i64>, Option<u64>);
 
-/// Where the `entry` values of `pieces` (one i8 each, in order) first differ from `read`, a file's
-/// entries of each of its files as they were read and checked; none when they agree.
+/// Compares `i8` entry numbers in `pieces` against expected per-file entries `read`, returning the first mismatch.
 pub(super) fn entries_differ(pieces: &dyn Pieces, read: &[&[u64]]) -> Result<Option<Differ>> {
     let mut was = read.iter().flat_map(|file| file.iter().copied());
     let mut row = 0;
@@ -793,7 +770,7 @@ pub(super) fn entries_differ(pieces: &dyn Pieces, read: &[&[u64]]) -> Result<Opt
     Ok(was.next().map(|entry| (row, None, Some(entry))))
 }
 
-/// A source made ready to pack: the pieces it holds, or the file it is copied from.
+/// Validated column input ready to be packed or copied.
 pub(super) enum Ready<'a> {
     Whole(Whole<'a>),
     Spooled(Spooled<'a>),
@@ -801,7 +778,7 @@ pub(super) enum Ready<'a> {
 }
 
 impl<'a> Ready<'a> {
-    /// `source`, of the column (or array) `name`, ready to pack.
+    /// Validates and prepares `source` for column `name`.
     pub(super) fn of(source: Source<'a>, name: &str) -> Result<Self> {
         Ok(match source {
             Source::Values(values) => Ready::Whole(Whole::new(values, name)?),
@@ -810,7 +787,7 @@ impl<'a> Ready<'a> {
         })
     }
 
-    /// The pieces it holds; none, when it is copied.
+    /// Borrows the `Pieces` view if this source is in-memory or spooled (`None` if copied from a reader).
     pub(super) fn pieces(&self) -> Option<&dyn Pieces> {
         match self {
             Ready::Whole(whole) => Some(whole),
@@ -820,7 +797,7 @@ impl<'a> Ready<'a> {
     }
 }
 
-/// Pack the column `name` from what `ready` holds: copied from another file, or from its pieces.
+/// Packs column `name` from `ready` (copying arrays if `Ready::Copied`, else encoding from pieces).
 pub(super) fn packed<'e>(
     name: &str,
     ready: &'e Ready,
@@ -836,8 +813,7 @@ pub(super) fn packed<'e>(
     }
 }
 
-/// Pack the `entry` array, which must hold one `i8` value per row, from its pieces; `files` are
-/// the files' row bounds, within each of which the entries strictly increase.
+/// Packs the `data.entry` (`i8`) system array, verifying strictly increasing entries within each file boundary in `files`.
 pub(super) fn entry<'e>(
     pieces: &'e dyn Pieces,
     rows: &[Rows],
@@ -855,14 +831,14 @@ pub(super) fn entry<'e>(
     let mut cutting = Cutting::new("entry", "i8", rows, Cut::Flat(array))?;
     cutting.facts = None;
     let (mut row, mut file, mut last) = (0_usize, 0_usize, None::<i64>);
-    // The entries are checked as values; they are written as they came, in lanes or not.
+    // Validate entry monotonicity per file on merged `i8` values while preserving lane layout for writing.
     let mut check = |held: &Piece| -> Result<()> {
         for value in held.whole(8).as_chunks::<8>().0 {
             let entry = i64::from_le_bytes(*value);
             while file + 1 < files.len() && row >= files[file + 1] {
                 (file, last) = (file + 1, None);
             }
-            // Rows no file of `files` holds are not a file's.
+            // Only enforce monotonicity for rows covered by `files`.
             if file + 1 < files.len() {
                 if last.is_some_and(|last| entry <= last) {
                     return Err(invalid(format!("the entries of a file's rows must be strictly increasing, and row {row} holds entry {entry} after a row of entry {}: keep each file's rows in the order of their entries", last.unwrap_or_default())));
@@ -879,8 +855,7 @@ pub(super) fn entry<'e>(
     Ok(record)
 }
 
-/// Pack one column of the chunks `rows` from its pieces: a list column's offsets, from its counts
-/// alone, then its content.
+/// Packs one flat or jagged column from `pieces` into `out` (deduplicating identical jagged offsets arrays).
 pub(super) fn column<'e>(
     name: &str,
     pieces: &'e dyn Pieces,
@@ -900,7 +875,7 @@ pub(super) fn column<'e>(
         record.append(&mut cutting.finish(samples)?);
         return Ok(record);
     }
-    // Its offsets: those of an earlier list column are that one's array, shared (docs/FORMAT.md §7).
+    // Pack offsets first and deduplicate against identical offsets arrays already written (docs/FORMAT.md §7).
     let mut array = Chunked::new("i8", Some((&mut *out, pool)))?;
     array.share = !rows.is_empty();
     let mut offsets = Cutting::new(name, kind, rows, Cut::Offsets(array))?;
@@ -915,35 +890,32 @@ pub(super) fn column<'e>(
     Ok(record)
 }
 
-/// A column measured a few rows at a time, as a derived column's record holds it: its kind, its
-/// checksums (cut at the file's chunks) and facts, and no array.
+/// Computes a column's chunk checksums and summary statistics without writing array bytes (used for derived columns).
 pub(crate) struct Measuring(Cutting<'static, 'static>);
 
 impl Measuring {
-    /// A column `name` of `kind` (a list column's values' kind, when `listed`) over the chunks `rows`.
+    /// Creates a `Measuring` accumulator for column `name` of scalar type `kind` over chunk spans `rows`.
     pub(crate) fn new(name: &str, kind: &str, listed: bool, rows: &[Rows]) -> Result<Self> {
         let offsets = listed.then(|| Chunked::new("i8", None)).transpose()?;
         let cut = Cut::Measured(offsets, Chunked::new(kind, None)?);
         Ok(Self(Cutting::new(name, kind, rows, cut)?))
     }
 
-    /// The next rows: their values, and for a list column how many each row holds.
+    /// Feeds the next batch of little-endian `values` (and optional jagged row `counts`).
     pub(crate) fn take(&mut self, values: &[u8], counts: Option<&[usize]>) -> Result<()> {
         let n = values.len() / self.0.w;
         self.0
             .take(Some(&Piece::Raw(Cow::Borrowed(values))), n, counts)
     }
 
-    /// The record, from its kind on, every row taken.
+    /// Finalizes and returns the header metadata fields (`kind`, checksums, and flat stats or jagged parts).
     pub(crate) fn finish(self, samples: usize) -> Result<Map<String, Value>> {
         self.0.finish(samples)
     }
 }
 
-/// Copy a column as it lies in another file of the same rows and chunks: its arrays byte for byte,
-/// each chunk decoded and checked on `pool` and written in order through `out`, as packed chunks
-/// are; its facts made again, and equal to its record's there. Its record is that file's, its
-/// arrays where `out` writes them.
+/// Copies column `from` from `reader` into `out` under name `name`, re-verifying every chunk's
+/// checksum and recomputing flat statistics before reusing compressed frames verbatim.
 pub(super) fn copied<'e>(
     name: &str,
     reader: &'e Reader,
@@ -998,7 +970,7 @@ pub(super) fn copied<'e>(
             &|k| rows[k].2 - rows[k].1,
             Some(&facts),
         )?);
-        // Once every chunk is written, its facts merged in row order, as a press takes them.
+        // Merge per-chunk statistics in row order once all chunks complete and verify against `held`.
         let expected = held.clone();
         let check = move || {
             let mut chunks = std::mem::take(&mut *crate::parallel::lock(&facts)).into_iter();
@@ -1011,12 +983,11 @@ pub(super) fn copied<'e>(
         return Ok(record);
     }
     let (offsets, content) = (&held["offsets"], &held["content"]);
-    // The offsets first, a few chunks ahead on the pool: they give each content chunk's values.
+    // Read offsets first with read-ahead to derive each content chunk's element count.
     let chunks = reader
         .array_chunks(offsets, "i8", &format!("{place}.offsets"))
         .map_err(|e| refused(e, &unlike))?;
-    // Offsets an earlier list column wrote or the file holds are that array, shared: read here
-    // only for each content chunk's values.
+    // Reuse an already-written offsets array with matching SHA-256; still decode offsets for chunk counts.
     let sha256 = offsets["sha256"].as_str().unwrap_or_default().to_owned();
     let shared = copying
         .out
@@ -1070,9 +1041,7 @@ pub(super) fn copied<'e>(
     Ok(record)
 }
 
-/// A column copied from another file: the file, where it is written, the pool its chunks are
-/// decoded on, how many chunks and samples the file has, and what an array unlike its record and a
-/// damaged one are told.
+/// Shared context for streaming verified chunks of one array from `reader` into `out`.
 struct Copying<'c, 'e> {
     reader: &'e Reader,
     out: &'c mut Out,
@@ -1084,10 +1053,8 @@ struct Copying<'c, 'e> {
 }
 
 impl Copying<'_, '_> {
-    /// The array of `kind` the file holds under `record` (at `label`), `n(k)` values in chunk `k`:
-    /// each chunk read, decoded and checked on the pool, its values' facts put in `facts[k]`, and
-    /// written in order; its record's `at`, `size` and checksums, which `Out::placed` gives once
-    /// it is written.
+    /// Streams all chunks of `record` (`n(k)` elements per chunk), verifying checksums and optional
+    /// flat statistics on `pool` while writing raw compressed frames into `self.out`.
     fn array(
         &mut self,
         record: &Value,
@@ -1126,7 +1093,7 @@ impl Copying<'_, '_> {
     }
 }
 
-/// `e`, met copying an array: what the file holds, refused as it is read, is told `said`.
+/// Replaces `Error::Invalid` with `said` while preserving I/O and other error variants verbatim.
 fn refused(e: crate::Error, said: &str) -> crate::Error {
     match e {
         crate::Error::Invalid(_) => invalid(said.to_owned()),

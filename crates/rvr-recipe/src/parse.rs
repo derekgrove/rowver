@@ -1,32 +1,31 @@
-//! Read the text of an expression into a tree of operations.
+//! Parser for recipe expressions into an AST.
 //!
-//! The grammar is this crate's own; its operators and their precedence follow Python's so that an
-//! expression reads as the recipe line it replaces. From loosest to tightest: `or`, `and`, `not`,
+//! Operators and precedence follow Python from lowest to highest: `or`, `and`, `not`,
 //! comparisons and `in`, `+ -`, `* / %`, unary `-`, `**`, then `sample.name`, `[mask]`, and calls.
 
 use crate::array::{Constant, Operator};
 use crate::{problem, Result};
 
-/// One node of an expression.
+/// One AST node of a parsed recipe expression.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expression {
     Constant(Constant),
-    /// A branch, or a name the recipe defines.
+    /// A branch name or a `[define]` alias.
     Name(String),
-    /// `sample.name`: a field of the sample's metadata.
+    /// `sample.name`: a field from sample metadata.
     Sample(String),
     Call(String, Vec<Expression>),
     Negate(Box<Expression>),
     Not(Box<Expression>),
     Binary(Operator, Box<Expression>, Box<Expression>),
-    /// `values[mask]`: the members of each event's list that the mask keeps.
+    /// `values[mask]`: filter elements of a jagged list using a boolean mask.
     Pick(Box<Expression>, Box<Expression>),
     /// `value in [a, b]`.
     In(Box<Expression>, Vec<Expression>),
 }
 
 impl Expression {
-    /// The expressions it holds, in the order written.
+    /// Iterate over direct child expressions in source order.
     pub(crate) fn children(&self) -> impl Iterator<Item = &Expression> {
         let (one, two, rest): (Option<&Expression>, Option<&Expression>, &[Expression]) = match self
         {
@@ -154,26 +153,25 @@ struct Parser<'a> {
     tokens: Vec<(Token, usize)>,
     at: usize,
     length: usize,
-    /// How many levels the expression being read is inside of: brackets, calls, masks, lists,
-    /// `not`, unary `-` and `**`.
+    /// Current nesting depth (parentheses, calls, masks, lists, `not`, unary `-`, `**`).
     nested: usize,
-    /// How many levels deep a name is: a defined name its expression's, any other one.
+    /// Depth lookup for bare identifiers (`[define]` aliases expand to their definition depth; branches have depth 1).
     named: &'a dyn Fn(&str) -> usize,
 }
 
-/// How many levels deep an expression may be, by the README's "How deep".
+/// Maximum allowed expression nesting depth (see the README's "How deep" section).
 pub const DEEPEST: usize = 100;
 
-/// An expression and how many levels deep it is.
+/// Parsed expression paired with its nesting depth.
 type Parsed = (Expression, usize);
 
 impl Parser<'_> {
-    /// Look at the next token without taking it.
+    /// Peek at the next token without consuming it.
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.at).map(|(token, _)| token)
     }
 
-    /// Say where the next token is, for a message.
+    /// Format the current token location for error messages.
     fn place(&self) -> String {
         match self.tokens.get(self.at) {
             Some((_, column)) => format!("column {}", column + 1),
@@ -181,42 +179,44 @@ impl Parser<'_> {
         }
     }
 
-    /// Take the next token if it is this symbol.
+    /// Consume the next token if it matches `symbol`.
     fn symbol(&mut self, symbol: &str) -> bool {
         let found = matches!(self.peek(), Some(Token::Symbol(next)) if *next == symbol);
         self.at += found as usize;
         found
     }
 
-    /// Take the next token if it is this word.
+    /// Consume the next token if it matches keyword `word`.
     fn word(&mut self, word: &str) -> bool {
         let found = matches!(self.peek(), Some(Token::Name(next)) if next == word);
         self.at += found as usize;
         found
     }
 
-    /// Require a symbol.
+    /// Consume `symbol` or return a syntax error.
     fn expect(&mut self, symbol: &str) -> Result<()> {
-        match self.symbol(symbol) {
-            true => Ok(()),
-            false => Err(problem(format!("Expected {symbol} at {}", self.place()))),
+        if self.symbol(symbol) {
+            Ok(())
+        } else {
+            Err(problem(format!("Expected {symbol} at {}", self.place())))
         }
     }
 
-    /// One level around something `inner` levels deep, refused past the deepest.
+    /// Increment `inner` depth by 1, rejecting expressions that exceed [`DEEPEST`].
     fn level(&self, inner: usize) -> Result<usize> {
-        match inner < DEEPEST {
-            true => Ok(inner + 1),
-            false => Err(self.too_deep()),
+        if inner < DEEPEST {
+            Ok(inner + 1)
+        } else {
+            Err(self.too_deep())
         }
     }
 
-    /// What an expression deeper than the deepest is refused with.
+    /// Build a depth-limit error at the current parser position.
     fn too_deep(&self) -> crate::Error {
         problem(format!("The expression is more than {DEEPEST} levels deep at {} (a defined name as deep as its own expression): write it with fewer", self.place()))
     }
 
-    /// Read what `read` reads one level further in, refused before it is read past the deepest.
+    /// Invoke `read` at `nested + 1`, rejecting before recursing past [`DEEPEST`].
     fn inside(&mut self, read: fn(&mut Self) -> Result<Parsed>) -> Result<Parsed> {
         if self.nested + 1 >= DEEPEST {
             return Err(self.too_deep());
@@ -227,9 +227,8 @@ impl Parser<'_> {
         parsed
     }
 
-    /// Why `left.` and the names after it, the dot `at`, are refused: a branch named in part, or a
-    /// function called as another language calls it (np.sqrt(x), x.sum()).
-    // Kept out of postfix, which every nested expression goes through, so as not to deepen its frame.
+    /// Build a targeted error for unsupported dotted access `left.<dotted>` (method call or dotted branch name).
+    // Kept out of `postfix` so error formatting does not inflate the recursive stack frame.
     #[inline(never)]
     fn dotted_name(&self, left: &str, at: &str) -> crate::Error {
         let dotted = self.dotted();
@@ -241,7 +240,7 @@ impl Parser<'_> {
         problem(format!("Only `sample` supports dotted field access, as in `sample.era` (at {at}): name a branch in full (e.g. `Jet_pt`) and select elements with a mask (`Jet_pt[good_jet]`); if a branch name contains a dot, write `branch('{left}.{dotted}')`"))
     }
 
-    /// The dotted name that begins at the next token, `obj.m_state.fPt` of `….obj.m_state.fPt`.
+    /// Collect the dotted identifier sequence starting at `self.at` (e.g., `obj.m_state.fPt`).
     fn dotted(&self) -> String {
         let mut parts = Vec::new();
         let mut at = self.at;
@@ -255,7 +254,7 @@ impl Parser<'_> {
         parts.join(".")
     }
 
-    /// A chain of one binary operator level, built left to right.
+    /// Parse a left-associative binary operator chain.
     fn chain(
         &mut self,
         next: fn(&mut Self) -> Result<Parsed>,
@@ -270,21 +269,21 @@ impl Parser<'_> {
         Ok((left, depth))
     }
 
-    /// A whole expression: `and-expression (or and-expression)*`.
+    /// Parse `and-expression (or and-expression)*`.
     fn expression(&mut self) -> Result<Parsed> {
         self.chain(Self::both, |parser| {
             parser.word("or").then_some(Operator::Or)
         })
     }
 
-    /// `not-expression (and not-expression)*`.
+    /// Parse `not-expression (and not-expression)*`.
     fn both(&mut self) -> Result<Parsed> {
         self.chain(Self::negation, |parser| {
             parser.word("and").then_some(Operator::And)
         })
     }
 
-    /// `not not-expression`, or a comparison.
+    /// Parse `not not-expression` or a comparison.
     fn negation(&mut self) -> Result<Parsed> {
         if self.word("not") {
             let (inner, depth) = self.inside(Self::negation)?;
@@ -293,7 +292,7 @@ impl Parser<'_> {
         self.comparison()
     }
 
-    /// The members of a bracketed list, closed by `close`, each a whole expression; the deepest.
+    /// Parse comma-separated expressions terminated by `close`, returning them and the max depth.
     fn members(&mut self, close: &str) -> Result<(Vec<Expression>, usize)> {
         let (mut members, mut depth) = (Vec::new(), 0);
         while !self.symbol(close) {
@@ -441,12 +440,12 @@ impl Parser<'_> {
     }
 }
 
-/// Read one expression, refusing anything left over after it.
+/// Parse a single expression, rejecting any trailing tokens.
 pub fn parse(text: &str) -> Result<Expression> {
     parsed(text, &|_| 1).map(|(expression, _)| expression)
 }
 
-/// Read one expression, and how many levels deep it is with each name as deep as `named` says.
+/// Parse an expression and compute its total nesting depth using `named` for identifier depths.
 pub(crate) fn parsed(text: &str, named: &dyn Fn(&str) -> usize) -> Result<Parsed> {
     let mut parser = Parser {
         tokens: tokens(text)?,

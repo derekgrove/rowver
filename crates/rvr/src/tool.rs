@@ -1,5 +1,5 @@
-//! `rvr tool FILE`: list a file's tool keys, or set, write out or drop one, in the file itself
-//! (docs/SPEC.md §8.11).
+//! `rvr tool FILE`: lists, reads, sets, or drops custom top-level tool keys in an `.rvr` header
+//! in place (docs/SPEC.md §8.11).
 
 use crate::options::Options;
 use rowver::change::Change;
@@ -16,14 +16,14 @@ pub(crate) const USAGE: &str = "usage:
       KEY's object, to OUT.json (written over once you say so, or with --force) or standard output
   rvr tool FILE KEY... --drop [--force | -f]    drop KEY (or each KEY named), once you say so, or with --force";
 
-/// `rvr tool` with its options: the exit status (2 for a wrong use of it).
+/// Entry point for `rvr tool`; returns exit status (`2` for invalid CLI usage).
 pub fn main(options: &Options) -> u8 {
     let words = options.plain();
     let acts: Vec<&str> = ["--set", "--get", "--drop"]
         .into_iter()
         .filter(|flag| options.has(flag))
         .collect();
-    // A word with a dash is a key's name right after FILE, and after it the name of another to drop: anywhere else, a flag mistyped.
+    // Dash-prefixed tokens are allowed as KEY right after FILE (and as extra keys under `--drop`); elsewhere treat as typos.
     let mut numbered = words.iter().enumerate();
     let mistyped = numbered.find(|(at, word)| {
         (*at == 0 || (*at > 1 && acts != ["--drop"])) && crate::options::short(word)
@@ -32,7 +32,7 @@ pub fn main(options: &Options) -> u8 {
         return crate::wrong("tool", &format!("{word} is not one of its flags (a tool key whose name begins with - is named right after FILE)"));
     }
     let (file, force) = (Path::new(words[0]), options.has("--force"));
-    // -f right after FILE is the key's name (SPEC §5.1.2): said where the force was meant.
+    // `-f` immediately after FILE is parsed as KEY (SPEC §5.1.2); append a hint if the user likely meant `--force`.
     let meant = match words.get(1) {
         Some(&"-f") => {
             " (-f right after FILE is taken as KEY: give it after KEY, or write --force)"
@@ -44,7 +44,7 @@ pub fn main(options: &Options) -> u8 {
         (Some(key), ["--set"], 2) => set(file, key, Path::new(options.value("--set").unwrap_or_default()), force),
         (Some(key), ["--get"], 2 | 3) => get(file, key, words.get(2).map(Path::new), force),
         (Some(_), ["--drop"], _) => {
-            // A key named twice is dropped once.
+            // Deduplicate repeated key names while preserving order.
             dropped(file, &once(words[1..].iter().copied()), force)
         }
         (None, _, _) => return crate::wrong("tool", "give the tool key's name, KEY, before --set, --get or --drop"),
@@ -52,19 +52,22 @@ pub fn main(options: &Options) -> u8 {
         (Some(_), [_, _, ..], _) => return crate::wrong("tool", "give one of --set, --get and --drop"),
         (Some(_), _, _) => return crate::wrong("tool", &format!("only --get takes a word after KEY, the file it writes, and --drop more keys{meant}")),
     };
-    // Said when the file has no key -f: the force was meant.
+    // Append the `-f` hint only when the file does not actually contain a tool key literally named `"-f"`.
     let keyless = || {
         let keys = rowver::rvr::header_text(file).and_then(|text| rowver::rvr::tool_texts(&text));
         keys.is_ok_and(|keys| keys.iter().all(|(key, _)| key != "-f"))
     };
-    let done = done.map_err(|why| match !meant.is_empty() && keyless() {
-        true => format!("{why}{meant}"),
-        false => why,
+    let done = done.map_err(|why| {
+        if !meant.is_empty() && keyless() {
+            format!("{why}{meant}")
+        } else {
+            why
+        }
     });
     crate::report("tool", done.map(|()| 0))
 }
 
-/// These names in order, each once.
+/// Deduplicates `names` in first-seen order.
 fn once<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     let mut once = Vec::new();
     for name in names {
@@ -75,7 +78,7 @@ fn once<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     once
 }
 
-/// `text` in double quotes as Python reads a string: `"` and `\` escaped, each character outside printable ASCII by its code (`\u202e`, `\U0001f600`).
+/// Formats `text` as a double-quoted Python string literal, escaping non-printable ASCII as `\u`/`\U`.
 fn quoted(text: &str) -> String {
     let mut out = String::from('"');
     for c in text.chars() {
@@ -89,20 +92,21 @@ fn quoted(text: &str) -> String {
     out + "\""
 }
 
-/// Whether `key` holds a character outside printable ASCII, which a terminal may hide or turn about.
+/// Returns whether `key` contains characters outside printable ASCII (e.g., control or bidi characters).
 fn unplain(key: &str) -> bool {
     !key.chars().all(|c| matches!(c, ' '..='~'))
 }
 
-/// `key` as it is shown: as it is, or `quoted` when it holds a character outside printable ASCII.
+/// Formats `key` for terminal display, quoting it if it contains non-printable ASCII characters.
 fn seen(key: &str) -> String {
-    match unplain(key) {
-        true => quoted(key),
-        false => key.to_owned(),
+    if unplain(key) {
+        quoted(key)
+    } else {
+        key.to_owned()
     }
 }
 
-/// The tool keys of the header `text` of `file`, by name, each with its object's bytes as they lie there.
+/// Extracts all top-level tool keys and their raw JSON byte slices from header `text`.
 fn keys(file: &Path, text: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     let spans = rowver::rvr::tool_texts(text).map_err(|e| rowver::plain(file, &e))?;
     Ok(spans
@@ -111,7 +115,7 @@ fn keys(file: &Path, text: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
         .collect())
 }
 
-/// The bytes of the tool key `key`'s object, as the header `text` of `file` holds them: refused when it holds more than one.
+/// Extracts the raw JSON bytes of tool key `key` from `text`, failing if missing or duplicated.
 fn held(file: &Path, text: &[u8], key: &str) -> Result<Vec<u8>, String> {
     let mut copies: Vec<Vec<u8>> = keys(file, text)?
         .into_iter()
@@ -125,13 +129,13 @@ fn held(file: &Path, text: &[u8], key: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// The header text of the file at `file`, and why the header keeps the file from opening, when it does.
+/// Reads the raw header text of `file`, along with any header-validation error preventing normal open.
 fn opened(file: &Path) -> Result<(Vec<u8>, Option<rowver::Error>), String> {
     let refused = match Reader::open(file).and_then(|reader| reader.header_text()) {
         Ok(text) => return Ok((text, None)),
         Err(e) => e,
     };
-    // A header a key breaks is read as it lies, so that its keys are listed, written out and dropped.
+    // Fall back to reading raw header bytes so broken tool keys can still be inspected or dropped.
     let text = rowver::rvr::header_text(file).map_err(|_| rowver::plain(file, &refused))?;
     match rowver::rvr::checked_header(&text) {
         Err(why) => Ok((text, Some(why))),
@@ -139,12 +143,12 @@ fn opened(file: &Path) -> Result<(Vec<u8>, Option<rowver::Error>), String> {
     }
 }
 
-/// How many bytes a tool key's object will take in a header: its JSON, written compactly.
+/// Returns the compact JSON byte length of `value`.
 fn size(value: &Value) -> usize {
     serde_json::to_string(value).map_or(0, |text| text.len())
 }
 
-/// List the file's tool keys, each with its size.
+/// Lists all tool keys and sizes in `file`, plus recovery advice if bad tool keys prevent opening.
 fn list(file: &Path) -> Result<(), String> {
     let (text, broken) = opened(file)?;
     let keys = keys(file, &text)?;
@@ -161,8 +165,7 @@ fn list(file: &Path) -> Result<(), String> {
             }
         }
     }
-    // A header that does not open, said after its keys, with the key whose drop alone lets it open,
-    // else whether dropping its keys would; a §1 break under the format's own keys is no key's.
+    // If the header failed validation, identify which tool key(s), if any, would allow it to open if dropped.
     let Some(why) = broken else {
         return Ok(());
     };
@@ -171,7 +174,7 @@ fn list(file: &Path) -> Result<(), String> {
         rowver::Error::Tool { fact, key } => (fact.clone(), Some(key.clone())),
         other => (other.to_string(), None),
     };
-    // A key held more than once is one name.
+    // Deduplicate repeated tool key names.
     let names = once(keys.iter().map(|(name, _)| name.as_str()));
     let elsewhere = under.is_some_and(|key| !names.contains(&key.as_str()));
     let opens = |without: &[&str]| !elsewhere && rowver::change::opens_without(&text, without);
@@ -181,17 +184,14 @@ fn list(file: &Path) -> Result<(), String> {
             command(file, vec![key])
         ),
         None if names.len() > 1 && opens(&names) => {
-            // Each key the header does not open without dropping; every key, when those alone would not do.
+            // Find the minimal offending subset of keys, falling back to dropping all tool keys if needed.
             let needed = |key: &&str| {
                 let mut others = names.clone();
                 others.retain(|other| other != key);
                 !opens(&others)
             };
             let needed: Vec<&str> = names.iter().copied().filter(needed).collect();
-            let drop = match opens(&needed) {
-                true => needed,
-                false => names,
-            };
+            let drop = if opens(&needed) { needed } else { names };
             println!("{shown} does not open ({said}): more than one of its tool keys breaks it, and {} takes them out", command(file, drop))
         }
         None => println!("{shown} does not open ({said})"),
@@ -199,9 +199,8 @@ fn list(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The command that drops the tool keys `keys` of `file`: rvr tool's, which names a key beginning
-/// with -- or named -f only right after FILE, and one spelled as its flags in full not at all
-/// (SPEC §5.1.2); else Python's.
+/// Formats a shell `rvr tool ... --drop` command for `keys`, falling back to `rowver.drop_tool(...)`
+/// in Python when key names collide with CLI flags or contain non-printable ASCII (SPEC §5.1.2).
 fn command(file: &Path, mut keys: Vec<&str>) -> String {
     let shown = file.display().to_string();
     let flag = |key: &&&str| {
@@ -229,7 +228,7 @@ fn command(file: &Path, mut keys: Vec<&str>) -> String {
     format!("rowver.drop_tool({}) in Python ({why})", words.join(", "))
 }
 
-/// Ask `question` at a terminal, or, with nobody there, refuse unless `force`: whether to go on.
+/// Prompts interactively unless `force` is true; returns `Err(nobody)` when non-interactive without `force`.
 fn asked(force: bool, question: &str, nobody: &str) -> Result<bool, String> {
     match (force, crate::at_terminal()) {
         (true, _) => Ok(true),
@@ -238,11 +237,10 @@ fn asked(force: bool, question: &str, nobody: &str) -> Result<bool, String> {
     }
 }
 
-/// Make DATA's object the tool key `key` of the file, asking first when it replaces one.
+/// Sets tool key `key` in `file` to the JSON object from `data`, confirming before replacing an existing key.
 fn set(file: &Path, key: &str, data: &Path, force: bool) -> Result<(), String> {
     let text = std::fs::read(data).map_err(|e| rowver::plain_io(data, &e))?;
-    // Only data that would be taken is asked about, its size as the header would hold it: a name
-    // refused is told against the file, data refused against DATA.json.
+    // Validate key and JSON payload before prompting, attributing invalid keys to `file` and invalid data to `data`.
     let value = rowver::change::tool_data(key, &text).map_err(|e| {
         let refused = match rowver::rvr::tool_key(key) {
             Ok(_) => data,
@@ -252,10 +250,10 @@ fn set(file: &Path, key: &str, data: &Path, force: bool) -> Result<(), String> {
     })?;
     let new = size(&value);
     let locked = crate::locked(file)?;
-    // Its header read once, under the lock, for the change and for the question; the new one checked before it.
+    // Read and validate the updated header under lock before prompting.
     let (change, header) =
         Change::setting(&locked, key, value).map_err(|e| rowver::plain(file, &e))?;
-    // A key held twice (written by another program) is replaced whole: every copy counted.
+    // Sum byte lengths across all copies if an external writer stored duplicate keys.
     let held: Vec<usize> = keys(file, change.text())?
         .into_iter()
         .filter(|(name, _)| name == key)
@@ -286,8 +284,7 @@ fn set(file: &Path, key: &str, data: &Path, force: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Write the tool key `key`'s object as the header holds its bytes, and a newline, to `out`
-/// (asking first when it is there), or to standard output.
+/// Writes tool key `key`'s raw JSON bytes (plus trailing newline) to `out` (confirming overwrite) or stdout.
 fn get(file: &Path, key: &str, out: Option<&Path>, force: bool) -> Result<(), String> {
     let bytes = held(file, &opened(file)?.0, key)?;
     let n = bytes.len();
@@ -302,7 +299,7 @@ fn get(file: &Path, key: &str, out: Option<&Path>, force: bool) -> Result<(), St
             file.display()
         ));
     }
-    // A file there, perhaps edited by hand, is written over only once you say so.
+    // Confirm before overwriting an existing output file.
     if let Ok(there) = std::fs::metadata(out) {
         let question = format!(
             "Write the tool key {key} of {} ({n} bytes) over {} ({} bytes)? [y/N] ",
@@ -327,7 +324,7 @@ fn get(file: &Path, key: &str, out: Option<&Path>, force: bool) -> Result<(), St
     Ok(())
 }
 
-/// What a file without the tool key `key` is told.
+/// Formats the error message when `file` has no tool key named `key`.
 fn absent(file: &Path, key: &str) -> String {
     format!(
         "{} has no tool key {key}: rvr tool {} lists its tool keys",
@@ -336,13 +333,13 @@ fn absent(file: &Path, key: &str) -> String {
     )
 }
 
-/// Drop the tool keys `keys` in one change, asking first: ones that break the header's rules too.
+/// Drops one or more tool `keys` from `file` atomically after confirmation (including malformed keys).
 fn dropped(file: &Path, keys: &[&str], force: bool) -> Result<(), String> {
     let shown = file.display();
     let locked = crate::locked(file)?;
-    // Their bytes found unparsed, so that keys the header's rules refuse are dropped, and the header left checked, before it asks.
+    // Locate raw key spans without full header parsing so malformed keys can be dropped and the result validated before prompting.
     let change = Change::dropping(&locked, keys).map_err(|e| rowver::plain(file, &e))?;
-    // A key held more than once is all its copies' bytes.
+    // Sum byte lengths across all copies of each dropped key.
     let sizes: Vec<usize> = change
         .dropped()
         .iter()

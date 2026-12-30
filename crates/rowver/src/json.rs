@@ -1,19 +1,20 @@
-//! rowver's canonical JSON, which `made.sha256` and a signature are taken of:
-//! keys sorted, no spaces, UTF-8, whole numbers as written, floats in their shortest digits.
+//! Canonical JSON formatting and strict header parsing (docs/FORMAT.md §1, §8).
+//! Canonical output sorts object keys, omits whitespace, encodes UTF-8, keeps integers
+//! verbatim, and formats floats using their shortest round-trip digits.
 
 use crate::{invalid, Error, Result};
 use serde::de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 use std::cell::Cell;
 
-/// How deep a header's arrays and objects may nest, the header itself the first.
+/// Maximum nesting depth of JSON arrays and objects, including the top-level header object.
 pub(crate) const DEEPEST: usize = 64;
 
-/// A rule of docs/FORMAT.md §1 a header breaks: the fact, and the top-level key it lies under.
+/// A docs/FORMAT.md §1 violation: the description and the top-level key it occurs under.
 type Broken = Option<(String, Option<String>)>;
 
-/// `text` parsed by the rules of docs/FORMAT.md §1 as the value at `at`, `depth` arrays and objects
-/// deep; or why it does not parse, and the rule it breaks, when it breaks one.
+/// Parses `text` under docs/FORMAT.md §1 rules at location `at` and nesting depth `depth`.
+/// Returns the serde_json error alongside any specific §1 violation recorded during parsing.
 fn parsed(
     text: &[u8],
     depth: usize,
@@ -33,9 +34,8 @@ fn parsed(
     value.map_err(|e| (e, broken.take()))
 }
 
-/// Parse a header's JSON, refusing what a plain parse lets through (docs/FORMAT.md §1): an object
-/// holding a key twice or the key `NUMBER`, arrays and objects nested deeper than 64, or a whole
-/// number written -0.
+/// Parses a header's JSON strictly per docs/FORMAT.md §1, rejecting duplicate object keys,
+/// the reserved `NUMBER` key, nesting deeper than 64, and negative zero integers (`-0`).
 pub(crate) fn strict(text: &[u8]) -> Result<Value> {
     parsed(text, 1, At::Top).map_err(|(e, broken)| match broken {
         Some((fact, under)) => Error::Breaks {
@@ -48,8 +48,7 @@ pub(crate) fn strict(text: &[u8]) -> Result<Value> {
     })
 }
 
-/// Parse `text`, the object of the tool key `key`, as a header's own rules parse it (docs/FORMAT.md
-/// §1), nested from where it lies in the header: 2 deep.
+/// Parses a tool key's JSON payload strictly per docs/FORMAT.md §1 at nesting depth 2.
 pub(crate) fn strict_tool(text: &[u8], key: &str) -> Result<Value> {
     parsed(text, 2, At::Key(&At::Top, key)).map_err(|(e, broken)| match broken {
         Some((fact, _)) => invalid(format!("tool key {key} violates docs/FORMAT.md §1: {fact} (line {}, column {}): format its value per §1", e.line(), e.column())),
@@ -57,7 +56,7 @@ pub(crate) fn strict_tool(text: &[u8], key: &str) -> Result<Value> {
     })
 }
 
-/// Where a value is in the header, written out only when it is refused.
+/// Path to a value within the header, formatted only when reporting an error.
 #[derive(Clone, Copy)]
 enum At<'a> {
     Top,
@@ -66,7 +65,7 @@ enum At<'a> {
 }
 
 impl<'a> At<'a> {
-    /// The top-level key this value lies under.
+    /// Returns the top-level header key containing this path, if any.
     fn top(&self) -> Option<&'a str> {
         match *self {
             At::Top => None,
@@ -75,7 +74,7 @@ impl<'a> At<'a> {
         }
     }
 
-    /// Whether this object's keys are names, as `made.files` and a sample's `files` hold.
+    /// Returns whether this object maps arbitrary names (such as sample or file names).
     fn names(&self) -> bool {
         matches!(
             self,
@@ -90,7 +89,7 @@ impl<'a> At<'a> {
 
 impl std::fmt::Display for At<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        // A name, or a key not of plain letters, digits and `_`, is quoted; a field is not.
+        // Quote map names and keys containing characters outside ASCII alphanumeric or `_`.
         let field = |key: &str| {
             !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         };
@@ -105,8 +104,7 @@ impl std::fmt::Display for At<'_> {
     }
 }
 
-/// One value of the header, `depth` arrays and objects deep, at `at`; `broken` holds the rule it
-/// breaks, when it breaks one; `keyed`, once asked, whether `text`, all of it, writes the key `NUMBER`.
+/// Deserializer state for strict §1 JSON validation at a given path and nesting depth.
 #[derive(Clone, Copy)]
 struct Strict<'a> {
     depth: usize,
@@ -117,7 +115,7 @@ struct Strict<'a> {
 }
 
 impl Strict<'_> {
-    /// Refuse the value at `at`, which breaks a rule of §1 as `fact` says.
+    /// Records a §1 violation at `at` and returns the corresponding serde error.
     fn breaks<E: serde::de::Error>(self, at: At, fact: &str) -> E {
         let fact = format!("{at} {fact}");
         let error = E::custom(&fact);
@@ -125,7 +123,7 @@ impl Strict<'_> {
         error
     }
 
-    /// Whether the text writes the key `NUMBER`, looked for once.
+    /// Lazily checks whether the raw input text literally contains the reserved `NUMBER` key.
     fn keyed(self) -> bool {
         let keyed = self
             .keyed
@@ -135,17 +133,18 @@ impl Strict<'_> {
         keyed
     }
 
-    /// The depth of what an array or object holds, refused when it is too deep itself.
+    /// Returns the child nesting depth, or an error if `self.depth` exceeds `DEEPEST`.
     fn deeper<E: serde::de::Error>(self) -> std::result::Result<usize, E> {
-        match self.depth > DEEPEST {
-            true => Err(self.breaks(
+        if self.depth > DEEPEST {
+            Err(self.breaks(
                 self.at,
                 &format!(
                     "is nested {} levels deep, exceeding the maximum depth of {DEEPEST}",
                     self.depth
                 ),
-            )),
-            false => Ok(self.depth + 1),
+            ))
+        } else {
+            Ok(self.depth + 1)
         }
     }
 }
@@ -169,7 +168,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
         Ok(Value::Bool(value))
     }
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> std::result::Result<Value, E> {
-        // Only a number written with a `-` comes here; serde_json before 1.0.154 hands -0 over as 0.
+        // Only negative literals enter `visit_i64`; serde_json < 1.0.154 passes `-0` here as `0`.
         match value {
             0 => Err(self.breaks(self.at, "is written -0")),
             _ => Ok(value.into()),
@@ -205,9 +204,9 @@ impl<'de> Visitor<'de> for Strict<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Value, A::Error> {
         let mut out = Map::new();
         while let Some(key) = map.next_key::<String>()? {
-            // With arbitrary_precision (rowver's Cargo.toml turns it on), serde_json hands a number
-            // no i64 or u64 holds over as a map of one member, its digits as written; from 1.0.154
-            // on, -0 too. The key written in the text, anywhere in an object, is refused (FORMAT 1).
+            // With `arbitrary_precision`, serde_json represents arbitrary-precision numbers (and
+            // `-0` since 1.0.154) as a single-entry map keyed by `NUMBER`. Literal occurrences of
+            // that key in the JSON input are forbidden by docs/FORMAT.md §1.
             if key == NUMBER {
                 let handed = if out.is_empty() {
                     map.next_value_seed(Digits).ok()
@@ -217,8 +216,8 @@ impl<'de> Visitor<'de> for Strict<'_> {
                 let digits =
                     match handed {
                         Some(Handed::Owned(digits)) => digits,
-                        // serde_json hands its own digits over owned; were a later one to lend them,
-                        // the text tells its numbers from the key written.
+                        // serde_json passes synthetic numbers as owned strings; if a future
+                        // version borrows them, fall back to scanning the input for literal keys.
                         Some(Handed::Lent(digits)) if !self.keyed() => digits,
                         _ => return Err(self.breaks(
                             At::Key(&self.at, &key),
@@ -248,17 +247,16 @@ impl<'de> Visitor<'de> for Strict<'_> {
     }
 }
 
-/// The key serde_json hands a number over under, which no header holds (docs/FORMAT.md §1).
+/// Internal serde_json key for arbitrary-precision numbers; forbidden in headers (docs/FORMAT.md §1).
 pub(crate) const NUMBER: &str = "$serde_json::private::Number";
 
-/// How serde_json hands over a value under the key `NUMBER`: its own digits owned, text written
-/// under that key lent (any other kind is refused).
+/// Distinguishes owned digits emitted by serde_json from borrowed string values in input JSON.
 enum Handed {
     Owned(String),
     Lent(String),
 }
 
-/// The value under the key `NUMBER`, as it is handed over.
+/// Seed that captures string values under `NUMBER` while preserving owned vs. borrowed provenance.
 struct Digits;
 
 impl<'de> DeserializeSeed<'de> for Digits {
@@ -284,16 +282,14 @@ impl<'de> Visitor<'de> for Digits {
     }
 }
 
-/// A member of a JSON object's text: where its name lies (with its quotes), where its value lies,
-/// and the comma after it, when one follows.
+/// Byte ranges of a top-level JSON object member: quoted key, value, and trailing comma if any.
 pub(crate) struct Member {
     pub name: std::ops::Range<usize>,
     pub value: std::ops::Range<usize>,
     pub comma: Option<usize>,
 }
 
-/// The members of the JSON object `text` holds, found by counting brackets outside strings (their
-/// escapes passed over), their values not parsed; `None` when it is not an object so written.
+/// Scans top-level members of a JSON object without parsing values, returning `None` if malformed.
 pub(crate) fn members(text: &[u8]) -> Option<Vec<Member>> {
     let blank = |mut at: usize| {
         while text
@@ -335,7 +331,7 @@ pub(crate) fn members(text: &[u8]) -> Option<Vec<Member>> {
     }
 }
 
-/// A member's name, from its text with its quotes: as JSON reads it, or, when it does not, as it is written.
+/// Decodes a quoted JSON member name, falling back to lossy UTF-8 of the raw inner bytes.
 pub(crate) fn name(text: &[u8]) -> String {
     serde_json::from_slice(text).unwrap_or_else(|_| {
         String::from_utf8_lossy(
@@ -346,8 +342,7 @@ pub(crate) fn name(text: &[u8]) -> String {
     })
 }
 
-/// Whether `text` writes the key `NUMBER`, however it is escaped: serde_json's own numbers are
-/// never written so. Strings are found from the first quote on, each past the one before it.
+/// Returns whether raw JSON `text` literally contains an object key equal to `NUMBER` (even escaped).
 fn writes_number_key(text: &[u8]) -> bool {
     let mut at = 0;
     while let Some(open) = text[at..].iter().position(|&b| b == b'"').map(|i| at + i) {
@@ -366,7 +361,7 @@ fn writes_number_key(text: &[u8]) -> bool {
     false
 }
 
-/// Where the JSON string beginning at `at` ends, just past its closing quote.
+/// Returns the byte offset immediately after the closing quote of the JSON string starting at `at`.
 fn string_end(text: &[u8], at: usize) -> Option<usize> {
     (text.get(at) == Some(&b'"')).then_some(())?;
     let mut at = at + 1;
@@ -379,8 +374,7 @@ fn string_end(text: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-/// Where the JSON value beginning at `at` ends: a string, an array or object by its brackets, or a
-/// word or number up to what ends it.
+/// Returns the byte offset immediately after the JSON value starting at `at`.
 fn value_end(text: &[u8], at: usize) -> Option<usize> {
     match text.get(at)? {
         b'"' => string_end(text, at),
@@ -412,14 +406,14 @@ fn value_end(text: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-/// The canonical text of a value.
+/// Formats a JSON value in canonical form.
 pub(crate) fn canonical(value: &Value) -> Result<String> {
     let mut out = String::new();
     write(value, &mut out)?;
     Ok(out)
 }
 
-/// The canonical text of an object of these members, in any order.
+/// Formats an iterator of object members in canonical form with keys sorted.
 pub(crate) fn canonical_object<'a>(
     members: impl Iterator<Item = (&'a String, &'a Value)>,
 ) -> Result<String> {
@@ -428,7 +422,7 @@ pub(crate) fn canonical_object<'a>(
     Ok(out)
 }
 
-/// Append one value: objects with their keys sorted, nothing between the parts.
+/// Appends the canonical JSON representation of `value` to `out`.
 fn write(value: &Value, out: &mut String) -> Result<()> {
     match value {
         Value::Null => out.push_str("null"),
@@ -450,7 +444,7 @@ fn write(value: &Value, out: &mut String) -> Result<()> {
     Ok(())
 }
 
-/// Append an object of these members, its keys sorted.
+/// Appends a JSON object with sorted keys to `out`.
 fn write_object<'a>(
     members: impl Iterator<Item = (&'a String, &'a Value)>,
     out: &mut String,
@@ -470,23 +464,23 @@ fn write_object<'a>(
     Ok(())
 }
 
-/// Whether a number is written as a whole number, without a fraction or an exponent.
+/// Returns whether a JSON number is written as an integer (no decimal point or exponent).
 pub(crate) fn whole(number: &Number) -> bool {
     whole_text(&number.to_string())
 }
 
-/// Whether a number's text is a whole number, written without a fraction or an exponent.
+/// Returns whether a numeric string has no decimal point or exponent.
 fn whole_text(text: &str) -> bool {
     !text.contains(['.', 'e', 'E'])
 }
 
-/// A number written as a whole number from 0 to 2^64 − 1.
+/// Extracts an integer JSON value in the range `0..=u64::MAX`.
 pub(crate) fn natural(value: &Value) -> Option<u64> {
     let text = value.as_number()?.to_string();
     u64::try_from(text.parse::<i128>().ok().filter(|_| whole_text(&text))?).ok()
 }
 
-/// Spell a number: a whole number as written, a float in its shortest digits.
+/// Formats a JSON number canonically: integers verbatim, floats in shortest round-trip form.
 fn number(number: &serde_json::Number) -> Result<String> {
     let text = number.to_string();
     if !whole_text(&text) {
@@ -498,8 +492,8 @@ fn number(number: &serde_json::Number) -> Result<String> {
     Ok(text)
 }
 
-/// A float's shortest round-trip digits: in decimal from 1e-4 up to 1e16, and otherwise as
-/// `d.ddde±XX`, with `.0` on a whole number and `0.0` for zero.
+/// Formats a finite `f64` using its shortest round-trip decimal representation: fixed-point in
+/// `[1e-4, 1e16)` and `d.ddde±XX` otherwise, appending `.0` for integer values (`0.0` for zero).
 pub(crate) fn float(value: f64) -> String {
     let sign = if value.is_sign_negative() { "-" } else { "" };
     if value == 0.0 {

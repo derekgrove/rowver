@@ -1,6 +1,6 @@
-//! The native part of the Python package `rowver`: an open `.rvr` file's header and columns, each
-//! column's bytes handed to NumPy as read (a list column's offsets copied into `i64`), and the `rvr`
-//! command itself. `python/rowver` builds the Python API on these.
+//! PyO3 native extension for the `rowver` Python package: opens `.rvr` files, transfers
+//! decoded column bytes to NumPy (converting jagged offsets to `i64`), and embeds the `rvr` CLI.
+//! `python/rowver` builds the public Python API on top of this module.
 
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyException;
@@ -22,20 +22,19 @@ fn failed(error: impl std::fmt::Display) -> PyErr {
     Error::new_err(error.to_string())
 }
 
-/// A problem with the file at `path`, in plain words.
+/// Format an error against `path` in plain language as a Python `rowver.Error`.
 fn failed_at(path: &Path, error: &rowver::Error) -> PyErr {
     failed(rowver::plain(path, error))
 }
 
-/// A list column's offsets as NumPy holds them.
+/// NumPy `i64` offset array for a jagged column.
 type Offsets<'py> = Bound<'py, PyArray1<i64>>;
 
-/// One column as the file holds it: its kind, its values as little-endian bytes, and for a list
-/// column each row's start in the values, then the end of the last.
+/// Raw column tuple returned to Python: `(kind, little_endian_bytes, optional_offsets)`.
 type Column<'py> = (String, Bound<'py, PyArray1<u8>>, Option<Offsets<'py>>);
 
-/// Columns read together, handed to NumPy: list columns that share their offsets
-/// (docs/FORMAT.md §7) are handed one array of them.
+/// Convert read columns to NumPy arrays, deduplicating shared jagged offset buffers
+/// (`docs/FORMAT.md` §7) so columns backed by the same `Arc` share one NumPy array.
 fn handed(py: Python<'_>, read: Vec<Option<Held>>) -> Vec<Option<Column<'_>>> {
     let mut shared: Vec<(Arc<Vec<usize>>, Offsets<'_>)> = Vec::new();
     let mut offsets_array = |offsets: Arc<Vec<usize>>| {
@@ -55,8 +54,7 @@ fn handed(py: Python<'_>, read: Vec<Option<Held>>) -> Vec<Option<Column<'_>>> {
     read.into_iter().map(|held| held.map(&mut one)).collect()
 }
 
-/// A row number as Python gives it, any whole number: one past what an i64 holds becomes the
-/// largest i64, or the smallest for a negative one.
+/// Extract a Python integer row index into `i64`, clamping out-of-range values to `i64::MIN` / `i64::MAX`.
 fn row(at: &Bound<'_, PyAny>) -> PyResult<i64> {
     match at.extract::<i64>() {
         Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(at.py()) => {
@@ -66,14 +64,14 @@ fn row(at: &Bound<'_, PyAny>) -> PyResult<i64> {
     }
 }
 
-/// An open `.rvr` file: its header read and checked, its arrays read when asked for.
+/// An open `.rvr` file whose header has been validated and whose arrays are loaded on demand.
 #[pyclass(frozen, module = "rowver._rowver")]
 struct File {
     reader: Reader,
 }
 
 impl File {
-    /// A problem reading this file, in plain words.
+    /// Format a read error with this file's path as a Python `rowver.Error`.
     fn located(&self, error: &rowver::Error) -> PyErr {
         failed_at(self.reader.path(), error)
     }
@@ -81,7 +79,7 @@ impl File {
 
 #[pymethods]
 impl File {
-    /// Open the file at `path`, checking its header.
+    /// Open `path` and validate its header.
     #[new]
     fn new(py: Python<'_>, path: PathBuf) -> PyResult<Self> {
         match py.detach(|| Reader::open(&path)) {
@@ -95,21 +93,21 @@ impl File {
         }
     }
 
-    /// The JSON header's bytes, as the file holds them.
+    /// Raw UTF-8 JSON header bytes as stored in the file.
     #[getter]
     fn header_text<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let text = self.reader.header_text().map_err(|e| self.located(&e))?;
         Ok(PyBytes::new(py, &text))
     }
 
-    /// The names of the file's tool keys (docs/FORMAT.md §11), in the header's order.
+    /// Top-level tool key names (`docs/FORMAT.md` §11) in header order.
     fn tools(&self) -> Vec<String> {
         rowver::rvr::tool_names(self.reader.header())
             .map(str::to_owned)
             .collect()
     }
 
-    /// Every hole the header records, as (sample, file, first entry, entry after the last, kind, why).
+    /// Unread entry ranges from the header as `(sample, file, first, last, kind, why)`.
     fn holes(&self) -> Vec<(String, String, u64, u64, String, String)> {
         rowver::rvr::holes(self.reader.header())
             .into_iter()
@@ -117,14 +115,14 @@ impl File {
             .collect()
     }
 
-    /// Whether the file is empty: its header alone, with column data stripped by `rvr empty`.
+    /// True if column data was stripped by `rvr empty`.
     #[getter]
     fn empty(&self) -> bool {
         self.reader.empty()
     }
 
-    /// Rows `start..stop` of the columns (or `sample`, `entry`) of these names, the columns' chunks
-    /// that hold them decoded in one pool of threads; `None` for a name the file holds no column of.
+    /// Decode rows `start..stop` for the requested columns (or `sample`/`entry`) using a thread pool;
+    /// returns `None` entries for names not present in the file.
     fn rows<'py>(
         &self,
         py: Python<'py>,
@@ -140,13 +138,13 @@ impl File {
         Ok(handed(py, read.map_err(|e| self.located(&e))?))
     }
 
-    /// Each chunk's first row and the row after its last, in order (docs/FORMAT.md §7).
+    /// Row index bounds `(first, end)` for each chunk in file order (`docs/FORMAT.md` §7).
     fn chunks(&self) -> PyResult<Vec<(usize, usize)>> {
         self.reader.chunk_spans().map_err(|e| self.located(&e))
     }
 
-    /// All rows of the named columns (or `sample`, `entry`): stored chunks are decoded in a thread
-    /// pool and derived columns are evaluated together; `None` for missing column names.
+    /// Decode all rows of the named columns (or `sample`/`entry`) in a thread pool and evaluate
+    /// requested derived columns; returns `None` entries for missing names.
     fn columns<'py>(
         &self,
         py: Python<'py>,
@@ -157,8 +155,7 @@ impl File {
     }
 }
 
-/// Check a file completely, as `rvr validate` does: its rows and columns, or `Error` saying what
-/// is wrong.
+/// Fully validate `path` (as `rvr validate` does), returning `(rows, columns)` or raising `Error`.
 #[pyfunction]
 fn validate(py: Python<'_>, path: PathBuf) -> PyResult<(usize, usize)> {
     let checked = py.detach(|| rowver::rvr::validate_file(&path));
@@ -166,10 +163,10 @@ fn validate(py: Python<'_>, path: PathBuf) -> PyResult<(usize, usize)> {
     Ok((summary.rows, summary.columns))
 }
 
-/// Make the JSON object `text` holds the tool key `key` of the file at `path` (docs/SPEC.md §11.9).
+/// Set top-level tool key `key` on `path` to the JSON object in `text` (`docs/SPEC.md` §11.9).
 #[pyfunction]
 fn set_tool(py: Python<'_>, path: PathBuf, key: String, text: Vec<u8>) -> PyResult<()> {
-    // A refused key is said of the file; a refused value, of the value: "the value given for the tool key k …".
+    // Report invalid key names against the file path, and invalid JSON payloads against the given value.
     let value =
         rowver::change::tool_data(&key, &text).map_err(|e| match rowver::rvr::tool_key(&key) {
             Ok(()) => failed(format!("the value given for {e}")),
@@ -179,8 +176,7 @@ fn set_tool(py: Python<'_>, path: PathBuf, key: String, text: Vec<u8>) -> PyResu
     py.detach(set).map_err(|e| failed_at(&path, &e))
 }
 
-/// Drop the tool keys `keys` of the file at `path` in one change: each one's bytes as the header
-/// held them, every copy of a key held more than once.
+/// Drop `keys` from `path` in one atomic update, returning the raw JSON bytes of every removed copy.
 #[pyfunction]
 fn drop_tool<'py>(
     py: Python<'py>,
@@ -194,14 +190,14 @@ fn drop_tool<'py>(
     Ok(dropped.iter().map(objects).collect())
 }
 
-/// One argument to `rvr`: text, or the bytes the system gave (`os.fsencode`).
+/// A CLI argument passed from Python, either a UTF-8 string or raw OS bytes (`os.fsencode`).
 #[derive(FromPyObject)]
 enum Arg {
     Bytes(Vec<u8>),
     Text(String),
 }
 
-/// Run `rvr` with these arguments, as the command does; its exit status.
+/// Run the embedded `rvr` CLI with `args` and return its exit code.
 #[pyfunction(name = "rvr")]
 fn run_rvr(py: Python<'_>, args: Vec<Arg>) -> u8 {
     let args: Vec<std::ffi::OsString> = args
@@ -216,13 +212,13 @@ fn run_rvr(py: Python<'_>, args: Vec<Arg>) -> u8 {
         .collect();
     py.detach(|| {
         let code = ::rvr::run(&args);
-        // A Rust binary flushes its standard output on exit; inside Python nothing would.
+        // Explicitly flush Rust stdout because Python will not flush Rust's buffered stdout on exit.
         let _ = std::io::Write::flush(&mut std::io::stdout());
         code
     })
 }
 
-/// Make a closed output pipe end the process quietly, as the `rvr` command does.
+/// Configure broken stdout pipes to exit quietly with status 141, matching the standalone `rvr` binary.
 #[pyfunction]
 fn quiet_on_closed_pipe() {
     ::rvr::quiet_on_closed_pipe();

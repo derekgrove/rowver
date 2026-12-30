@@ -1,6 +1,5 @@
-//! The samples and files a header records (docs/FORMAT.md §3, §5, §6, §6.1, §6.2): their records
-//! on opening; in full validation, the event choice made again with the holes and counts against
-//! it, then each row's sample and entry.
+//! Validation of sample, file, hole, total, and event-selection metadata (docs/FORMAT.md §3, §5, §6),
+//! plus row-by-row `sample` and `entry` array verification during full validation.
 
 use super::{count, exactly, items, list, nonempty, object, text, whole_count, MEND};
 use crate::choice::{per_file, Events};
@@ -9,14 +8,14 @@ use crate::{invalid, Result};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
-/// Which entries of one file a press read: the first ones, or those a random choice picked.
+/// Entries selected from one source file: either a prefix `0..n` or sorted random indices.
 pub(super) enum Read {
     Below(u64),
     Chosen(Vec<u64>),
 }
 
 impl Read {
-    /// How many of its entries lie in `[first, last)`.
+    /// Counts how many selected entries fall in `[first, last)`.
     fn within(&self, first: u64, last: u64) -> u64 {
         match self {
             Read::Below(read) => last.min(*read).saturating_sub(first),
@@ -27,7 +26,7 @@ impl Read {
         }
     }
 
-    /// Whether it holds `entry`.
+    /// Returns whether `entry` is among the selected entries.
     fn holds(&self, entry: u64) -> bool {
         match self {
             Read::Below(read) => entry < *read,
@@ -36,7 +35,7 @@ impl Read {
     }
 }
 
-/// Whether a press read a file of these holes, as `rvr::read_file` says.
+/// Returns whether a source file with `read` entries and `holes` was actually read (contributes totals).
 pub(super) fn read_file(read: &Read, holes: &[(u64, u64)]) -> bool {
     let lost = holes
         .iter()
@@ -49,12 +48,10 @@ pub(super) fn read_file(read: &Read, holes: &[(u64, u64)]) -> bool {
     )
 }
 
-/// What the choice read of each file, by sample and path, with the file's holes.
+/// Map from `(sample, file_path)` to its selected entries and hole ranges.
 pub(super) type Reads<'a> = HashMap<(&'a str, &'a str), (Read, Vec<(u64, u64)>)>;
 
-/// A file record's holes: each exactly `{entries: [first, last], kind, why}`, `first < last`, in
-/// entry order and apart, every one below `limit`, of a kind of the list and with a reason. No
-/// `holes` key is no holes; an empty list is refused, as a press leaves the key out.
+/// Validates a file record's optional `holes` list (docs/FORMAT.md §6.2) and returns its sorted disjoint ranges.
 fn holes(record: &Value, place: &str, limit: u64) -> Result<Vec<(u64, u64)>> {
     let Some(held) = record.get("holes") else {
         return Ok(Vec::new());
@@ -92,7 +89,7 @@ fn holes(record: &Value, place: &str, limit: u64) -> Result<Vec<(u64, u64)>> {
     Ok(out)
 }
 
-/// A sample's files in row order, as `data.files` names them, with each one's record.
+/// Returns a sample's `(path, made_file_record)` pairs in `data.files` order.
 fn ordered<'a>(data: &'a Value, made: &'a Value, sample: &'a str) -> Vec<(&'a str, &'a Value)> {
     let records = &made["files"][sample]["files"];
     entries(data, sample)
@@ -103,29 +100,27 @@ fn ordered<'a>(data: &'a Value, made: &'a Value, sample: &'a str) -> Vec<(&'a st
         .collect()
 }
 
-/// The entries of `data.files` of the sample `sample`, in order.
+/// Iterates over `data.files` entries belonging to `sample`, in order.
 fn entries<'a>(data: &'a Value, sample: &'a str) -> impl Iterator<Item = &'a Value> {
     items(&data["files"])
         .iter()
         .filter(move |file| file["sample"] == sample)
 }
 
-/// What a sample's event choice says a press read: each file's first entries, or a random choice
-/// to make again (its n and seed, and each file's entries and take).
+/// Validated per-file entry selection plan for a sample: either prefix counts or random selection parameters.
 enum Counted {
     Below(Vec<u64>),
     Random(u64, u64, Vec<u64>, Vec<u64>),
 }
 
-/// The refusal of a file's `what` (stop, take) that its sample's event choice does not give.
+/// Builds an error reporting that file `path`'s `stop` or `take` disagrees with `sample.events`.
 fn wrong(place: &str, path: &str, what: &str) -> crate::Error {
     invalid(format!(
         "{place}: the file {path}'s {what} is not what {place} gives (docs/FORMAT.md §6.1): {MEND}"
     ))
 }
 
-/// The `events` record of `sample` checked against the entries, stop and take of each of its
-/// `files`: what it says a press read.
+/// Checks `made.files[sample].events` against per-file `entries`, `stop`, and `take` fields.
 fn counted(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Counted> {
     let place = &events_of(sample);
     let entries: Vec<u64> = files
@@ -145,9 +140,10 @@ fn counted(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Count
             if planned.stop == Some(0) {
                 return Err(invalid(format!("{place}: the file {path} is listed, and the first N never reach it (its stop would be 0), so it is left out of data.files and made.files (docs/FORMAT.md §3): {MEND}")));
             }
-            match field(record, "stop") != planned.stop || field(record, "take").is_some() {
-                true => Err(wrong(place, path, "stop")),
-                false => Ok(planned.read),
+            if field(record, "stop") != planned.stop || field(record, "take").is_some() {
+                Err(wrong(place, path, "stop"))
+            } else {
+                Ok(planned.read)
             }
         }).collect::<Result<_>>().map(Counted::Below),
         Events::Random { n, seed } => {
@@ -166,12 +162,12 @@ fn counted(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Count
     }
 }
 
-/// Where a sample's event choice is recorded.
+/// Formats the diagnostic header path for a sample's `events` field.
 fn events_of(sample: &str) -> String {
     format!("made.files[{sample:?}].events")
 }
 
-/// What a press read of each of the `files` of `sample`, a random choice made again.
+/// Materializes the selected entries for each file of `sample`, re-running random selection if needed.
 fn reads(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Vec<Read>> {
     let (n, seed, entries, taken) = match counted(files, made, sample)? {
         Counted::Below(read) => return Ok(read.into_iter().map(Read::Below).collect()),
@@ -186,13 +182,12 @@ fn reads(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Vec<Rea
     Ok(chosen.into_iter().map(Read::Chosen).collect())
 }
 
-/// The refusal of counts that add up past what a count holds.
+/// Builds an overflow error when summed counts exceed `u64::MAX`.
 fn past(what: &str) -> crate::Error {
     invalid(format!("{what} add up past 2^64, and every count is from 0 to 2^63 − 1 (docs/FORMAT.md §1): {MEND}"))
 }
 
-/// Refuse a metadata value that is none of text, whole numbers, finite floats, `true` and
-/// `false`, and lists and objects of those.
+/// Recursively validates that a sample metadata value contains only allowed JSON types and in-range numbers.
 fn metadata_value(value: &Value, place: &str) -> Result<()> {
     match value {
         Value::Null => Err(invalid(format!("{place} is null, and metadata holds text, whole numbers, finite floats, true and false, and lists and objects of those (docs/FORMAT.md §6): {MEND}"))),
@@ -204,7 +199,7 @@ fn metadata_value(value: &Value, place: &str) -> Result<()> {
     }
 }
 
-/// A total's value: a finite double written as one, with a `.` or an exponent.
+/// Validates a `[totals]` entry: a finite JSON float written with a decimal point or exponent.
 pub(super) fn total(value: &Value, place: &str) -> Result<f64> {
     let number = value.as_number().filter(|n| !crate::json::whole(n));
     number.and_then(serde_json::Number::as_f64).filter(|v| v.is_finite()).ok_or_else(|| {
@@ -212,7 +207,7 @@ pub(super) fn total(value: &Value, place: &str) -> Result<f64> {
     })
 }
 
-/// Check one file record of `made.files[sample].files`; whether it has holes.
+/// Validates one file entry under `made.files[sample].files`, returning whether it has any holes.
 fn file_record(record: &Value, place: &str) -> Result<bool> {
     let fields = ["tree", "uuid", "entries", "stop", "take", "holes", "totals"];
     exactly(record, place, &fields, &["stop", "take", "holes", "totals"])?;
@@ -244,8 +239,7 @@ fn file_record(record: &Value, place: &str) -> Result<bool> {
     Ok(holed)
 }
 
-/// Check the samples and files the header records against each other, without the arrays or
-/// the study's texts (docs/FORMAT.md §12, "On opening").
+/// Cross-checks `data.samples`, `data.files`, and `made.files` during header validation (docs/FORMAT.md §12).
 pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
     let rows = count(data, "data", "rows")?;
     let (mut names, mut seen, mut sum) = (Vec::new(), HashSet::new(), 0_usize);
@@ -294,7 +288,7 @@ pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
         }
         listed.entry(sample).or_default().push((path, held));
     }
-    // The totals' names: those any file record holds; every sample's metadata holds each.
+    // Collect all total names appearing on any file record; every sample metadata must declare them.
     let totals: std::collections::BTreeSet<&str> = sources
         .values()
         .filter_map(|source| source["files"].as_object())
@@ -347,8 +341,7 @@ pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Check a sample's totals: its metadata holds each of `totals`, its files' summed from +0.0 in
-/// the order of `data.files` (a file without one adds nothing; a sample no file of which holds it, 0.0).
+/// Verifies each sample-level total equals the sum of its per-file totals in `data.files` order (starting from `+0.0`).
 fn sums(
     records: &Map<String, Value>,
     metadata: &Map<String, Value>,
@@ -369,9 +362,8 @@ fn sums(
     Ok(())
 }
 
-/// The event choice made again for every sample, each hole holding a chosen entry, totals only on
-/// a file the press read an entry of, and `events_read` and `events_missing` exact: what each
-/// file's rows may hold.
+/// Re-runs event selection for every sample and validates hole membership, `totals` presence,
+/// `events_read`, `events_missing`, and per-file row upper bounds.
 pub(super) fn choices(header: &Value) -> Result<Reads<'_>> {
     let (data, made) = (&header["data"], &header["made"]);
     let mut out = Reads::new();
@@ -379,7 +371,7 @@ pub(super) fn choices(header: &Value) -> Result<Reads<'_>> {
         let name = sample["name"].as_str().unwrap_or_default();
         let place = format!("made.files[{name:?}]");
         let files = ordered(data, made, name);
-        // Each file's rows, of the entries `ordered` takes: no more than the entries read of it, an empty file's too.
+        // Check each file's row count does not exceed selected non-hole entries (including for empty files).
         let rows = entries(data, name).map(|file| file["rows"].as_u64().unwrap_or(0));
         let (mut chosen, mut missing) = (0_u64, 0_u64);
         let read = reads(&files, made, name)?;
@@ -416,7 +408,7 @@ pub(super) fn choices(header: &Value) -> Result<Reads<'_>> {
     Ok(out)
 }
 
-/// How many entries the event choice chose in each of `holes(header)`.
+/// Returns the number of selected entries falling inside each hole returned by `rvr::holes(header)`.
 pub fn chosen_in_holes(header: &Value) -> Result<Vec<u64>> {
     let (data, made) = (&header["data"], &header["made"]);
     let mut out = Vec::new();
@@ -438,23 +430,22 @@ pub fn chosen_in_holes(header: &Value) -> Result<Vec<u64>> {
     Ok(out)
 }
 
-/// Each row checked against the samples and files, a few rows at a time in row order: the sample
-/// index running through the samples in order, and each file's entries strictly increasing, each
-/// chosen and in no hole.
+/// Streaming validator for `data.sample` and `data.entry` chunks in row order: verifies sample
+/// indices match chunk boundaries and per-file entries are strictly increasing, selected, and non-hole.
 pub(super) struct Rows<'h, 'r> {
-    /// Each of `data.files`, in order.
+    /// Source files from `data.files` in row order.
     files: Vec<FileRows<'h, 'r>>,
-    /// The file the rows have come to, and the entry last seen of it.
+    /// Index of the current file and the last entry seen within it.
     file: usize,
     previous: Option<i64>,
 }
 
-/// The rows of one of `data.files`.
+/// Row range and selection state for a single entry in `data.files`.
 struct FileRows<'h, 'r> {
-    /// The row after its last.
+    /// Exclusive ending row index for this file.
     end: usize,
     path: &'h str,
-    /// What the event choice read of it, and its holes.
+    /// Selected entries and hole ranges for this file.
     read: &'r Read,
     holes: &'r [(u64, u64)],
 }
@@ -484,7 +475,7 @@ impl<'h, 'r> Rows<'h, 'r> {
         })
     }
 
-    /// The sample index of a chunk's rows from `first`, as `i4` values: the chunk lies in sample `at`.
+    /// Checks that all `i4` values in a `data.sample` chunk equal sample index `at`.
     pub(super) fn sample(&self, at: usize, first: usize, values: &[u8]) -> Result<()> {
         for (offset, value) in values.chunks_exact(4).enumerate() {
             let held = i32::from_le_bytes(value.try_into().unwrap_or_default()) as i64;
@@ -495,7 +486,7 @@ impl<'h, 'r> Rows<'h, 'r> {
         Ok(())
     }
 
-    /// The entries of rows from `first` (taken in row order), as `i8` values.
+    /// Checks that all `i8` values in a `data.entry` chunk are strictly increasing per file, selected, and outside holes.
     pub(super) fn entry(&mut self, first: usize, values: &[u8]) -> Result<()> {
         for (offset, value) in values.chunks_exact(8).enumerate() {
             let (row, held) = (

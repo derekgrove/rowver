@@ -1,21 +1,20 @@
-//! The study a `.rvr` file carries, as text a person or rvr wrote: its `samples.toml` (what it
-//! reads, docs/SPEC.md §3) and its `samples.lock` (every file pinned, docs/FORMAT.md §6.3). Each is
-//! read on rails, and the two are checked against each other.
+//! Study specification (`samples.toml`, docs/SPEC.md §3) and lockfile (`samples.lock`,
+//! docs/FORMAT.md §6.3) parsing, validation, and cross-checking.
 
 pub mod lock;
 pub mod samples;
 
-/// Every problem a validator found in its input, and the lines that mend what was left out (a table or a header line).
+/// Validation diagnostics collected from a study file, plus lines for missing required sections/headers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Problems {
-    /// Each problem, in a sentence.
+    /// Human-readable error messages, one per issue.
     pub said: Vec<String>,
-    /// The lines to write in for what was left out.
+    /// Boilerplate lines to insert for missing required headers or tables.
     pub missing: Vec<&'static str>,
 }
 
 impl Problems {
-    /// One problem.
+    /// Creates a `Problems` containing a single message.
     pub(crate) fn one(said: impl Into<String>) -> Self {
         Problems {
             said: vec![said.into()],
@@ -23,7 +22,7 @@ impl Problems {
         }
     }
 
-    /// One more problem, unless it was said already (as by each era of one sample).
+    /// Appends a problem message unless an identical message was already recorded.
     fn say(&mut self, said: impl Into<String>) {
         let said = said.into();
         if !self.said.contains(&said) {
@@ -31,17 +30,18 @@ impl Problems {
         }
     }
 
-    /// `Ok(value)` when nothing was found, else the problems.
+    /// Returns `Ok(value)` if no problems were recorded, otherwise `Err(self)`.
     fn or<T>(self, value: T) -> Result<T, Problems> {
-        match self.said.is_empty() && self.missing.is_empty() {
-            true => Ok(value),
-            false => Err(self),
+        if self.said.is_empty() && self.missing.is_empty() {
+            Ok(value)
+        } else {
+            Err(self)
         }
     }
 }
 
 impl std::fmt::Display for Problems {
-    /// One problem a line, what is missing first.
+    /// Formats one problem per line, listing missing headers/tables first.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let missing = (!self.missing.is_empty()).then(|| {
             format!(
@@ -64,12 +64,12 @@ impl std::fmt::Display for Problems {
 
 pub(crate) use rvr_recipe::unknown;
 
-/// The text `value` is, when it is a nonempty one.
+/// Returns the string slice if `value` is a non-empty TOML string.
 fn nonempty(value: &toml::Value) -> Option<&str> {
     value.as_str().filter(|text| !text.is_empty())
 }
 
-/// The texts `value` lists, when it is a nonempty list of nonempty ones.
+/// Returns the strings if `value` is a non-empty TOML array of non-empty strings.
 fn nonempty_texts(value: &toml::Value) -> Option<Vec<String>> {
     let list = value.as_array().filter(|list| !list.is_empty())?;
     list.iter()
@@ -77,11 +77,11 @@ fn nonempty_texts(value: &toml::Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// A local path with its `.` and `..` taken out by its text alone (no link followed), so one file written two ways is one.
+/// Lexically normalizes `.` and `..` components in a local path without resolving symlinks.
 pub fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, Path};
     let mut out = std::path::PathBuf::new();
-    // A leading ~ is the home folder, which no .. climbs out of; a folder named ~ elsewhere keeps the ./ before it.
+    // Preserve leading `~` as home shorthand (never popped by `..`); keep `./~` for literal `~` dirs.
     let home = path.components().next() == Some(Component::Normal("~".as_ref()));
     for (at, part) in path.components().enumerate() {
         match part {
@@ -104,7 +104,7 @@ pub fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     out
 }
 
-/// Whether `text` is `YYYY-MM-DDTHH:MM:SSZ`, a real date and time.
+/// Returns whether `text` is a valid UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SSZ`.
 pub(crate) fn utc(text: &str) -> bool {
     let form = b"0000-00-00T00:00:00Z";
     let fits = |(c, form): (u8, &u8)| match form {
@@ -127,7 +127,7 @@ pub(crate) fn utc(text: &str) -> bool {
     (1..=days).contains(&day) && n(11..13) < 24 && n(14..16) < 60 && n(17..19) < 60
 }
 
-/// The folder and name of a path or URL of `files` (`.` for a bare name, `/` for one at the root).
+/// Splits a file path or URL into `(directory, filename)`, using `.` for bare names and `/` at root.
 pub fn split(asked: &str) -> (&str, &str) {
     match asked.rsplit_once('/') {
         Some(("", name)) => ("/", name),
@@ -136,7 +136,7 @@ pub fn split(asked: &str) -> (&str, &str) {
     }
 }
 
-/// A file's path or URL from its folder and name, as `split` parts them.
+/// Rejoins `(folder, name)` as split by `split`.
 pub fn join(folder: &str, name: &str) -> String {
     match folder {
         "/" => format!("/{name}"),
@@ -144,7 +144,7 @@ pub fn join(folder: &str, name: &str) -> String {
     }
 }
 
-/// Whether `name` matches `pattern`, where `*` is any run of characters and `?` one character.
+/// Matches `name` against glob `pattern` (`*` matches any sequence of chars, `?` matches any single char).
 pub fn matches(pattern: &str, name: &str) -> bool {
     let (p, n): (Vec<char>, Vec<char>) = (pattern.chars().collect(), name.chars().collect());
     let (mut pi, mut ni, mut star, mut mark) = (0, 0, None, 0);
@@ -163,7 +163,7 @@ pub fn matches(pattern: &str, name: &str) -> bool {
     p[pi..].iter().all(|c| *c == '*')
 }
 
-/// Whether `text` is `count` lowercase hexadecimal digits.
+/// Returns whether `text` consists of exactly `count` lowercase hexadecimal characters.
 pub(crate) fn hex(text: &str, count: usize) -> bool {
     text.len() == count
         && text

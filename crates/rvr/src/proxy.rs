@@ -1,21 +1,20 @@
-//! `rvr proxy`: the grid proxy remote files are read with. `rvr proxy` says what state it is
-//! in; `rvr proxy init` makes one from your grid certificate in `~/.globus`, with no other
-//! tool installed: it asks the VOMS server for your attributes and writes the proxy where grid
-//! tools look (`$X509_USER_PROXY`, else `/tmp/x509up_u<uid>`).
+//! `rvr proxy`: inspects or creates the X.509/VOMS grid proxy used for remote storage access.
+//! `rvr proxy init` reads the user's certificate in `~/.globus`, requests CMS VOMS attributes,
+//! and writes the proxy to `$X509_USER_PROXY` (or `/tmp/x509up_u<uid>`).
 
 use voms_proxy::user::Source;
 use voms_proxy::{make, Credentials, Places};
 
-/// What `rvr proxy` takes.
+/// Usage text for `rvr proxy`.
 pub(crate) const USAGE: &str = "usage:
   rvr proxy                                your grid proxy: whose, for which VO, how long it lasts
   rvr proxy init [--hours H]               make one for the VO cms from your certificate in
                                            ~/.globus, lasting H hours (1 to 720; 192 when not given)";
 
-/// A proxy, or VOMS attributes, with less than this many seconds left is warned of.
+/// Warning threshold (6 hours) for remaining proxy or VOMS attribute lifetime.
 pub const SHORT: i64 = 6 * 3600;
 
-/// A length of time in days and hours, or hours and minutes.
+/// Formats a duration in seconds using its two largest units (days/hours, hours/minutes, or minutes).
 pub fn left(seconds: i64) -> String {
     let unit = |n: i64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let (days, hours, minutes) = (seconds / 86400, seconds % 86400 / 3600, seconds % 3600 / 60);
@@ -26,7 +25,7 @@ pub fn left(seconds: i64) -> String {
     }
 }
 
-/// `rvr proxy` or `rvr proxy init` (`name`) with its options: the exit status.
+/// Dispatches `rvr proxy` or `rvr proxy init` and returns the CLI exit status.
 pub fn main(name: &str, options: &crate::options::Options) -> u8 {
     let result = match name {
         "proxy" => show(),
@@ -42,7 +41,7 @@ pub fn main(name: &str, options: &crate::options::Options) -> u8 {
     crate::report(name, result.map(|good| u8::from(!good)))
 }
 
-/// The seconds until the proxy or its VOMS attributes end, whichever is first.
+/// Returns the shorter remaining lifetime (in seconds) between the proxy and its VOMS attributes.
 pub fn left_of(status: &voms_proxy::Status) -> Option<i64> {
     match (status.seconds_left, status.attributes_left) {
         (Some(proxy), Some(attributes)) => Some(proxy.min(attributes)),
@@ -50,12 +49,12 @@ pub fn left_of(status: &voms_proxy::Status) -> Option<i64> {
     }
 }
 
-/// Whether `rvr proxy init` is what an unusable proxy needs: there is none, it ended, or it cannot be used.
+/// Returns whether an unusable proxy can be fixed by running `rvr proxy init`.
 pub fn renewable(status: &voms_proxy::Status) -> bool {
     status.renew || ["noCertificate", "noKey", "unreadable"].contains(&status.state)
 }
 
-/// Print the proxy's state; true when it can be used.
+/// Prints the current grid proxy status and returns whether the proxy is usable.
 fn show() -> Result<bool, String> {
     let credentials = Credentials::found(None, None, &Places::here());
     let status = voms_proxy::status(&credentials);
@@ -88,7 +87,7 @@ fn show() -> Result<bool, String> {
     Ok(usable)
 }
 
-/// Make a proxy valid `hours` with the attributes of the VO cms, write it, and show it.
+/// Creates a CMS VOMS grid proxy valid for `hours`, writes it to disk, and prints its status.
 fn init(hours: u32) -> Result<bool, String> {
     let vo = "cms";
     let home = crate::samples::resolve::home()
@@ -97,23 +96,22 @@ fn init(hours: u32) -> Result<bool, String> {
     let named = |name: &str| std::env::var(name).ok();
     let source = Source::find(&globus, named("X509_USER_CERT"), named("X509_USER_KEY"))?;
     source.private()?;
-    // Said before the passphrase is asked.
+    // Report any CA trust-store notice before prompting for the key passphrase.
     let proxy = crate::samples::proxy();
     if let Some(trust) = proxy.trust() {
         eprintln!("rvr: {trust}");
     }
     let ca = proxy.ca;
-    let passphrase = match source.encrypted()? {
-        true => {
-            voms_proxy::user::passphrase(&format!("Passphrase for {}: ", source.key().display()))
-                .map_err(|e| {
-                    format!(
-                        "the passphrase could not be read ({}): run rvr proxy init at a terminal",
-                        rowver::described(&e)
-                    )
-                })?
-        }
-        false => voms_proxy::user::Passphrase::from(String::new()),
+    let passphrase = if source.encrypted()? {
+        voms_proxy::user::passphrase(&format!("Passphrase for {}: ", source.key().display()))
+            .map_err(|e| {
+                format!(
+                    "the passphrase could not be read ({}): run rvr proxy init at a terminal",
+                    rowver::described(&e)
+                )
+            })?
+    } else {
+        voms_proxy::user::Passphrase::from(String::new())
     };
     let user = source.read(passphrase.as_str())?;
     drop(passphrase);
@@ -130,7 +128,7 @@ fn init(hours: u32) -> Result<bool, String> {
     let now = voms_proxy::now();
     let made = make::proxy(&user, Some(&attributes), now, seconds)?;
     let places = Places::here();
-    // X509_USER_PROXY set but empty counts as not set, as it does where the proxy is looked for.
+    // Treat an empty `X509_USER_PROXY` as unset, matching proxy lookup behavior.
     let path = places
         .proxy_variable
         .filter(|path| !path.trim().is_empty())

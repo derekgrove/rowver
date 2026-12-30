@@ -1,31 +1,31 @@
-//! Which entries of a sample a press reads when it chooses them at random: the algorithm a file
-//! names as `splitmix64-selection-sampling`, so a reader can choose them again from the seed.
+//! Deterministic event selection for samples, including random sampling via
+//! `splitmix64-selection-sampling` so readers can reproduce the exact chosen entries from the seed.
 
 use crate::json::natural as whole;
 use crate::{invalid, Result};
 use serde_json::{json, Value};
 
-/// The name a file gives this algorithm in `made.files[sample].events.algorithm`.
+/// Algorithm identifier recorded in `made.files[sample].events.algorithm`.
 pub const ALGORITHM: &str = "splitmix64-selection-sampling";
 
-/// How many of a sample's entries a press reads, and which.
+/// Event selection policy for a sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Events {
-    /// Every entry of every file.
+    /// Read all entries from all files in the sample.
     All,
-    /// The first n entries, in the files' order.
+    /// Read the first `n` entries across the sample's files in order.
     First(u64),
-    /// n entries chosen at random, the same n for the same seed.
+    /// Deterministically sample `n` entries without replacement using `seed`.
     Random {
-        /// How many.
+        /// Number of entries to select.
         n: u64,
-        /// The seed they are chosen by.
+        /// Seed for SplitMix64 selection sampling.
         seed: u64,
     },
 }
 
 impl Events {
-    /// The `events` record a file holds of this choice.
+    /// Serialize this selection policy to its header JSON object.
     pub fn record(self) -> Value {
         match self {
             Events::All => json!({"choose": "all"}),
@@ -36,7 +36,7 @@ impl Events {
         }
     }
 
-    /// The choice an `events` record names, refused with any other field or algorithm.
+    /// Parse and validate an `events` header JSON object, rejecting unknown fields or algorithms.
     pub fn read(record: &Value) -> Result<Events> {
         let n = || {
             whole(&record["n"])
@@ -70,10 +70,8 @@ impl Events {
     }
 }
 
-/// The entries a random choice of n out of `total` picks, ascending, counted over the files
-/// one after another: Knuth's selection sampling (Algorithm S), entry i chosen when
-/// (total - i) * u < still needed, with u drawn from SplitMix64(seed) (Steele, Lea and Flood
-/// 2014) for every entry in turn, from the top 53 bits of each draw.
+/// Emit `min(n, total)` ascending indices in `0..total` using Knuth's Algorithm S driven by
+/// SplitMix64 (`seed`, Steele et al. 2014), taking the top 53 bits of each draw as a `u ∈ [0, 1)`.
 pub(crate) fn chosen(total: u64, n: u64, seed: u64, mut each: impl FnMut(u64)) {
     let mut state = seed;
     let mut uniform = || {
@@ -94,21 +92,21 @@ pub(crate) fn chosen(total: u64, n: u64, seed: u64, mut each: impl FnMut(u64)) {
     }
 }
 
-/// How many entries of each file a random choice picks, given each file's entries in order.
+/// Count how many randomly chosen entries fall into each file given per-file entry counts.
 pub(crate) fn counts(entries: &[u64], n: u64, seed: u64) -> Vec<u64> {
     let mut taken = vec![0; entries.len()];
     each_file(entries, n, seed, |file, _| taken[file] += 1);
     taken
 }
 
-/// The chosen entries of each file of these entries, counted from the file's own first entry.
+/// Return the randomly chosen local entry indices (0-based within each file) for every file.
 pub fn per_file(entries: &[u64], n: u64, seed: u64) -> Vec<Vec<u64>> {
     let mut taken = vec![Vec::new(); entries.len()];
     each_file(entries, n, seed, |file, entry| taken[file].push(entry));
     taken
 }
 
-/// Every chosen entry as (its file, its entry in that file).
+/// Map each chosen global entry index to `(file_index, local_entry_index)`.
 fn each_file(entries: &[u64], n: u64, seed: u64, mut each: impl FnMut(usize, u64)) {
     let (mut file, mut start) = (0, 0);
     chosen(entries.iter().sum(), n, seed, |i| {

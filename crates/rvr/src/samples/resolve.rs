@@ -1,7 +1,6 @@
-//! `rvr samples resolve`, one sample at a time: every file it asks for, found and pinned (its size,
-//! its adler32 when its storage gives one, its ROOT UUID and its tree's entries), and the sample's
-//! branch list, from its first file; no event read. The lock itself is rowver's
-//! (`rowver::study::lock`).
+//! Per-sample file resolution for `rvr samples resolve`: expands globs, pins file size, Adler-32,
+//! ROOT UUID, and tree entry count, and extracts the branch list from the first file without
+//! reading event data. Lock serialization lives in `rowver::study::lock`.
 
 use super::remote::{self, HttpsFile, Storage, STOPPED};
 use hep_root::columns::{inventory, Kind, Shape};
@@ -103,7 +102,7 @@ fn eos_adler32(_path: &Path) -> Option<String> {
     None
 }
 
-/// adler32 of a file, and whether the file had to be scanned (`true`) or came from EOS xattr (`false`).
+/// Computes a file's Adler-32 checksum, returning `(hex, scanned)` where `scanned` is `false` when read from EOS xattr.
 pub fn adler32_file_scanned(path: &Path) -> std::io::Result<(String, bool)> {
     if let Some(sum) = eos_adler32(path) {
         return Ok((sum, false));
@@ -121,18 +120,17 @@ pub fn adler32_file_scanned(path: &Path) -> std::io::Result<(String, bool)> {
     }
 }
 
-/// adler32 of a file, read once (or from EOS xattr on Linux).
+/// Computes a file's Adler-32 checksum (via EOS xattr on Linux when available, otherwise streaming read).
 pub fn adler32_file(path: &Path) -> std::io::Result<String> {
     adler32_file_scanned(path).map(|(sum, _)| sum)
 }
 
-/// adler32 `sum` carried on over `data`, in sixteen lanes that LLVM vectorizes; never inlined,
-/// so its code does not change with its callers.
+/// Updates an Adler-32 checksum over `data` using 16-lane auto-vectorizable accumulation (`#[inline(never)]` keeps codegen stable).
 #[inline(never)]
 fn adler32(sum: u32, data: &[u8]) -> u32 {
     const MOD: u64 = 65521;
     let (mut a, mut b) = (u64::from(sum & 0xffff), u64::from(sum >> 16));
-    // 256 words of 16 bytes a block, so a lane of `ones` (at most 255 * 256) fits a u16.
+    // Process 256 x 16-byte chunks per block so each `ones` lane (<= 255 * 256) fits in u16.
     for block in data.chunks(4096) {
         let (mut ones, mut twos) = ([0u16; 16], [0u32; 16]);
         let words = block.chunks_exact(16);
@@ -143,7 +141,7 @@ fn adler32(sum: u32, data: &[u8]) -> u32 {
                 twos[j] += u32::from(ones[j]);
             }
         }
-        // Byte j of word t of n is added to b 16 * (n - t) - j times.
+        // Byte j of word t (out of n words) contributes to `b` exactly `16 * (n - t) - j` times.
         b += (block.len() - rest.len()) as u64 * a;
         for j in 0..16 {
             a += u64::from(ones[j]);
@@ -158,19 +156,19 @@ fn adler32(sum: u32, data: &[u8]) -> u32 {
     ((b << 16) | a) as u32
 }
 
-/// Whether a local path of samples.toml or the lock is under the home folder: `~` or `~/…` (`~x` is relative).
+/// Returns whether `text` uses home-directory shorthand (`~` or `~/...`; `~user` is treated as relative).
 pub fn in_home(text: &str) -> bool {
     text == "~" || text.starts_with("~/")
 }
 
-/// Your home folder: HOME, when it is set to a full path.
+/// Returns `$HOME` if it is set and absolute.
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute())
 }
 
-/// Where a local path of samples.toml or the lock is: under `~/`, absolute, or relative to `base`.
+/// Resolves a local path from `samples.toml` or `samples.lock` (expanding `~/`, preserving absolute paths, or joining with `base`).
 pub fn local(text: &str, base: &Path) -> Result<PathBuf, String> {
     if !in_home(text) {
         return Ok(base.join(text));
@@ -182,7 +180,7 @@ pub fn local(text: &str, base: &Path) -> Result<PathBuf, String> {
     }
 }
 
-/// How a file differs from what the lock recorded, in words: its size, and its adler32 when both have one.
+/// Returns a human-readable mismatch summary if `bytes` or `adler32` disagrees with `file` in `samples.lock`.
 pub fn differs(file: &File, bytes: Option<u64>, adler32: Option<&str>) -> Option<String> {
     let number = |hex: Option<&str>| hex.and_then(|h| u32::from_str_radix(h.trim(), 16).ok());
     let size = bytes.is_some_and(|b| b != file.bytes);
@@ -201,7 +199,7 @@ pub fn differs(file: &File, bytes: Option<u64>, adler32: Option<&str>) -> Option
     })
 }
 
-/// A hep-root number kind as a `.rvr` kind's name.
+/// Converts a `hep-root` column `Kind` into its `.rvr` type tag (e.g. `"f4"`, `"i8"`).
 pub fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Bool => "b1",
@@ -218,15 +216,15 @@ pub fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-/// A tree's branch list, as the lock writes it.
+/// Builds the full `Branches` inventory recorded for `tree` in `samples.lock`.
 pub fn branch_list(tree: &hep_root::Tree) -> Branches {
     Branches::new(branches_named(tree, |_| true))
 }
 
-/// The branches of a tree `wanted` takes, in order and once each: name, kind (or `none`, with why) and shape.
+/// Returns deduplicated `Branch` schemas for branches in `tree` matching `wanted`, in traversal order.
 pub fn branches_named(tree: &hep_root::Tree, wanted: impl Fn(&str) -> bool) -> Vec<Branch> {
     let mut seen = std::collections::BTreeSet::new();
-    // hep-root's inventory gives every branch of the tree, depth first as `Tree::walk`: one entry each.
+    // `inventory(tree)` aligns 1-to-1 with `tree.walk()` in depth-first order.
     inventory(tree)
         .into_iter()
         .zip(tree.walk())
@@ -268,7 +266,7 @@ pub fn branches_named(tree: &hep_root::Tree, wanted: impl Fn(&str) -> bool) -> V
         .collect()
 }
 
-/// How `have` falls short of `want` by name, kind and shape: the first few it lacks or has otherwise; empty if none.
+/// Summarizes up to five missing or mismatched branches between `want` and `have` (empty if all match).
 pub fn differ<'a>(
     want: impl Iterator<Item = &'a Branch>,
     have: impl Iterator<Item = &'a Branch>,
@@ -295,18 +293,15 @@ pub fn differ<'a>(
     said.join(", ")
 }
 
-/// What a lock records of a ROOT file and one of its trees: its UUID, the tree's entries and,
-/// when it was asked, the tree's branch list.
+/// Lock identity extracted from a ROOT file header and one target tree.
 struct Identity {
     uuid: String,
     entries: u64,
     list: Option<Branches>,
 }
 
-/// The UUID of a ROOT file and the entries of one of its trees, and with `listed` the tree's
-/// branch list, from its header and the tree's record alone (the start of the record, which holds
-/// the entries, when no list is asked: the whole record of a skim can be megabytes); the trees it
-/// has when the one asked for is not there.
+/// Reads a ROOT file's UUID and target `tree` entry count (plus full branch list when `listed` is
+/// true; otherwise reads only the start of the TTree record to avoid fetching megabyte branch tables).
 fn root_identity<S: hep_root::ByteSource>(
     source: S,
     shown: &str,
@@ -314,23 +309,22 @@ fn root_identity<S: hep_root::ByteSource>(
     listed: bool,
 ) -> Result<Identity, String> {
     let file = hep_root::RootFile::open(source).map_err(|e| match e {
-        // Shorter than its header says: cut short, as a copy that did not finish leaves a file.
+        // File shorter than its header end offset indicates a truncated copy.
         hep_root::Error::SourceChanged(why) if why.starts_with("header says the file ends at") => {
             format!("{shown} is cut short ({why}), as a copy that did not finish leaves a file: put a whole copy in its place, then run resolve again")
         }
-        // Its storage failing it is not the file's fault, as open.rs says too; a file shorter than
-        // its keys say, or holding what cannot be so, is (a remote one's storage fails as Remote).
+        // Distinguish truncated/corrupt ROOT bytes from transport or general I/O errors (matching `open.rs`).
         hep_root::Error::Io(e) if matches!(e.kind(), std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData) => format!("{shown} is not a ROOT file this reader can open: {e}"),
         e @ (hep_root::Error::Remote(_) | hep_root::Error::SourceChanged(_) | hep_root::Error::Io(_)) => format!("{shown} could not be read: {e}"),
         e => format!("{shown} is not a ROOT file this reader can open: {e}"),
     })?;
     file.set_decompression_threads(1);
     let uuid = file.header().uuid_string();
-    let found = match listed {
-        true => file
-            .tree_at(tree)
-            .map(|t| (t.entries, Some(branch_list(&t)))),
-        false => file.tree_entries(tree).map(|entries| (entries, None)),
+    let found = if listed {
+        file.tree_at(tree)
+            .map(|t| (t.entries, Some(branch_list(&t))))
+    } else {
+        file.tree_entries(tree).map(|entries| (entries, None))
     };
     match found {
         Ok((entries, list)) => Ok(Identity {
@@ -343,7 +337,7 @@ fn root_identity<S: hep_root::ByteSource>(
     }
 }
 
-/// What is said of a file without the tree asked for: the trees it has.
+/// Formats an error listing available trees (or flagging an RNTuple) when `tree` is missing from `file`.
 fn no_tree<S: hep_root::ByteSource>(
     file: &hep_root::RootFile<S>,
     shown: &str,
@@ -358,11 +352,12 @@ fn no_tree<S: hep_root::ByteSource>(
         return format!("{shown} holds {tree:?} as an RNTuple, which rvr cannot read (it reads TTrees): write its events as a TTree");
     }
     let trees: Vec<String> = listing.trees.into_iter().map(|t| t.path).collect();
-    let trees = match trees.is_empty() {
-        true => "none".into(),
-        false => trees.join(", "),
+    let trees = if trees.is_empty() {
+        "none".into()
+    } else {
+        trees.join(", ")
     };
-    // The listing goes LISTING_DEPTH folders deep and opens at most LISTING_DIRECTORIES (SPEC §6.2.7): what it left is said.
+    // Report any directories skipped due to `LISTING_DEPTH` / `LISTING_DIRECTORIES` limits (SPEC §6.2.7).
     let (depth, most) = (
         hep_root::file::LISTING_DEPTH,
         hep_root::file::LISTING_DIRECTORIES,
@@ -377,18 +372,17 @@ fn no_tree<S: hep_root::ByteSource>(
     format!("{shown} has no tree {tree:?}. Its trees: {trees}{left}.")
 }
 
-/// What resolving needs: the folder samples.toml is in, and storage access.
+/// Shared resolution state: study directory, optional remote storage client, cached listings, and stop flag.
 pub struct Context {
     pub base: PathBuf,
     pub storage: Option<Storage>,
-    /// Why storage is unavailable, said once to the user if a sample needs it.
+    /// Error explanation if remote storage could not be initialized.
     pub offline: String,
-    /// Each local folder's file names (or why it cannot be read), listed once a run.
+    /// Memoized sorted file listings for local directories.
     folders: super::Once<PathBuf, Result<Arc<[String]>, String>>,
-    /// Set when the run is to end: no further file is asked.
+    /// Cancellation flag stopping further file discovery and remote waits.
     stop: AtomicBool,
-    /// Whether each file is pinned (its adler32, or its storage's digest); not when files are only
-    /// found and opened, as `rvr branches` before a lock does.
+    /// When true, compute/fetch full pinning metadata (Adler-32/HEAD); false for lightweight inspection (e.g. `rvr branches`).
     pub pins: bool,
 }
 
@@ -406,7 +400,7 @@ impl Context {
         }
     }
 
-    /// End the run: no further file is asked, and a storage stops waiting.
+    /// Signals all in-flight and pending resolution operations (including remote waits) to stop.
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Some(storage) = &self.storage {
@@ -414,21 +408,22 @@ impl Context {
         }
     }
 
-    /// Whether the run goes on, or the refusal that ends it.
+    /// Returns `Err(STOPPED)` if cancellation has been requested.
     fn going(&self) -> Result<(), String> {
-        match self.stop.load(Ordering::Acquire) {
-            true => Err(STOPPED.into()),
-            false => Ok(()),
+        if self.stop.load(Ordering::Acquire) {
+            Err(STOPPED.into())
+        } else {
+            Ok(())
         }
     }
 
-    /// The regular files of a local folder, and links to them, sorted by name; listed once a run.
+    /// Lists regular files (and symlinks to regular files) in `dir`, sorted by name and cached per run.
     pub fn listed(&self, dir: &Path) -> Result<Arc<[String]>, String> {
         self.folders.get(dir.to_path_buf(), || {
             let mut names = Vec::new();
-            // An entry that cannot be read is left out, as one that is not a file is.
+            // Skip unreadable entries and non-regular files.
             for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
-                // A link is followed to see whether it is a file; anything else is told by the folder.
+                // Follow symlinks to include links targeting regular files; avoid extra stat calls on plain entries.
                 let Ok(kind) = entry.file_type() else {
                     continue;
                 };
@@ -444,7 +439,7 @@ impl Context {
         })
     }
 
-    /// Which file a path or URL of the lock is: a local path with links followed, or a storage file's door and path.
+    /// Computes a canonical identity key for deduplicating local paths (following symlinks) or remote URLs (via door + normalized path).
     pub fn which(&self, at: &str) -> PathBuf {
         let lexical = |path: &Path| rowver::study::lexical(path);
         if at.contains("://") {
@@ -464,16 +459,17 @@ impl Context {
     }
 }
 
-/// Whether `name`, a file name or a pattern, takes the file `found`.
+/// Returns whether filename `found` matches `name` (either glob pattern or exact literal).
 fn wanted(name: &str, found: &str) -> bool {
-    match pattern(name) {
-        true => matches(name, found),
-        false => found == name,
+    if pattern(name) {
+        matches(name, found)
+    } else {
+        found == name
     }
 }
 
-/// Each file one path, URL or pattern of `files` matches, pinned and given to `each` in turn; the
-/// first with its branch list when `listed`. A run stopped ends before the next file.
+/// Resolves all files matched by one path, URL, or glob `asked`, invoking `each` for every pinned file
+/// (passing the branch list for the first file when `listed` is true).
 fn files_of(
     ctx: &Context,
     asked: &str,
@@ -481,7 +477,7 @@ fn files_of(
     listed: bool,
     each: &mut dyn FnMut(File, Option<Branches>) -> Result<(), String>,
 ) -> Result<(), String> {
-    // Asked to stop (a listing for branches has its first file), no next folder is listed.
+    // Abort before listing another directory if cancellation was requested.
     ctx.going()?;
     let (folder, name) = split(asked);
     if pattern(folder) {
@@ -532,18 +528,17 @@ fn files_of(
         let at = join(folder, found);
         let source = hep_root::LocalFile::open(&path).map_err(|e| format!("{at}: {e}"))?;
         let identity = root_identity(source, &at, tree, listed && i == 0)?;
-        let adler32 = match ctx.pins {
-            true => {
-                Some(adler32_file(&path).map_err(|e| format!("{at}: {}", rowver::described(&e)))?)
-            }
-            false => None,
+        let adler32 = if ctx.pins {
+            Some(adler32_file(&path).map_err(|e| format!("{at}: {}", rowver::described(&e)))?)
+        } else {
+            None
         };
         give(at, meta.len(), adler32, identity)?;
     }
     Ok(())
 }
 
-/// The files of its storage folder that `asked`, a URL or a pattern of them, matches: at least one.
+/// Expands a remote storage URL or glob pattern against its WebDAV directory listing, requiring at least one match.
 fn in_storage(storage: &Storage, asked: &str) -> Result<Vec<remote::Entry>, String> {
     let (folder, name) = split(asked);
     let entries = storage.list(folder)?;
@@ -555,23 +550,24 @@ fn in_storage(storage: &Storage, asked: &str) -> Result<Vec<remote::Entry>, Stri
     if !found.is_empty() {
         return Ok(found);
     }
-    // A storage may list a name percent-encoded, as in a URL, and a lock pins it as listed:
-    // one that would match with its escapes decoded, either side, is told how to be written.
+    // Check if the pattern only failed due to URL percent-encoding differences so we can suggest the exact server spelling.
     let plain = |n: &str| remote::decoded(n).unwrap_or_else(|| n.to_owned());
-    // A pattern is decoded too, unless that makes a wildcard of a %2A or %3F.
+    // Decode the pattern too unless doing so would turn `%2A`/`%3F` into glob wildcards.
     let wild = |n: &str| n.matches(['*', '?']).count();
     let decoded = Some(plain(name)).filter(|n| wild(n) == wild(name));
-    let alike = |listed: &str| match pattern(name) {
-        true => {
+    let alike = |listed: &str| {
+        if pattern(name) {
             matches(name, &plain(listed))
                 || decoded.as_ref().is_some_and(|n| matches(n, &plain(listed)))
+        } else {
+            plain(name) == plain(listed)
         }
-        false => plain(name) == plain(listed),
     };
     if let Some(entry) = entries.iter().find(|e| alike(&e.name)) {
-        let (one, write) = match pattern(name) {
-            true => ("one", "the pattern"),
-            false => ("this one", "it"),
+        let (one, write) = if pattern(name) {
+            ("one", "the pattern")
+        } else {
+            ("this one", "it")
         };
         return Err(format!("{asked} matched no file: a name is matched as its storage spells it, with or without %-escapes as in a URL, and it spells {one} {}: write {write} so", entry.name));
     }
@@ -582,20 +578,20 @@ fn in_storage(storage: &Storage, asked: &str) -> Result<Vec<remote::Entry>, Stri
     ))
 }
 
-/// The size and adler32 a lock pins of the storage file `at`, which its folder lists with `listed` bytes.
+/// Resolves the pinned `(bytes, adler32)` of remote file `at` using HEAD (when `ctx.pins` or listing size is 0) and listing size.
 fn pinned(
     ctx: &Context,
     storage: &Storage,
     at: &str,
     listed: u64,
 ) -> Result<(u64, Option<String>), String> {
-    // The listing's size is enough to open a file only found; one without needs the HEAD.
-    let (said, adler32) = match ctx.pins || listed == 0 {
-        true => storage.digest(at).map_err(|failed| failed.why)?,
-        false => (None, None),
+    // Issue HEAD when pinning checksums/sizes or when the WebDAV listing reported 0 bytes.
+    let (said, adler32) = if ctx.pins || listed == 0 {
+        storage.digest(at).map_err(|failed| failed.why)?
+    } else {
+        (None, None)
     };
-    // The HEAD's size when it was asked, which a press and rvr samples check compare, else
-    // the listing's: a lock pins every file's size.
+    // Prefer HEAD size when available (matching press/check), falling back to non-zero listing size.
     match (said, listed) {
         (Some(0), 0) => Err(format!("{at} is empty (0 bytes), so it is no ROOT file: remove it, or name the files so that this one is not among them")),
         (Some(0), listed) => Err(format!("{at}: its storage answers that it holds 0 bytes, but lists it with {listed}, so the lock cannot pin its size: try again later, or ask the storage's admins")),
@@ -604,8 +600,7 @@ fn pinned(
     }
 }
 
-/// A sample as the lock records it, of these files and their sample's branch list, its choice
-/// not yet worked out over them (`planned` does that).
+/// Constructs an unplanned `lock::Sample` from `sample`, its resolved `files`, and branch inventory `list`.
 fn locked(sample: &Sample, files: Vec<File>, list: &Branches) -> Result<lock::Sample, String> {
     let ats: Vec<&str> = files.iter().map(|f| f.at.as_str()).collect();
     let metadata = rowver::study::samples::file_filled(&sample.metadata, &ats)
@@ -624,9 +619,8 @@ fn locked(sample: &Sample, files: Vec<File>, list: &Branches) -> Result<lock::Sa
     })
 }
 
-/// Every file of `sample`, pinned with what its choice reads, and its branch list; `first` is given
-/// the sample as its first file alone makes it (its choice not worked out), as soon as that file's
-/// branch list is read. A run stopped (`ctx.stop`) ends before the next file.
+/// Resolves and pins every file of `sample`, invoking `first` as soon as the first file's branch
+/// list is read (stopping early if `ctx.stop()` is called).
 pub fn resolve(
     ctx: &Context,
     sample: &Sample,
@@ -777,7 +771,7 @@ mod tests {
                     "{len} bytes"
                 );
             }
-            // Carried on across calls of uneven lengths, from sums as high as they go.
+            // Verify incremental updates across uneven splits and near-overflow initial sums.
             let (head, tail) = data.split_at(7_777);
             assert_eq!(adler32(adler32(1, head), tail), plain(1, &data));
             assert_eq!(adler32(0xfff0_fff0, &data), plain(0xfff0_fff0, &data));

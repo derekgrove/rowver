@@ -18,42 +18,42 @@ pub mod write;
 
 use std::path::Path;
 
-/// The `.rvr` version this crate reads and writes; it reads no other.
+/// `.rvr` wire format version supported by this crate.
 pub const VERSION: u64 = 15;
 
-/// What went wrong reading, checking or writing a file.
+/// Errors returned while reading, validating, or writing `.rvr` files.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// A file, or part of one, is not as the format says: why, and what to do.
+    /// Format or validation failure with explanation and suggested fix.
     #[error("{0}")]
     Invalid(String),
-    /// Reading or writing failed; `plain` says it in words.
+    /// Unattributed I/O error; use [`plain_io`] to format with a file path.
     #[error("{0}")]
     Io(#[from] std::io::Error),
-    /// Reading or writing this file failed, said in words.
+    /// I/O error associated with a specific file path.
     #[error("{}", plain_io(.0, .1))]
     File(std::path::PathBuf, std::io::Error),
-    /// A header's JSON does not parse.
+    /// Header bytes are not valid JSON.
     #[error("{}", unread(.0, None))]
     Json(#[from] serde_json::Error),
-    /// A header's JSON parses, but breaks a rule of docs/FORMAT.md §1.
+    /// Header JSON parsed, but violated a strict rule of `docs/FORMAT.md` §1.
     #[error("{}", breaks(fact, under.as_deref(), (*line, *column), None))]
     Breaks {
-        /// What breaks the rule, and where in the header.
+        /// Description and JSON path of the rule violation.
         fact: String,
-        /// The top-level key it lies under.
+        /// Top-level header key containing the violation, if any.
         under: Option<String>,
-        /// The line of the header's text it is on.
+        /// 1-based line number in the header JSON.
         line: usize,
-        /// The column of that line.
+        /// 1-based column number in the header JSON.
         column: usize,
     },
-    /// A top-level key that is no field of the format breaks the header: why, and the key.
+    /// A custom top-level tool key violates format constraints.
     #[error("{fact}: {}", rvr::dropping(None))]
     Tool {
-        /// What breaks the rule.
+        /// Description of the violation.
         fact: String,
-        /// The key, which dropping takes out.
+        /// Offending tool key name.
         key: String,
     },
 }
@@ -85,7 +85,7 @@ pub fn shell(word: &str) -> String {
     }
 }
 
-/// The file at `path` as a command names it, or `<file>` when none is given.
+/// Format `path` shell-quoted for command suggestions, or `<file>` when absent.
 fn in_command(path: Option<&Path>) -> String {
     path.map_or("<file>".into(), |path| shell(&path.display().to_string()))
 }
@@ -96,10 +96,10 @@ fn unread(error: &serde_json::Error, path: Option<&Path>) -> String {
     format!("header is not valid JSON per docs/FORMAT.md §1 ({error}): the file may be corrupt or written by an incompatible tool; re-copy or re-press the study (run `rvr tool {on}` to check if dropping a tool key fixes it)")
 }
 
-/// A value, or the `Error` that stopped it.
+/// Crate-wide `Result` alias using [`Error`].
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// What went wrong with the file at `path` (or the file the failure names), in plain words.
+/// Format `error` against `path` (or its embedded path) in plain language with remediation advice.
 pub fn plain(path: impl AsRef<Path>, error: &Error) -> String {
     match error {
         Error::Io(e) => plain_io(path, e),
@@ -108,7 +108,7 @@ pub fn plain(path: impl AsRef<Path>, error: &Error) -> String {
     }
 }
 
-/// `error` in words, its advice naming `path` where it runs a command on the file.
+/// Format `error` without a path prefix, substituting `path` into any suggested shell commands.
 pub fn words(path: &Path, error: &Error) -> String {
     match error {
         Error::Breaks {
@@ -123,7 +123,7 @@ pub fn words(path: &Path, error: &Error) -> String {
     }
 }
 
-/// What went wrong with the file at `path` (or the file the failure names), without what to do.
+/// Format `error` against `path` in plain language without the trailing remediation suffix.
 pub fn plain_what(path: impl AsRef<Path>, error: &Error) -> String {
     match error {
         Error::Io(e) => told(Some(path.as_ref()), e).0,
@@ -132,16 +132,17 @@ pub fn plain_what(path: impl AsRef<Path>, error: &Error) -> String {
     }
 }
 
-/// `text` with the file's name before it, unless it begins with that name already.
+/// Prefix `text` with `path: ` unless it already starts with that path.
 fn named(path: &Path, text: &str) -> String {
     let shown = path.display().to_string();
-    match text.starts_with(&shown) {
-        true => text.to_owned(),
-        false => format!("{shown}: {text}"),
+    if text.starts_with(&shown) {
+        text.to_owned()
+    } else {
+        format!("{shown}: {text}")
     }
 }
 
-/// `error` said of the file at `path`: a failed read or write tagged with it, a refusal naming it.
+/// Attach `path` context to `error` (wrapping untagged I/O errors in `Error::File` and prefixing messages).
 pub(crate) fn about(path: &Path, error: Error) -> Error {
     match error {
         Error::Io(e) => match tagged_with(&e) {
@@ -156,7 +157,7 @@ pub(crate) fn about(path: &Path, error: Error) -> Error {
     }
 }
 
-/// A failed read or write of the file at `path`, carried through readers and writers.
+/// Wrapper attaching a file path to an `std::io::Error` across `Read`/`Write` trait boundaries.
 #[derive(Debug)]
 struct Tagged {
     path: std::path::PathBuf,
@@ -171,7 +172,7 @@ impl std::fmt::Display for Tagged {
 
 impl std::error::Error for Tagged {}
 
-/// `error`, of the same kind, naming the file at `path` it is about.
+/// Tag `error` with `path` (preserving `ErrorKind`) unless it is already tagged.
 pub(crate) fn tagged(path: &Path, error: std::io::Error) -> std::io::Error {
     match tagged_with(&error) {
         Some(_) => error,
@@ -185,23 +186,23 @@ pub(crate) fn tagged(path: &Path, error: std::io::Error) -> std::io::Error {
     }
 }
 
-/// The file a failed read or write names, and its own failure, when `tagged` named one.
+/// Extract the `(path, inner_error)` from an `io::Error` wrapped by [`tagged`], if present.
 fn tagged_with(error: &std::io::Error) -> Option<(&Path, &std::io::Error)> {
     let tag = error.get_ref()?.downcast_ref::<Tagged>()?;
     Some((&tag.path, &tag.error))
 }
 
-/// A failed read or write of the file at `path` (or the file it names), in plain words with what to do.
+/// Format an I/O error for `path` (or its embedded tagged path) in plain language with remediation advice.
 pub fn plain_io(path: impl AsRef<Path>, error: &std::io::Error) -> String {
     with_fix(told(Some(path.as_ref()), error))
 }
 
-/// A failed read or write without a path prefix (for messages that already name the file).
+/// Format an I/O error without a path prefix (for callers that already include the path).
 pub fn plain_it(error: &std::io::Error) -> String {
     with_fix(told(None, error))
 }
 
-/// What went wrong, then what to do about it, when there is something to do.
+/// Join a problem summary and an optional non-empty fix suggestion with `": "`.
 fn with_fix((what, fix): (String, &str)) -> String {
     match fix {
         "" => what,
@@ -209,7 +210,7 @@ fn with_fix((what, fix): (String, &str)) -> String {
     }
 }
 
-/// The operating system's description of a failed read or write, without its error number.
+/// Return the OS error description with any trailing `" (os error N)"` suffix stripped.
 pub fn described(error: &std::io::Error) -> String {
     let text = error.to_string();
     match text.rsplit_once(" (os error ") {

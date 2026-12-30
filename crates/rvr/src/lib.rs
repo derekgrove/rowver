@@ -1,5 +1,5 @@
-//! `rvr`: start a study, resolve what it reads, press it, and validate, dump, inspect and diff
-//! `.rvr` files. The command's whole work is `run`, which the Python package calls too.
+//! `rvr` CLI library: creates studies, resolves samples, presses `.rvr` files, and validates,
+//! dumps, inspects, and diffs them. Entry point `run` is also invoked by the Python `rvr` wrapper.
 
 mod agree;
 mod branches;
@@ -41,7 +41,7 @@ use options::{
 use rowver::change::Restored;
 use std::path::Path;
 
-/// The recipe a press runs, read from its text, or what is wrong with it.
+/// Parses and validates a `recipe.toml` string for pressing.
 pub use texts::read_recipe;
 
 const USAGE: &str = "usage:
@@ -88,7 +88,7 @@ const USAGE: &str = "usage:
   rvr --version                            print rvr version and build commit
   rvr, rvr help [CMD], rvr --help (-h)     print this usage (or pass --help / -h to any command)";
 
-/// The usage of the commands that keep none of their own.
+/// Usage strings for commands defined directly in this module.
 const NEW: &str =
     "usage:\n  rvr new DIR    start a study in DIR: samples.toml, recipe.toml and .gitignore";
 const VALIDATE: &str = "usage:\n  rvr validate FILE... [--complete]    check files in full; --complete fails a file with holes, or an empty one";
@@ -96,7 +96,7 @@ const DUMP: &str = "usage:\n  rvr dump FILE [--files] [--recipe] [--samples] [--
 const HEADER: &str = "usage:\n  rvr header FILE    the header's bytes, as the file holds them";
 const DIFF: &str = "usage:\n  rvr diff A B                                     where two files differ, from their headers alone\n  rvr diff A B --rows [--key COLUMN,…] [--sample NAME]\n      event by event: the events only one holds, and the first value that differs";
 
-/// Every command: its name after `rvr`, its flags, its words.
+/// Command registry defining each subcommand's accepted flags, positional bounds, and usage text.
 const COMMANDS: &[Command] = &[
     Command {
         name: "new",
@@ -319,20 +319,20 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
-/// Each command's name and the words it takes, for the tests.
+/// Yields each command's name and positional argument description for CLI tests.
 #[doc(hidden)]
 pub fn commands() -> impl Iterator<Item = (&'static str, &'static str)> {
     COMMANDS.iter().map(|c| (c.name, c.words.2))
 }
 
-/// The commands whose next word names what they do, and those words.
+/// Top-level commands that dispatch to a second-level subcommand.
 const SUBCOMMANDS: [(&str, &[&str]); 3] = [
     ("samples", &["expand", "resolve", "check", "plan"]),
     ("key", &["new", "show", "trust"]),
     ("proxy", &["init"]),
 ];
 
-/// Make a closed output pipe end the process with 141, as SIGPIPE does (`rvr dump … | head`).
+/// Installs a panic hook that exits with status 141 (`SIGPIPE`) on broken stdout pipes (`rvr dump … | head`).
 pub fn quiet_on_closed_pipe() {
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -348,11 +348,10 @@ pub fn quiet_on_closed_pipe() {
     }));
 }
 
-/// The exit status of a command whose output pipe closed before it finished (SPEC §5.1.6).
+/// Exit status when stdout closes early (POSIX `128 + SIGPIPE`; SPEC §5.1.6).
 pub(crate) const CLOSED: i32 = 141;
 
-/// Write `bytes` to standard output as they are, ending the process with 141 if its pipe closed;
-/// any other failure to write them is said as `command`'s.
+/// Writes `bytes` to stdout, exiting with 141 on broken pipe or returning a formatted error for `command`.
 pub(crate) fn out(command: &str, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
@@ -362,19 +361,19 @@ pub(crate) fn out(command: &str, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// The command of this name.
+/// Looks up a command specification by full name.
 fn named(name: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.name == name)
 }
 
-/// Wrong use of `command`: what is wrong, its usage, and the exit status 2.
+/// Prints a usage error for `command` to stderr and returns exit code 2.
 pub(crate) fn wrong(command: &str, why: &str) -> u8 {
     let usage = named(command).map_or(USAGE, |c| c.usage);
     eprintln!("rvr {command}: {why}\n{usage}");
     2
 }
 
-/// Run the command these words (the arguments after `rvr`) name; its exit status.
+/// Executes `rvr` with the given CLI arguments (excluding `argv[0]`) and returns its exit code.
 pub fn run(args: &[std::ffi::OsString]) -> u8 {
     let mut words = Vec::new();
     for arg in args {
@@ -392,16 +391,14 @@ pub fn run(args: &[std::ffi::OsString]) -> u8 {
     }
 }
 
-/// The command these words name, with its options read; or, when they name none rightly, the exit
-/// status of saying so (or of `rvr` alone).
+/// Parses CLI tokens into a command definition and its options, or handles `--help`/`--version`/usage errors.
 fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
     let mut tops: Vec<&str> = COMMANDS
         .iter()
         .map(|c| c.name.split(' ').next().unwrap_or(c.name))
         .collect();
     tops.dedup();
-    // The command is the first word that is not a flag (flags before it, with their values, are
-    // passed over); for samples, key and proxy, the next such word names what it does.
+    // Skip any leading flags (and their arguments) to locate the command name and optional subcommand.
     let Some(at) = first_word(args) else {
         return Err(bare(args));
     };
@@ -464,16 +461,16 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
         .map_err(|why| wrong(command.name, &why))
 }
 
-/// What the fuzz harness (fuzz/) calls, built only by cargo fuzz (`--cfg fuzzing`).
+/// Entry points exposed for `cargo fuzz` targets (compiled only under `--cfg fuzzing`).
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzzing {
-    /// Read `args` as `rvr` reads its arguments, running no command.
+    /// Parses CLI arguments through `read_words` without executing any command.
     pub fn words(args: &[&str]) {
         let _ = super::read_words(args);
     }
 
-    /// Read `answer` as rvr reads a server's answer of this content type to a request for `asked` bytes.
+    /// Parses an HTTP `multipart/byteranges` response body for a request of `asked` bytes.
     pub fn multipart(content_type: &str, answer: &[u8], asked: u64) {
         if let Some(boundary) = hep_root::remote::multipart::parse_boundary(content_type) {
             let _ = hep_root::remote::multipart::parse_parts(answer, &boundary, asked);
@@ -481,8 +478,7 @@ pub mod fuzzing {
     }
 }
 
-/// Where the first word of `args` that is not a flag is, the flags before it passed over with
-/// the values any command's flag of that name takes.
+/// Finds the index of the first non-flag token in `args`, skipping any preceding flags and their values.
 fn first_word(args: &[&str]) -> Option<usize> {
     let mut at = 0;
     while let Some(word) = args.get(at) {
@@ -504,7 +500,7 @@ fn first_word(args: &[&str]) -> Option<usize> {
     None
 }
 
-/// `rvr` with no command: its usage, its version, or wrong use.
+/// Handles bare `rvr` invocations (no subcommand): prints usage, version, or a flag error.
 fn bare(args: &[&str]) -> u8 {
     match args {
         [] | ["-h"] | ["--help"] => {
@@ -533,9 +529,8 @@ fn bare(args: &[&str]) -> u8 {
     }
 }
 
-/// How many of the first words of the command `name` name files it opens: each put back first when
-/// a change to it was cut short (SPEC §8.12). validate and empty put back each of theirs as they
-/// come to it, so that one that cannot be is one failure among the rest.
+/// Returns how many leading positional arguments of `name` are `.rvr` files to recover before dispatch
+/// (SPEC §8.12). `validate` and `empty` recover each file individually to report per-file failures.
 fn opened(name: &str) -> usize {
     match name {
         "diff" => 2,
@@ -544,24 +539,21 @@ fn opened(name: &str) -> usize {
     }
 }
 
-/// Put back the file at `file` as it was when a change to it was cut short, saying so on standard
-/// error; what failed, when it could not be.
+/// Recovers any interrupted in-place update journal on `file` and reports the outcome to stderr.
 pub(crate) fn restored(file: &Path) -> Result<(), String> {
     rowver::change::restore(file)
         .map(|restored| told(file, restored))
         .map_err(|e| rowver::plain(file, &e))
 }
 
-/// The file at `file` locked for this one writer (SPEC §8.12), put back first when a change to it
-/// was cut short, saying so on standard error; what failed, when it could not be.
+/// Acquires an exclusive writer lock on `file`, recovering any interrupted journal and reporting it to stderr.
 pub(crate) fn locked(file: &Path) -> Result<rowver::change::Locked, String> {
     let locked = rowver::change::Locked::take(file).map_err(|e| rowver::plain(file, &e))?;
     told(file, locked.restored());
     Ok(locked)
 }
 
-/// Say on standard error what became of a change to `file` cut short (SPEC §8.12): of the file
-/// it names, through a link, which the journal lies beside.
+/// Prints a stderr status message describing any rollback journal recovery performed on `file` (SPEC §8.12).
 fn told(file: &Path, restored: Restored) {
     let real = rowver::change::resolved(file);
     let shown = real.display();
@@ -575,20 +567,19 @@ fn told(file: &Path, restored: Restored) {
     }
 }
 
-/// Say that `file` was written anew and moved over, when a change could not be made in place
-/// (SPEC §8.12).
+/// Prints a notice if `file` had to be rewritten anew and renamed into place instead of edited in place.
 pub(crate) fn anew(file: &Path, locked: &rowver::change::Locked) {
     if let Some(why) = locked.anew() {
         told_anew(file, &why, false);
     }
 }
 
-/// Say that `file` cannot be changed in place (`why`), so it was written anew and moved over, or,
-/// as rvr status says it, `would` be.
+/// Prints whether `file` was (or would be, for `rvr status`) rewritten anew because in-place editing is unavailable.
 pub(crate) fn told_anew(file: &Path, why: &str, would: bool) {
-    let done = match would {
-        true => "rvr press would write it anew and move it over",
-        false => "wrote it anew and moved it over",
+    let done = if would {
+        "rvr press would write it anew and move it over"
+    } else {
+        "wrote it anew and moved it over"
     };
     println!(
         "{} cannot be changed in place ({why}): {done}.",
@@ -596,8 +587,7 @@ pub(crate) fn told_anew(file: &Path, why: &str, would: bool) {
     );
 }
 
-/// In a debug build, wait while the file `RVR_HOLD` names is there, saying so first: so that a
-/// test starts another writer while this one holds the first of its two locks (SPEC §8.12).
+/// Debug-only test hook: waits up to 60s while the file named by `RVR_HOLD` exists (SPEC §8.12).
 pub(crate) fn hold() {
     #[cfg(debug_assertions)]
     if let Some(hold) = std::env::var_os("RVR_HOLD") {
@@ -609,13 +599,13 @@ pub(crate) fn hold() {
     }
 }
 
-/// Run a command whose options are read.
+/// Dispatches a parsed command and its options, returning the process exit code.
 fn command_run(name: &str, options: &Options) -> u8 {
     let words = options.plain();
     for file in words.iter().take(opened(name)) {
         if let Err(why) = restored(Path::new(file)) {
             report(name, Err(why));
-            // rvr diff's 1 says the files differ: a file it cannot read is 2.
+            // `rvr diff` reserves exit code 1 for differences; unreadable files exit 2.
             return if name == "diff" { 2 } else { 1 };
         }
     }
@@ -664,13 +654,13 @@ fn command_run(name: &str, options: &Options) -> u8 {
     }
 }
 
-/// Whether someone is at a terminal to answer a question: stdin and stderr both are one.
+/// Returns true when both stdin and stderr are interactive terminals.
 pub(crate) fn at_terminal() -> bool {
     use std::io::IsTerminal;
     std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
-/// Ask `question`, which ends "[y/N] ", at the terminal: whether the answer was yes.
+/// Prompts `question` on stderr and returns true if the user answers `y` or `yes`.
 pub(crate) fn yes(question: &str) -> Result<bool, String> {
     eprint!("{question}");
     let mut answer = String::new();
@@ -682,7 +672,7 @@ pub(crate) fn yes(question: &str) -> Result<bool, String> {
         .any(|yes| answer.trim().eq_ignore_ascii_case(yes)))
 }
 
-/// The exit status `result` holds, or 1 with what failed printed as `rvr COMMAND: …`.
+/// Unwraps a command exit code, or prints `rvr <command>: <error>` to stderr and returns 1.
 pub(crate) fn report(command: &str, result: Result<u8, String>) -> u8 {
     result.unwrap_or_else(|error| {
         eprintln!("rvr {command}: {error}");
@@ -690,8 +680,7 @@ pub(crate) fn report(command: &str, result: Result<u8, String>) -> u8 {
     })
 }
 
-/// Print a file's header as its bytes lie in the file; one that fails its checks is printed all
-/// the same, and why is said on standard error (exit 1).
+/// Prints a file's raw header bytes to stdout, then validates the header (exiting 1 if invalid).
 fn header(file: &str) -> u8 {
     let text = match rowver::rvr::header_text(file) {
         Ok(text) => text,
@@ -714,9 +703,7 @@ fn header(file: &str) -> u8 {
     }
 }
 
-/// One line per file: valid, or the first problem found. Every derived column is worked out and
-/// checked against what the file records of it, unless the file is empty. With `--complete`, a
-/// valid file with holes, or an empty one, fails too.
+/// Validates each file in `words` (including derived columns), failing on holes or empty files when `complete` is set.
 fn validate(words: &[&str], complete: bool) -> u8 {
     let mut status = 0;
     for file in words {
@@ -731,7 +718,7 @@ fn validate(words: &[&str], complete: bool) -> u8 {
     status
 }
 
-/// What the file at `file` holds, in words, or the first problem found.
+/// Validates `file` and formats its one-line summary, or returns the validation error.
 fn checked(file: &str, complete: bool) -> Result<String, String> {
     let summary = rowver::change::restore(file)
         .and_then(|restored| {
@@ -763,12 +750,13 @@ fn checked(file: &str, complete: bool) -> Result<String, String> {
         ),
     };
     let holes = rowver::rvr::holes(&summary.header);
-    let empty = match summary.empty {
-        true => "empty (rvr refill presses its columns again), ",
-        false => "",
+    let empty = if summary.empty {
+        "empty (rvr refill presses its columns again), "
+    } else {
+        ""
     };
     let said = format!("{derived}{read}{}{empty}{signed}", holed(&holes));
-    // With --complete, a file with holes, or an empty one, fails, on its one line.
+    // With `--complete`, reject empty files or files containing holes.
     if complete && summary.empty {
         return Err(format!("it is empty, and --complete asks for its columns ({said}): rvr refill presses them again"));
     }
@@ -782,8 +770,7 @@ fn checked(file: &str, complete: bool) -> Result<String, String> {
     ))
 }
 
-/// The entries a press read and the entries its samples hold: the sums of their `events_read` and
-/// `events_total`, which `validate_file` checked.
+/// Sums `(events_read, events_total)` across all samples in a validated `made` section.
 pub(crate) fn entries_read(made: &serde_json::Value) -> (u64, u64) {
     let samples = made["files"]
         .as_object()
@@ -798,7 +785,7 @@ pub(crate) fn entries_read(made: &serde_json::Value) -> (u64, u64) {
     })
 }
 
-/// How many holes, by kind: `1 hole (gone), ` or `4 holes (3 unreachable, 1 damaged), `; nothing for none.
+/// Formats hole counts grouped by kind (e.g. `"1 hole (gone), "` or `"4 holes (3 unreachable, 1 damaged), "`).
 fn holed(holes: &[rowver::rvr::Hole]) -> String {
     let mut kinds: Vec<(&str, usize)> = Vec::new();
     for hole in holes {

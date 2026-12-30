@@ -1,8 +1,6 @@
-//! The `derived` section: the columns a file keeps as the expressions that compute them, each
-//! with the checksums and facts of its values. The records are checked with the header; the
-//! values are worked out here a run of rows at a time, each run within one chunk of the file and
-//! one file read, from the chunks of the columns they use (the chunks in one pool of threads, a
-//! few ahead), and measured chunk by chunk, in row order.
+//! Header `derived` section validation and chunk-wise evaluation of derived expressions
+//! (docs/FORMAT.md §10). Expressions are evaluated in row order over contiguous per-file/per-chunk
+//! spans, reading referenced stored columns on demand and verifying checksums and statistics.
 
 use super::{exactly, items, list, nonempty, text, Held, Reader, MEND};
 use crate::chunks::Rows;
@@ -17,9 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-/// Check the derived section against the file's own header (docs/FORMAT.md §10): one derived
-/// column or more, each record's fields, a name no stored, sample or other derived column has,
-/// an expression, a kind, and the forms of its checksums and facts.
+/// Validates the `derived` header section against `data` (docs/FORMAT.md §10).
 pub(super) fn validate(derived: &Value, data: &Value) -> Result<()> {
     exactly(derived, "derived", &["columns"], &[])?;
     let records = list(derived, "derived", "columns")?;
@@ -48,7 +44,7 @@ pub(super) fn validate(derived: &Value, data: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The metadata fields an expression can read: numbers, text, and truth values.
+/// Converts scalar sample metadata fields (booleans, strings, integers, floats) to recipe constants.
 pub fn fields(metadata: &Map<String, Value>) -> BTreeMap<String, Constant> {
     let read = |value: &Value| match value {
         Value::Bool(truth) => Some(Constant::Truth(*truth)),
@@ -65,7 +61,8 @@ pub fn fields(metadata: &Map<String, Value>) -> BTreeMap<String, Constant> {
         .collect()
 }
 
-/// `metadata` with each total of `recipe` standing in as 1, as a derived column is tried before every event is read.
+/// Inserts placeholder `1.0` values for recipe `[totals]` so derived expressions can be type-checked
+/// before events are read.
 pub fn standing_in(metadata: &mut BTreeMap<String, Constant>, recipe: &Recipe) {
     for total in &recipe.totals {
         metadata
@@ -74,7 +71,7 @@ pub fn standing_in(metadata: &mut BTreeMap<String, Constant>, recipe: &Recipe) {
     }
 }
 
-/// A derived column's values over the `rows` rows of `columns`, worked out a run at a time; a data error names its row.
+/// Evaluates a derived `expression` over `rows` rows of `columns` in bounded runs.
 pub fn evaluate(
     expression: &Expression,
     columns: &dyn Columns,
@@ -93,7 +90,7 @@ pub fn evaluate(
         .map(Array::settled)
 }
 
-/// One run of rows a derived column is worked out over: within one chunk (none: no rows) and one file.
+/// Contiguous row range lying within a single chunk (or `None` for 0-row type checking) and source file.
 struct Span<'h> {
     chunk: Option<usize>,
     first: usize,
@@ -103,7 +100,7 @@ struct Span<'h> {
 }
 
 impl<'h> Span<'h> {
-    /// A run of no rows, in no chunk: it says only what kind each column is.
+    /// Creates a zero-row span used only to determine column types and shapes.
     fn of_no_rows(sample: &'h str, path: &'h str) -> Self {
         Span {
             chunk: None,
@@ -115,10 +112,8 @@ impl<'h> Span<'h> {
     }
 }
 
-/// The runs of a file, in row order: each file's rows cut at the chunks' edges (FORMAT.md §7). Over
-/// no rows (`hollow`, an empty file), one run of no rows a file with rows; for a file of no rows,
-/// one run of no rows of its first sample, which still says what kind of column each is. Refused
-/// when its files hold rows past its chunks', which its samples' rows make.
+/// Splits `data.files` row ranges at chunk boundaries (docs/FORMAT.md §7).
+/// When `hollow` is true (or the file has 0 rows), emits zero-row spans for type checking.
 fn spans<'h>(header: &'h Value, chunks: &[Rows], hollow: bool) -> Result<Vec<Span<'h>>> {
     let (mut out, mut first, mut k) = (Vec::new(), 0, 0);
     for read in items(&header["data"]["files"]) {
@@ -160,7 +155,7 @@ fn spans<'h>(header: &'h Value, chunks: &[Rows], hollow: bool) -> Result<Vec<Spa
     Ok(out)
 }
 
-/// What an expression of a run sees of its sample: the sample's metadata as a press gives it, and the file.
+/// Builds the `sample.*` metadata map visible to expressions on `(sample, path)`.
 fn metadata(header: &Value, sample: &str, path: &str) -> BTreeMap<String, Constant> {
     let mut held = header["made"]["files"][sample]["metadata"]
         .as_object()
@@ -171,25 +166,23 @@ fn metadata(header: &Value, sample: &str, path: &str) -> BTreeMap<String, Consta
     held
 }
 
-/// The columns of a file an expression can name: its stored columns, a chunk at a time, and its
-/// derived columns, worked out a run at a time.
+/// Per-worker evaluation cache for stored column chunks, parsed expressions, and cycle detection.
 struct Store<'a> {
     file: &'a Reader,
     derived: &'a [(String, String)],
-    /// Each stored column's (and `sample`'s and `entry`'s) chunk read last, by name: the chunk, and its rows' values.
+    /// Most recently loaded chunk `(chunk_index, data)` per stored column name.
     chunk: RefCell<BTreeMap<String, (usize, Rc<Held>)>>,
-    /// Each derived column's expression, read once.
+    /// Cached parsed ASTs for derived column expressions.
     parsed: RefCell<BTreeMap<String, Rc<Expression>>>,
-    /// The derived columns being worked out, which none of them may use.
+    /// Derived column names currently being evaluated (guards against circular dependencies).
     working: RefCell<BTreeSet<String>>,
-    /// How a column an expression asked for failed, said as it is rather than as the expression's.
+    /// First underlying reader error encountered during evaluation, preserved over generic recipe errors.
     failed: RefCell<Option<crate::Error>>,
     chunks: Arc<Vec<Rows>>,
 }
 
 impl<'a> Store<'a> {
-    /// The store of a file's columns; with no chunks for work over no rows (`hollow`), which reads
-    /// none, and for an empty file, whose chunks are never made.
+    /// Creates a `Store` for `file`, skipping chunk loading when `hollow` or `file.empty()`.
     fn new(file: &'a Reader, derived: &'a [(String, String)], hollow: bool) -> Result<Self> {
         let chunks = if hollow || file.empty() {
             Arc::default()
@@ -199,7 +192,7 @@ impl<'a> Store<'a> {
         Ok(Self::over(file, derived, chunks))
     }
 
-    /// A store of a file's columns over its `chunks`, nothing read yet.
+    /// Creates a `Store` sharing an already-resolved chunk table.
     fn over(file: &'a Reader, derived: &'a [(String, String)], chunks: Arc<Vec<Rows>>) -> Self {
         let (chunk, parsed, working, failed) = Default::default();
         Store {
@@ -213,7 +206,7 @@ impl<'a> Store<'a> {
         }
     }
 
-    /// A stored column of no rows, of the kind its record gives.
+    /// Constructs an empty `Held` matching the type and shape declared by `record`.
     fn none_of(record: &Value) -> Held {
         let (kind, listed) = super::columns::form(record);
         Held {
@@ -223,17 +216,16 @@ impl<'a> Store<'a> {
         }
     }
 
-    /// What a refusal calls derived column `name`: its place in the header, or for one being
-    /// added, its name.
+    /// Formats the diagnostic label for derived column `name` (header path if recorded, else column name).
     fn place(&self, name: &str) -> String {
-        match listed(self.file.header()).iter().any(|(n, _)| n == name) {
-            true => format!("derived.columns[{name:?}]"),
-            false => format!("derived column {name}"),
+        if listed(self.file.header()).iter().any(|(n, _)| n == name) {
+            format!("derived.columns[{name:?}]")
+        } else {
+            format!("derived column {name}")
         }
     }
 
-    /// The rows of chunk `k` of the stored column `name` (or `sample` or `entry`), read once while
-    /// that chunk's runs are worked on.
+    /// Loads and caches chunk `k` of stored column `name` (or `sample`/`entry`).
     fn chunk(&self, name: &str, k: usize) -> Result<Rc<Held>> {
         if let Some((_, held)) = self.chunk.borrow().get(name).filter(|(at, _)| *at == k) {
             return Ok(held.clone());
@@ -251,7 +243,7 @@ impl<'a> Store<'a> {
         Ok(held)
     }
 
-    /// Derived column `name`'s expression, read once.
+    /// Parses and caches the expression for derived column `name`.
     fn parsed(&self, name: &str, expression: &str) -> Result<Rc<Expression>> {
         if let Some(parsed) = self.parsed.borrow().get(name) {
             return Ok(parsed.clone());
@@ -266,7 +258,7 @@ impl<'a> Store<'a> {
     }
 }
 
-/// One run's rows of a file's columns, as an expression reads them: each read or worked out once.
+/// Evaluation context for a single `Span`, caching resolved stored and derived columns.
 struct Run<'s, 'a> {
     store: &'s Store<'a>,
     span: &'s Span<'s>,
@@ -275,7 +267,7 @@ struct Run<'s, 'a> {
 }
 
 impl Columns for Run<'_, '_> {
-    /// The column's rows of the run: a stored one's, from its chunk; a derived one's, worked out.
+    /// Returns the column's values for this span, reading from the chunk cache or evaluating if derived.
     fn column(&self, name: &str) -> rvr_recipe::Result<Option<Array>> {
         if let Some(held) = self.held.borrow().get(name) {
             return Ok(Some(held.clone()));
@@ -309,15 +301,15 @@ impl Columns for Run<'_, '_> {
 }
 
 impl Run<'_, '_> {
-    /// A failure of a column the expression asked for, kept to be said as it is.
+    /// Records an underlying `rowver::Error` on the store and converts it to a recipe error.
     fn failed(&self, e: crate::Error) -> rvr_recipe::Error {
         let said = rvr_recipe::problem(e.to_string());
         self.store.failed.borrow_mut().get_or_insert(e);
         said
     }
 
-    /// Derived column `name` worked out over the run's rows; a column it uses that failed is said
-    /// as it failed, and its own expression failing, in a column a newer rvr recorded, says to update.
+    /// Evaluates derived column `name` over this span, detecting cycles and appending upgrade hints
+    /// when a newer toolchain's recorded expression fails.
     fn derived(&self, name: &str, expression: &str) -> Result<Array> {
         if let Some(held) = self.held.borrow().get(name) {
             return Ok(held.clone());
@@ -363,7 +355,7 @@ impl Run<'_, '_> {
     }
 }
 
-/// Rows `from..to` of a column held, as an expression reads them.
+/// Slices rows `from..to` of `held` into a recipe `Array`.
 fn array_of(held: &Held, from: usize, to: usize) -> rvr_recipe::Result<Array> {
     let kind = Kind::named(&held.kind)?;
     let (bytes, offsets) = held
@@ -378,7 +370,7 @@ fn array_of(held: &Held, from: usize, to: usize) -> rvr_recipe::Result<Array> {
     })
 }
 
-/// A run's values as a column holds them.
+/// Converts a per-event recipe `Array` back into a `Held` column, trimming unused jagged prefixes/suffixes.
 fn held_of(array: &Array) -> Held {
     let (values, offsets) = match array {
         Array::Event(values) => (values, None),
@@ -386,7 +378,7 @@ fn held_of(array: &Array) -> Held {
         Array::Constant(_) => unreachable!("per_event gives one value per row"),
     };
     let mut bytes = values.to_bytes();
-    // A run's lists need not begin at its first value: only the values they hold are kept.
+    // Re-base offsets to 0 and keep only the element slice referenced by this span.
     let offsets = offsets.map(|offsets| {
         let (from, to) = (
             offsets.first().copied().unwrap_or(0),
@@ -404,7 +396,7 @@ fn held_of(array: &Array) -> Held {
     }
 }
 
-/// Add the next run's rows to a column, of the kind and shape of those before.
+/// Appends a span's `Held` values onto an accumulating column buffer.
 fn append(column: &mut Option<Held>, run: Held) {
     let Some(column) = column else {
         *column = Some(run);
@@ -418,8 +410,7 @@ fn append(column: &mut Option<Held>, run: Held) {
     }
 }
 
-/// The rows derived columns are worked out over: every row, rows `first..last` alone, or none,
-/// which still says what kind of column each is.
+/// Row subset over which derived columns are evaluated.
 #[derive(Clone, Copy, PartialEq)]
 enum Over {
     All,
@@ -427,9 +418,8 @@ enum Over {
     None,
 }
 
-/// Work the derived columns `names` (with their expressions) of the store's file out over the
-/// rows `over`, every one over each run, and hand `each` every run's rows of them in row order;
-/// before them, when `stored` is given, its rows of `sample`, `entry` and those stored columns.
+/// Evaluates `names` over `over` in row order, invoking `each` per span (optionally prefixed with
+/// `sample`, `entry`, and `stored` columns). Groups spans by chunk and evaluates chunks in parallel.
 fn worked(
     store: &Store,
     names: &[(String, String)],
@@ -437,8 +427,7 @@ fn worked(
     stored: Option<&[String]>,
     each: &mut dyn FnMut(&Span, Vec<Held>) -> Result<()>,
 ) -> Result<()> {
-    // An empty file's rows are let go: its expressions are tried over none, so a function's name
-    // is checked first, and then it is refused as empty.
+    // On an empty file, run a 0-row pass first to surface expression errors before reporting `EMPTY`.
     if over != Over::None && store.file.empty() {
         worked(store, names, Over::None, None, &mut |_, _| Ok(()))?;
         return Err(invalid(super::EMPTY));
@@ -451,8 +440,7 @@ fn worked(
             span.first < span.last
         });
     }
-    // The runs of one chunk are worked out together, the chunks in one pool of threads, each
-    // with a store of its own, and taken here in row order.
+    // Group adjacent spans within the same chunk so each worker reuses loaded chunk buffers.
     let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
     for (at, span) in cut.iter().enumerate() {
         match groups.last_mut() {
@@ -492,10 +480,11 @@ fn worked(
     };
     let mut forms: Vec<Option<(String, bool)>> = vec![None; names.len()];
     let mut spans = cut.iter();
-    // Runs handed on with stored columns are worked out one chunk at a time.
-    let workers = match stored {
-        Some(_) => 1,
-        None => crate::parallel::cores(),
+    // Stream sequentially when also forwarding stored columns to bound memory usage.
+    let workers = if stored.is_some() {
+        1
+    } else {
+        crate::parallel::cores()
     };
     crate::parallel::ordered(groups.len(), workers, work, |runs| {
         for (held, span) in runs.into_iter().zip(&mut spans) {
@@ -512,10 +501,10 @@ fn worked(
     })
 }
 
-/// A derived column measured: its record from its kind on, and its values when they are kept.
+/// Measured derived column result: header fields (from `kind` onward) and optional buffered values.
 type Measured = (Map<String, Value>, Option<Held>);
 
-/// The derived columns `names` over every row, their values kept when `keep`.
+/// Evaluates `names` over all rows, computing checksums/statistics and optionally retaining values.
 fn measured(store: &Store, names: &[(String, String)], keep: bool) -> Result<Vec<Measured>> {
     let samples = items(&store.file.header()["data"]["samples"]).len();
     let mut columns: Vec<(Option<Measuring>, Option<Held>)> =
@@ -553,7 +542,7 @@ fn measured(store: &Store, names: &[(String, String)], keep: bool) -> Result<Vec
         .collect()
 }
 
-/// The derived columns `names` over the rows `over`, not measured.
+/// Evaluates `names` over `over` and collects their `Held` values without recomputing statistics.
 fn kept(store: &Store, names: &[(String, String)], over: Over) -> Result<Vec<Held>> {
     let mut columns: Vec<Option<Held>> = vec![None; names.len()];
     worked(store, names, over, None, &mut |_, held| {
@@ -565,13 +554,13 @@ fn kept(store: &Store, names: &[(String, String)], over: Over) -> Result<Vec<Hel
     Ok(columns.into_iter().map(worked_out).collect())
 }
 
-/// A derived column after `worked`, which works each one out over one run or more.
+/// Unwraps a derived column accumulator guaranteed to have received at least one span from `worked`.
 fn worked_out(column: Option<Held>) -> Held {
     column.expect("a derived column is worked out over a run at least")
 }
 
-/// The derived columns `names` worked out over every row, each checked against the file's record
-/// of it (and known to be from then on): their values, when `keep`.
+/// Evaluates `names` over all rows, verifies each against its header record, marks it checked,
+/// and returns its values when `keep` is true.
 fn agreeing(store: &Store, names: &[(String, String)], keep: bool) -> Result<Vec<Option<Held>>> {
     let mut out = Vec::new();
     for ((name, expression), (record, held)) in names.iter().zip(measured(store, names, keep)?) {
@@ -582,7 +571,7 @@ fn agreeing(store: &Store, names: &[(String, String)], keep: bool) -> Result<Vec
     Ok(out)
 }
 
-/// The records of `derived`: one of `before` with the same name and expression, or worked out.
+/// Computes header records for `derived`, reusing unchanged entries from `before`.
 pub fn records(
     file: &Reader,
     derived: &[(String, String)],
@@ -619,7 +608,7 @@ pub fn records(
     Ok(out)
 }
 
-/// Derived columns of a file, worked out and each checked against the file's record of it.
+/// Evaluates and verifies the requested derived columns across all rows of `file`.
 pub fn columns(file: &Reader, names: &[String]) -> Result<Vec<Held>> {
     if names.is_empty() {
         return Ok(Vec::new());
@@ -630,7 +619,7 @@ pub fn columns(file: &Reader, names: &[String]) -> Result<Vec<Held>> {
     Ok(held.into_iter().map(worked_out).collect())
 }
 
-/// Each derived column `names` asks for, with its expression.
+/// Resolves requested derived column `names` to `(name, expression)` pairs from `derived`.
 fn named(derived: &[(String, String)], names: &[String]) -> Result<Vec<(String, String)>> {
     names
         .iter()
@@ -641,9 +630,10 @@ fn named(derived: &[(String, String)], names: &[String]) -> Result<Vec<(String, 
                 .cloned()
                 .ok_or_else(|| {
                     let known: Vec<&str> = derived.iter().map(|(n, _)| n.as_str()).collect();
-                    let hint = match known.is_empty() {
-                        true => "the file has no derived columns".into(),
-                        false => format!("available derived columns: {}", known.join(", ")),
+                    let hint = if known.is_empty() {
+                        "the file has no derived columns".into()
+                    } else {
+                        format!("available derived columns: {}", known.join(", "))
                     };
                     invalid(format!("no derived column named {name} ({hint})"))
                 })
@@ -651,7 +641,7 @@ fn named(derived: &[(String, String)], names: &[String]) -> Result<Vec<(String, 
         .collect()
 }
 
-/// Every row of a file a run at a time to `each`: sample, entry, `stored`, then the derived columns, checked first.
+/// Verifies derived columns, then streams all rows span-by-span to `each` (`sample`, `entry`, `stored`, then derived).
 pub fn walk(
     file: &Reader,
     stored: &[String],
@@ -667,7 +657,7 @@ pub fn walk(
     worked(&store, &derived, Over::All, Some(stored), &mut handed)
 }
 
-/// Require derived column `name`'s record to be what working it out here gave, `again`.
+/// Verifies that recomputed derived record `again` matches the header record for `name`.
 fn agrees(
     store: &Store,
     name: &str,
@@ -682,7 +672,7 @@ fn agrees(
         .ok_or_else(|| invalid(format!("no derived column named {name}")))?;
     again.insert("name".into(), name.into());
     again.insert("expression".into(), expression.into());
-    // A jagged record's only number is its content's count.
+    // A jagged record's only numeric field is `content.count`.
     let numbers = match record["kind"].as_str().unwrap_or_default() {
         "jagged" => super::facts::Numbers::Whole,
         kind => super::facts::numbers(kind),
@@ -694,7 +684,7 @@ fn agrees(
         "{}, evaluated here, does not match the header record (checksums or column stats differ)",
         store.place(name)
     );
-    // A newer rvr's record is not to be replaced by this rowver's: it says to update too.
+    // Advise upgrading when a newer toolchain produced the mismatched record.
     if let Some(hint) = unread(header) {
         let other = match header["made"]["toolchain"]["program"].as_str() {
             Some("rvr") => "a newer rvr",
@@ -702,13 +692,12 @@ fn agrees(
         };
         return Err(invalid(format!("{differs}: its header was changed, or {other} works the expression out otherwise. {hint}")));
     }
-    // rvr derive changes only a file whose derived columns are what it records: a press of the study
-    // the file carries (with the derived columns rvr derive added to it) makes it again.
+    // Suggest `rvr reproduce` to re-press and compare against the embedded study snapshot.
     let path = crate::shell(&file.path().display().to_string());
     Err(invalid(format!("{differs}: its header was changed, or the rowver that wrote it works the expression out differently. rvr reproduce {path} presses the study it carries again, as this rowver works it out, and compares the two (with --study FOLDER, the folder its lock's relative paths are from).")))
 }
 
-/// Rows `from..to` of derived columns `names` of a file, each checked against its record first (once an open file).
+/// Evaluates rows `from..to` of derived columns `names`, verifying each column's full-file record once per open `Reader`.
 pub fn slice(file: &Reader, names: &[String], from: usize, to: usize) -> Result<Vec<Held>> {
     file.within(&names.join(", "), from, to)?;
     let derived = listed(file.header());
@@ -717,7 +706,7 @@ pub fn slice(file: &Reader, names: &[String], from: usize, to: usize) -> Result<
     if from >= to {
         return kept(&store, &wanted, Over::None);
     }
-    // A record is of every row, so each column is worked out over every row once to check it.
+    // Header checksums cover all rows, so verify any unchecked column over the full file first.
     let unchecked: Vec<(String, String)> = wanted
         .iter()
         .filter(|(name, _)| !file.checked(name, false))
@@ -729,8 +718,7 @@ pub fn slice(file: &Reader, names: &[String], from: usize, to: usize) -> Result<
     kept(&store, &wanted, Over::Rows(from, to))
 }
 
-/// An empty file's derived columns, worked out over no rows: each of its record's kind and shape
-/// (its checksums and facts are of the rows the file no longer holds); how many.
+/// Type-checks derived columns of an empty file over 0 rows against their declared kinds/shapes, returning the count.
 pub(super) fn checked_empty(file: &Reader) -> Result<usize> {
     let derived = listed(file.header());
     let store = Store::new(file, &derived, true)?;
@@ -747,8 +735,7 @@ pub(super) fn checked_empty(file: &Reader) -> Result<usize> {
     Ok(derived.len())
 }
 
-/// Check a file's derived columns against the recipe it carries and its records, a run at a
-/// time, none held whole; how many.
+/// Verifies all derived columns against both the embedded recipe and their header records, returning the count.
 pub fn checked(file: &Reader) -> Result<usize> {
     let derived = listed(file.header());
     if agreed(file.header())? == 0 {
@@ -759,7 +746,7 @@ pub fn checked(file: &Reader) -> Result<usize> {
     Ok(derived.len())
 }
 
-/// Return a remediation hint when a derived column fails in a file written by a newer or different tool.
+/// Returns a remediation hint when a derived column fails in a file written by a newer or different tool.
 fn newer(header: &Value) -> Option<String> {
     let made = header["made"]["toolchain"]["version"].as_str()?;
     let program = header["made"]["toolchain"]["program"].as_str()?;
@@ -776,18 +763,17 @@ fn newer(header: &Value) -> Option<String> {
     })
 }
 
-/// Append a note that stored columns remain readable when a newer derived expression fails.
+/// Appends a note that stored columns remain readable when a newer derived expression fails.
 fn unread(header: &Value) -> Option<String> {
     newer(header).map(|update| format!("{update} Stored columns can still be read by name."))
 }
 
-/// Remediation hint when a file's recipe or derived columns cannot be evaluated.
+/// Returns a remediation hint when a file's recipe or derived columns cannot be evaluated.
 pub fn remedy(header: &Value) -> String {
     newer(header).unwrap_or_else(|| "Re-press the study.".into())
 }
 
-/// Whether version `made` comes after `this`, each MAJOR.MINOR.PATCH (a part that is no number
-/// counts as 0), by their three numbers.
+/// Returns whether semantic version `made` is strictly newer than `this` (`MAJOR.MINOR.PATCH`).
 fn later(made: &str, this: &str) -> bool {
     let numbers = |version: &str| {
         version
@@ -799,7 +785,7 @@ fn later(made: &str, this: &str) -> bool {
     numbers(made) > numbers(this)
 }
 
-/// A file's derived columns, by name and expression, as its header records them.
+/// Returns all derived `(name, expression)` pairs recorded in `header`.
 pub fn listed(header: &Value) -> Vec<(String, String)> {
     let text = |r: &Value, key: &str| r[key].as_str().unwrap_or_default().to_owned();
     items(&header["derived"]["columns"])
@@ -808,10 +794,10 @@ pub fn listed(header: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Check that the recipe a header carries lists its derived columns; how many there are.
+/// Verifies that the embedded recipe's `[derived]` table matches the header's derived columns; returns the count.
 pub(super) fn agreed(header: &Value) -> Result<usize> {
     let derived = listed(header);
-    // A recipe this rowver cannot read is checked only when there are derived columns to work out.
+    // Only require the embedded recipe to parse when derived columns are actually present.
     match header["made"]["recipe"]["text"].as_str().map(Recipe::read) {
         Some(Ok(recipe)) if recipe.derived != derived => {
             return Err(invalid(format!("embedded [derived] recipe table does not match the header's derived columns: one was modified after writing. {}", remedy(header))))

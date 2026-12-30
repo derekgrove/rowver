@@ -1,5 +1,5 @@
-//! `rvr status`: whether a study's `.rvr` file holds the study as it is now, and what `rvr press`
-//! would read to bring it up to date, from the study's texts and the file (no input is read).
+//! `rvr status`: checks whether a study's `.rvr` file is current and complete, and reports what
+//! `rvr press` would read, using only the study texts and `.rvr` header (no input ROOT files read).
 
 use crate::options::Options;
 use crate::plan::{Asked, At, Base, Choose, On, Place, Plan};
@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-/// How `rvr status` is used.
+/// Usage text for `rvr status`.
 pub const USAGE: &str = "usage:
   rvr status [DIR] [--out FILE] [--events N|all] [--random] [--seed S] [--holes]
                                            whether DIR/<its name>.rvr (or FILE) holds the study
@@ -20,7 +20,7 @@ pub const USAGE: &str = "usage:
                                            holds (--holes: every hole), and what rvr press would
                                            read; exit status 0 when it is current and complete";
 
-/// `rvr status` with its options: 0 when `rvr press` with them would have nothing to do.
+/// Entry point for `rvr status`; returns exit code `0` if current and complete, `1` otherwise.
 pub fn main(options: &Options) -> u8 {
     let choice = match Choice::read(options) {
         Ok(choice) => choice,
@@ -40,7 +40,7 @@ fn run(
 ) -> Result<bool, String> {
     let (dir, study, target) = crate::texts::study(dir, out)?;
     crate::plan::a_file_or_none(&target)?;
-    // Through a link, the file it names, and the press staged beside it, as rvr press finds them.
+    // Follow symlinks so status inspects the same file and staging folder that `rvr press` targets.
     let target = rowver::change::resolved(&target);
     let texts = crate::texts::read(&dir)?;
     let lock = rowver::study::lock::Lock::read(&texts.lock).ok();
@@ -48,7 +48,7 @@ fn run(
         .iter()
         .flat_map(|lock| lock.samples.iter().map(|s| s.name.clone()))
         .collect();
-    // Said only of a lock that reads: one that does not is among what rvr press would refuse.
+    // Only warn about staleness if `samples.lock` parsed cleanly; invalid locks are reported under refusals.
     let stale = lock
         .as_ref()
         .is_some_and(|lock| crate::agree::stale(&texts.samples, lock));
@@ -59,20 +59,19 @@ fn run(
     if crate::journal::under_way(&stopped) {
         println!("{}: a press is under way there now.", stopped.display());
     }
-    // A change to it cut short is put back first, or its journal refused, as rvr press does.
+    // Recover any interrupted in-place edit first, matching `rvr press`.
     crate::restored(&target)?;
-    // The file there, opened once for what is said of it here and for the Plan.
+    // Open the existing file once for both status output and `Plan` construction.
     let at = At::read(&target);
     let header = match &at {
         At::Opened(file, _) => file.header().clone(),
-        // One that cannot be read stops a press, as here; so does one a change to which is under
-        // way, or was cut short since it was put back.
+        // Propagate I/O errors or an active/leftover in-place change journal, just as `rvr press` does.
         At::Unopened(e)
             if matches!(e, rowver::Error::Io(_)) || rowver::change::journal(&target).exists() =>
         {
             return Err(rowver::plain(&target, e))
         }
-        // None there, or one that does not open, which a press builds nothing on (SPEC §8.12).
+        // Missing or unreadable target: report what a fresh press would do (SPEC §8.12).
         _ => return anew(Place::unlocked(dir, study, target, at), texts, choice),
     };
     let place = Place::unlocked(dir, study, target.clone(), at);
@@ -99,7 +98,7 @@ fn run(
             .and_then(|lock| crate::agree::planned(lock, &Choose::Options(choice)).ok())
             .map(|(_, asked)| asked),
     };
-    // A sample the file does not hold is a change of samples.toml, not of the events chosen.
+    // Ignore samples absent from the file (those reflect `samples.toml` edits, not event-option changes).
     let chosen = events.as_ref().is_none_or(|events| {
         names.iter().zip(events).all(|(name, want)| {
             made["files"][name].is_null() || made["files"][name]["events"] == want.record()
@@ -112,9 +111,10 @@ fn run(
         chosen,
     ];
     let as_held = "as the file holds it";
-    let recipe_said = match same[0] {
-        true => as_held.to_string(),
-        false => changes(held("recipe"), &texts.recipe),
+    let recipe_said = if same[0] {
+        as_held.to_string()
+    } else {
+        changes(held("recipe"), &texts.recipe)
     };
     println!("  recipe.toml   {recipe_said}");
     let said = [
@@ -139,9 +139,10 @@ fn run(
         (Base::Samples(fill), _) => {
             let added = fill.added.clone().unwrap_or_default();
             let files: usize = plan.lock.samples.iter().filter(|s| added.contains(&s.name)).map(|s| s.files.iter().filter(|f| f.stop != Some(0)).count()).sum();
-            match added.is_empty() {
-                true => "rvr press would read nothing: the rows of every sample are copied from it into a file that holds the study as it is now.".into(),
-                false => format!("rvr press would read only the new {} ({}), and copy the rows of every other sample from it.", crate::core::named(&added), some(files, "file", "files")),
+            if added.is_empty() {
+                "rvr press would read nothing: the rows of every sample are copied from it into a file that holds the study as it is now.".into()
+            } else {
+                format!("rvr press would read only the new {} ({}), and copy the rows of every other sample from it.", crate::core::named(&added), some(files, "file", "files"))
             }
         }
         (Base::Current(0), _) => "It is current: rvr press has nothing to read.".to_string(),
@@ -150,9 +151,10 @@ fn run(
         (Base::Columns(_), _) if plan.reading.is_empty() => "rvr press would read nothing: every column is copied from it into a file that holds the study as it is now.".into(),
         (Base::Columns(earlier), _) => {
             let reading: Vec<&str> = plan.reading.iter().map(|at| plan.recipe.columns[*at].0.as_str()).collect();
-            match earlier.in_place {
-                true => format!("rvr press would read only {}, for the events the file kept, and add them to the file in place.", reading.join(", ")),
-                false => format!("rvr press would read only {}, for the events the file kept, and copy every other column from it.", reading.join(", ")),
+            if earlier.in_place {
+                format!("rvr press would read only {}, for the events the file kept, and add them to the file in place.", reading.join(", "))
+            } else {
+                format!("rvr press would read only {}, for the events the file kept, and copy every other column from it.", reading.join(", "))
             }
         }
         (_, Some(both)) if plan.other_build => format!("{both} rvr press would ask whether to press every column again, as a file is built on only by the build that made it (rvr press --full presses them without asking)."),
@@ -166,7 +168,7 @@ fn run(
         (None, Some(why)) => crate::told_anew(&target, why, true),
         (None, None) => {}
     }
-    // Whether --fill would fill it, to say so only when it would.
+    // Check whether `--fill` is applicable so completeness only suggests it when it would succeed.
     let kinds = crate::fill::kinds(None);
     let fillable = crate::fill::fits(
         &header,
@@ -178,11 +180,11 @@ fn run(
     )
     .map(drop);
     completeness(&header, every, fillable);
-    // The Plan alone says whether rvr press would have nothing to do.
+    // Current and complete iff `Plan` determined zero work and zero holes.
     Ok(matches!(plan.from, Base::Current(0)))
 }
 
-/// The Plan rvr press would make at `place` with the events `choice` asks, or why it would refuse.
+/// Builds the dry-run `Plan` that `rvr press` would execute for `place` and `choice`.
 fn planned(place: Place, texts: Texts, choice: Choice) -> Result<Plan, String> {
     let asked = Asked {
         choose: Choose::Options(choice),
@@ -193,9 +195,7 @@ fn planned(place: Place, texts: Texts, choice: Choice) -> Result<Plan, String> {
     crate::plan::build(place, texts, asked)
 }
 
-/// With no file at `place`, or one that does not open: what rvr press would read (the Plan's
-/// reads), or why it would refuse, then that there is no file yet, or why it does not open.
-/// Never current.
+/// Reports status when no target `.rvr` file exists yet (or it failed to open); always returns `Ok(false)`.
 fn anew(place: Place, texts: Texts, choice: Choice) -> Result<bool, String> {
     let target = place.target.clone();
     let unopened = matches!(place.at, At::Unopened(_));
@@ -207,7 +207,7 @@ fn anew(place: Place, texts: Texts, choice: Choice) -> Result<bool, String> {
         ),
     };
     let stopped = crate::journal::folder(&target);
-    // Only the staging folder is made, as press makes it: said before any plan is made.
+    // Check target parent directory up front, matching `rvr press` staging behavior.
     if !rowver::change::folder(&target).is_dir() {
         refused(&crate::journal::no_folder(&target));
         return Ok(false);
@@ -215,7 +215,7 @@ fn anew(place: Place, texts: Texts, choice: Choice) -> Result<bool, String> {
     match planned(place, texts, choice) {
         Ok(plan) => {
             match crate::journal::read(&stopped, &plan.identity) {
-                // The press stopped there is this one: what is left of it, in one statement.
+                // Report remaining work if an interrupted journal matches this press plan.
                 crate::journal::Found::Same(done) if !done.inputs.is_empty() => {
                     let inputs = plan.reads().iter().enumerate();
                     let left = inputs.filter(|(at, _)| !done.inputs.contains_key(at));
@@ -251,7 +251,7 @@ fn anew(place: Place, texts: Texts, choice: Choice) -> Result<bool, String> {
                 println!("{note}");
             }
             refused(&why);
-            // A file there that does not open, when the refusal says it, is not said again.
+            // Avoid printing the unopened-file line twice when the refusal already reported it.
             if unopened && why.contains(&format!("{} does not open", target.display())) {
                 return Ok(false);
             }
@@ -261,7 +261,7 @@ fn anew(place: Place, texts: Texts, choice: Choice) -> Result<bool, String> {
     Ok(false)
 }
 
-/// What rvr press would refuse with, one problem a line.
+/// Prints the list of reasons `rvr press` would refuse to run, indented one per line.
 fn refused(why: &str) {
     println!("rvr press would refuse:");
     for line in why.lines() {
@@ -269,9 +269,7 @@ fn refused(why: &str) {
     }
 }
 
-/// A press stopped in `stopped` (its staging folder), said; none, nothing. One that left it for
-/// nothing (`current`: the Plan of the file there, current) is said to be removed by the next
-/// press; one that saved no finished file, to start over only when a press would read (`pressing`).
+/// Summarizes an interrupted press in `stopped` (if any and not currently running).
 fn stopped_note(
     stopped: &std::path::Path,
     target: &std::path::Path,
@@ -293,9 +291,10 @@ fn stopped_note(
             0 => "before it finished a file",
             _ => "with no finished file saved",
         };
-        let then = match pressing {
-            true => "; rvr press starts it over.",
-            false => ".",
+        let then = if pressing {
+            "; rvr press starts it over."
+        } else {
+            "."
         };
         return Some(format!(
             "{}: a press stopped there {what} (journal from {}){then}",
@@ -313,8 +312,7 @@ fn stopped_note(
     ))
 }
 
-/// How much of what it chose the file holds, from its header: one bar per sample with the files its
-/// choice read, then its holes by kind, or (with `every`) one a line, and what `--fill` would read.
+/// Prints per-sample completeness bars, hole summaries (or every hole when `every` is true), and `--fill` status.
 fn completeness(header: &Value, every: bool, fillable: Result<(), String>) {
     let made = &header["made"];
     let holes = rowver::rvr::holes(header);
@@ -326,7 +324,7 @@ fn completeness(header: &Value, every: bool, fillable: Result<(), String>) {
         let read = sample["metadata"]["events_read"].as_u64().unwrap_or(0);
         let missing = sample["metadata"]["events_missing"].as_u64().unwrap_or(0);
         let (bar, percent) = crate::progress::cells(read, read + missing, 24);
-        // A file the choice took no entry of (`stop` or `take` 0) is not counted, as rvr samples plan counts.
+        // Exclude files with `stop == 0` or `take == 0` to match `rvr samples plan`.
         let files = sample["files"]
             .as_object()
             .into_iter()
@@ -380,14 +378,13 @@ fn completeness(header: &Value, every: bool, fillable: Result<(), String>) {
     }
 }
 
-/// How many files these holes are in.
+/// Counts distinct `(sample, file)` pairs covered by `holes`.
 fn files_of<'a>(holes: impl Iterator<Item = &'a Hole>) -> usize {
     let files: BTreeSet<_> = holes.map(|hole| (&hole.sample, &hole.file)).collect();
     files.len()
 }
 
-/// Say, for each kind of hole, how many there are, their files, entries `chosen` and samples, and
-/// why the first is one.
+/// Prints holes grouped by kind, including file count, entry count, affected samples, and the first error message.
 fn by_reason(holes: &[Hole], chosen: &[u64]) {
     println!("\nHoles by reason:");
     for kind in rowver::rvr::HOLE_KINDS {
@@ -399,13 +396,14 @@ fn by_reason(holes: &[Hole], chosen: &[u64]) {
         let samples: BTreeSet<&str> = these.iter().map(|(h, _)| h.sample.as_str()).collect();
         let entries: u64 = these.iter().map(|(_, chosen)| *chosen).sum();
         let files = files_of(these.iter().map(|(hole, _)| *hole));
-        let runs = match these.len() == files {
-            true => some(files, "file", "files"),
-            false => format!(
+        let runs = if these.len() == files {
+            some(files, "file", "files")
+        } else {
+            format!(
                 "{} in {}",
                 some(these.len(), "hole", "holes"),
                 some(files, "file", "files")
-            ),
+            )
         };
         println!(
             "  {kind:12} {runs}, {}   {}",
@@ -417,8 +415,7 @@ fn by_reason(holes: &[Hole], chosen: &[u64]) {
     println!("(rvr status --holes lists every hole.)");
 }
 
-/// The names new in `after`, those of `before` changed (not the `same`), and those dropped: a piece
-/// of text for each of the three that has any, `what` after its first word.
+/// Formats `new`, `changed`, and `dropped` summary clauses comparing `before` and `after` names.
 fn moved(
     what: &str,
     before: &[String],
@@ -441,7 +438,7 @@ fn moved(
     said
 }
 
-/// What changed from one recipe to another, in the columns and cuts it stores and keeps.
+/// Summarizes semantic differences between two `recipe.toml` texts (stored columns, cuts, totals, derived columns).
 fn changes(old: &str, now: &str) -> String {
     let (Ok(old), Ok(now)) = (Recipe::read(old), Recipe::read(now)) else {
         return "changed since (one of the two cannot be read as a recipe)".into();
@@ -458,7 +455,7 @@ fn changes(old: &str, now: &str) -> String {
     if reuse::totaled(&old) != reuse::totaled(&now) {
         said.push("the totals under [totals] changed".into());
     }
-    // A derived column is its name and expression: one with another expression is changed.
+    // Compare derived columns by exact `(name, expression)` equality.
     let derived = |recipe: &Recipe| -> Vec<String> {
         recipe.derived.iter().map(|(n, _)| n.clone()).collect()
     };
@@ -466,8 +463,9 @@ fn changes(old: &str, now: &str) -> String {
         let is = |(column, _): &&(String, String)| column == name;
         old.derived.iter().find(is) == now.derived.iter().find(is)
     }));
-    match said.is_empty() {
-        true => "edited since, with every cut and column the same".into(),
-        false => format!("changed since: {}", said.join("; ")),
+    if said.is_empty() {
+        "edited since, with every cut and column the same".into()
+    } else {
+        format!("changed since: {}", said.join("; "))
     }
 }

@@ -1,20 +1,20 @@
-//! Row-aligned chunks (docs/FORMAT.md §7): every array cut at the same rows, each chunk's byte
-//! lanes one zstd frame each, then the array's chunk table; the checksums from the chunks' (§8).
+//! Row-aligned column chunking (`docs/FORMAT.md` §7) and hierarchical SHA-256 digests (§8):
+//! every array is partitioned at the same row boundaries, byte-shuffled into per-lane zstd frames,
+//! and followed by its trailing chunk table.
 
 use crate::rvr::{hex, items};
 use crate::{invalid, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// The smallest zstd frame with a content checksum: the magic (4 bytes), its descriptor (1), a
-/// one-byte window or content size (1), an empty last block (3), the checksum (4).
+/// Minimum valid zstd frame size with a content checksum: 4-byte magic, 1-byte descriptor,
+/// 1-byte window/content size, 3-byte empty last block, and 4-byte xxHash32 checksum.
 pub(crate) const FRAME: usize = 13;
 
-/// One chunk: its sample, first row and end row.
+/// Row bounds for one chunk: `(sample_index, first_row, end_row)`.
 pub(crate) type Rows = (usize, usize, usize);
 
-/// Where each stretch of these many rows begins, then where the last ends; `None` when they add
-/// up past what a count holds.
+/// Compute prefix sums of row counts (`[0, r0, r0 + r1, ...]`), returning `None` on overflow.
 pub(crate) fn edges(rows: impl IntoIterator<Item = u64>) -> Option<Vec<usize>> {
     let mut edges = vec![0_usize];
     for rows in rows {
@@ -24,8 +24,7 @@ pub(crate) fn edges(rows: impl IntoIterator<Item = u64>) -> Option<Vec<usize>> {
     Some(edges)
 }
 
-/// The chunks of rows `edges` bounds (each sample's first row, then the end): within each sample,
-/// every `r` rows from its first; a sample of no rows has none.
+/// Partition each sample span in `edges` into chunks of at most `r` rows (empty samples yield no chunks).
 pub(crate) fn rows(edges: &[usize], r: usize) -> Vec<Rows> {
     let mut out = Vec::new();
     for (sample, pair) in edges.windows(2).enumerate() {
@@ -39,7 +38,7 @@ pub(crate) fn rows(edges: &[usize], r: usize) -> Vec<Rows> {
     out
 }
 
-/// The rows of one chunk a `data` section gives, 65,536 when it gives none that reads.
+/// Read `data.chunk_rows`, falling back to the default `CHUNK_ROWS` (65,536) if absent or invalid.
 fn chunk_rows(data: &Value) -> usize {
     data["chunk_rows"]
         .as_u64()
@@ -47,8 +46,7 @@ fn chunk_rows(data: &Value) -> usize {
         .map_or(rvr_recipe::CHUNK_ROWS, |r| r as usize)
 }
 
-/// How many chunks a `data` section's samples make, counted without making them; `None` when
-/// its rows add up past what a count holds.
+/// Compute total chunk count across `data.samples` without allocating, returning `None` on overflow.
 pub(crate) fn count(data: &Value) -> Option<u64> {
     let r = chunk_rows(data) as u64;
     items(&data["samples"])
@@ -58,8 +56,7 @@ pub(crate) fn count(data: &Value) -> Option<u64> {
         })
 }
 
-/// The chunks of a `data` section: its samples' rows cut every `chunk_rows`; refused when its
-/// rows add up past what a count holds.
+/// Build the chunk row layout for `data.samples`, returning an error if row counts overflow `usize`.
 pub(crate) fn of(data: &Value) -> Result<Vec<Rows>> {
     let samples = items(&data["samples"]).iter();
     let edges = edges(samples.map(|sample| sample["rows"].as_u64().unwrap_or(0)))
@@ -67,12 +64,12 @@ pub(crate) fn of(data: &Value) -> Result<Vec<Rows>> {
     Ok(rows(&edges, chunk_rows(data)))
 }
 
-/// The bytes of one chunk table entry, for values `w` bytes wide: each lane's frame size, then the SHA-256.
+/// Byte size of one chunk table entry for `w`-byte elements (`w` 8-byte lane sizes + 32-byte SHA-256).
 pub(crate) fn entry(w: usize) -> usize {
     8 * w + 32
 }
 
-/// The SHA-256 of these SHA-256s' hex texts joined: an array's `sha256`, or one sample's `by_sample`.
+/// Compute the SHA-256 of concatenated lowercase hex digests (`sha256` or one `by_sample` entry).
 pub(crate) fn joined<'a>(sums: impl IntoIterator<Item = &'a [u8; 32]>) -> String {
     let mut hash = Sha256::new();
     for sum in sums {
@@ -81,7 +78,7 @@ pub(crate) fn joined<'a>(sums: impl IntoIterator<Item = &'a [u8; 32]>) -> String
     hex(&hash.finalize())
 }
 
-/// An array's `sha256` and its `by_sample` (one per sample of `samples`), from its chunks' SHA-256s.
+/// Compute an array's overall `sha256` and per-sample `by_sample` digests from its per-chunk hashes.
 pub(crate) fn sums(chunks: &[Rows], hashes: &[[u8; 32]], samples: usize) -> (String, Vec<String>) {
     let mut by_sample = vec![Sha256::new(); samples];
     for (chunk, hash) in chunks.iter().zip(hashes) {
@@ -98,7 +95,7 @@ pub(crate) fn sums(chunks: &[Rows], hashes: &[[u8; 32]], samples: usize) -> (Str
     )
 }
 
-/// One chunk's values stored: each byte lane compressed as one frame.
+/// Byte-shuffle one chunk of `w`-byte values into `w` lanes and compress each lane as a zstd frame.
 pub(crate) fn frames(values: &[u8], w: usize) -> Vec<Vec<u8>> {
     let n = values.len() / w;
     let lanes = crate::codec::shuffle(values, w);
@@ -107,8 +104,7 @@ pub(crate) fn frames(values: &[u8], w: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// An array's chunk table as read, `w` lanes a chunk: each lane's frame size, each chunk's
-/// SHA-256, and where each chunk's frames begin in the array (then where the last ends).
+/// Parsed trailing chunk table for a `w`-byte-wide column array.
 #[derive(Debug)]
 pub(crate) struct Table {
     w: usize,
@@ -118,35 +114,34 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    /// Where chunk `k`'s frames begin and end in the array.
+    /// Byte range `(start, end)` of chunk `k`'s concatenated lane frames within the array.
     pub fn span(&self, k: usize) -> (u64, u64) {
         (self.starts[k], self.starts[k + 1])
     }
 
-    /// Chunk `k`'s SHA-256.
+    /// Expected SHA-256 digest of chunk `k`'s uncompressed bytes.
     pub fn sum(&self, k: usize) -> [u8; 32] {
         self.sums[k]
     }
 
-    /// Chunk `k`'s frame sizes, one a lane.
+    /// Compressed frame byte sizes for each of chunk `k`'s `w` lanes.
     pub fn sizes(&self, k: usize) -> &[u64] {
         &self.lanes[k * self.w..(k + 1) * self.w]
     }
 }
 
-/// A chunk's frames, one a lane: apart, or together as an array holds them, with each one's size.
+/// Compressed lane frames for one chunk, either separate buffers or already concatenated with sizes.
 pub(crate) enum Frames {
     Apart(Vec<Vec<u8>>),
     Together(Vec<u8>, Vec<u64>),
 }
 
-/// What a chunk table that does not fit its array is told.
+/// Build a chunk-table format error for `place`.
 fn misfit(place: &str, what: &str) -> crate::Error {
     invalid(format!("{place}: its chunk table {what} (docs/FORMAT.md §7): the file is damaged; copy it again, or press its study again"))
 }
 
-/// The table at the end of an array of `size` bytes, of `chunks` entries for values `w` bytes wide;
-/// refused unless its lane sizes and its own bytes fill the array exactly.
+/// Parse and validate a trailing chunk table of `chunks` entries for a `size`-byte array of `w`-byte elements.
 pub(crate) fn table(
     bytes: &[u8],
     size: u64,
@@ -189,7 +184,7 @@ pub(crate) fn table(
     Ok(table)
 }
 
-/// Check an array's record against its table: its `sha256`, and its `by_sample` when it has one.
+/// Verify that an array record's `sha256` and optional `by_sample` digests match `table`.
 pub(crate) fn agree(
     record: &Value,
     table: &Table,
@@ -213,8 +208,7 @@ pub(crate) fn agree(
     Ok(())
 }
 
-/// Chunk `k`'s `n` values from its frames: each lane decoded to `n` bytes as §7 says, the lanes
-/// put back together, and with `check` the values checked against the chunk's SHA-256.
+/// Decode chunk `k`'s `n` values from `frames`, unshuffle lanes, and optionally verify its SHA-256 (`check`).
 pub(crate) fn decode(
     frames: &[u8],
     table: &Table,
@@ -245,8 +239,8 @@ pub(crate) fn decode(
     Ok(values)
 }
 
-/// The bytes an array's chunks `wanted` decode to, `n(k)` values in chunk `k`: no more for a chunk than its
-/// smallest frame could give, so a table that asks for more makes it refused, not held.
+/// Estimate decoded byte count for chunks `wanted` (`n(k)` elements in chunk `k`), capped by
+/// each chunk's maximum plausible zstd expansion so corrupt headers cannot trigger huge preallocations.
 pub(crate) fn decoded(
     table: &Table,
     wanted: std::ops::Range<usize>,
@@ -265,8 +259,8 @@ pub(crate) fn decoded(
     })
 }
 
-/// The values a chunk of a jagged column's offsets gives: `rows + 1` offsets, the first 0, never
-/// decreasing; refused otherwise. The chunk's members: its last offset.
+/// Decode and validate a jagged column's chunk offsets (`rows + 1` non-decreasing `i64`s starting at 0);
+/// returns `(offsets, element_count)`.
 pub(crate) fn offsets(bytes: &[u8], place: &str) -> Result<(Vec<usize>, usize)> {
     let mut held = Vec::with_capacity(bytes.len() / 8);
     for (at, step) in bytes.chunks_exact(8).enumerate() {

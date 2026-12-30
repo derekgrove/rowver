@@ -1,5 +1,5 @@
-//! The prefetching byte source a press reads a file through: the baskets of a run, fetched in a
-//! few requests at once, then answered from memory (docs/SPEC.md §7.2.5, §7.2.6).
+//! Prefetching `ByteSource` wrapper that batches basket reads per chunk and serves hits from
+//! memory (docs/SPEC.md §7.2.5, §7.2.6).
 
 use crate::holes::Seen;
 use crate::samples::remote::{read_again, Watch};
@@ -7,29 +7,26 @@ use hep_root::ByteSource;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// A source that keeps the ranges it was last told to hold, so that the basket reads of a chunk
-/// are answered from memory: every basket the recipe may read of a remote file, fetched in a
-/// few requests at once instead of branch after branch. A read that held ranges cover only in
-/// part fetches just the rest.
+/// Prefetching `ByteSource` that caches requested byte ranges in memory so basket reads within a
+/// chunk avoid per-branch round trips. Partial cache misses fetch only the uncovered byte ranges.
 pub(crate) struct Held {
-    /// The file's bytes themselves.
+    /// Underlying byte source.
     pub(crate) inner: Box<dyn ByteSource>,
-    /// Disjoint ranges, in order of position.
+    /// Disjoint cached `(offset, bytes)` ranges, sorted by offset.
     pub(crate) held: Mutex<Vec<(u64, Vec<u8>)>>,
-    /// For a remote file: how long a read that failed waits to be asked again, and the watch
-    /// that ends the waiting (another input failed). Fetching ahead is never asked again.
+    /// Optional retry backoff schedule and cancellation watch for remote reads (not used during prefetch).
     pub(crate) again: Option<(&'static [u64], Arc<Watch>)>,
-    /// For a remote file, what its last failed request said.
+    /// Last remote failure classification for this file, if any.
     pub(crate) seen: Option<Arc<Seen>>,
-    /// What the file is, for what is printed while a read waits.
+    /// Display label for retry log messages.
     pub(crate) shown: String,
-    /// Where the bytes read from it are counted, for the bars.
+    /// Total bytes read counter for progress bars.
     pub(crate) bytes: Arc<AtomicU64>,
-    /// Where basket bytes requested from it are counted, for `RVR_STATS`.
+    /// Basket bytes read counter for `RVR_STATS`.
     pub(crate) basket: Arc<AtomicU64>,
 }
 
-/// The parts of `offset..offset + len` that no held range covers.
+/// Returns the sub-ranges of `offset..offset + len` not covered by `held`.
 fn gaps(held: &[(u64, Vec<u8>)], offset: u64, len: usize) -> Vec<(u64, usize)> {
     let (end, mut at, mut out) = (offset + len as u64, offset, Vec::new());
     for (start, bytes) in held {
@@ -54,7 +51,7 @@ fn gaps(held: &[(u64, Vec<u8>)], offset: u64, len: usize) -> Vec<(u64, usize)> {
     out
 }
 
-/// Copy into `buf` (which starts at `offset`) whatever `pieces` hold of it.
+/// Copies any overlapping byte ranges from `pieces` into `buf` (which starts at `offset`).
 fn copy_from(pieces: &[(u64, Vec<u8>)], offset: u64, buf: &mut [u8]) {
     let end = offset + buf.len() as u64;
     for (start, bytes) in pieces {
@@ -67,9 +64,8 @@ fn copy_from(pieces: &[(u64, Vec<u8>)], offset: u64, buf: &mut [u8]) {
 }
 
 impl Held {
-    /// Hold these spans, joined where they lie within 16 kB (a storage that answers many
-    /// ranges in one request carries a short gap faster than it seeks past one). What is
-    /// already held of them is kept and not fetched again; the rest of what was held is dropped.
+    /// Prefetches `spans` into the cache, coalescing ranges within 16 KiB to reduce remote seeks.
+    /// Already-cached overlapping ranges are retained; non-overlapping old ranges are evicted.
     pub(crate) fn hold(&self, spans: Vec<(u64, u64)>) -> hep_root::Result<()> {
         const NEAR: u64 = 16 * 1024;
         let ranges: Vec<(u64, usize)> = spans.iter().map(|&(at, len)| (at, len as usize)).collect();
@@ -102,14 +98,14 @@ impl Held {
         Ok(())
     }
 
-    /// Bytes of `ranges` read from the file.
+    /// Adds the total byte length of `ranges` to the read counters.
     fn counted(&self, ranges: &[(u64, usize)]) {
         let bytes: usize = ranges.iter().map(|(_, len)| len).sum();
         self.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
         self.basket.fetch_add(bytes as u64, Ordering::Relaxed);
     }
 
-    /// Read from the file itself, asked again while a remote read fails as a busy storage does.
+    /// Reads `ranges` from the underlying source, retrying transient remote failures when configured.
     fn fetch(&self, ranges: &[(u64, usize)]) -> hep_root::Result<Vec<Vec<u8>>> {
         let read = match &self.again {
             Some((waits, watch)) => {
@@ -127,14 +123,14 @@ impl Held {
         read
     }
 
-    /// A remote read succeeded: what failed before it is past.
+    /// Clears any recorded remote failure after a successful read.
     fn answered(&self) {
         if let Some(seen) = &self.seen {
             seen.clear();
         }
     }
 
-    /// For a remote file, what its last failed request said.
+    /// Returns the remote failure tracker for this source, if any.
     pub(crate) fn seen(&self) -> Option<&Seen> {
         self.seen.as_deref()
     }
@@ -186,7 +182,7 @@ impl ByteSource for Held {
     }
 }
 
-/// The on-disk spans of the baskets of `branches` holding entries `first..last`.
+/// Returns the on-disk `(offset, length)` spans for all baskets of `branches` overlapping `first..last`.
 pub(crate) fn spans(branches: &[&hep_root::Branch], first: i64, last: i64) -> Vec<(u64, u64)> {
     let mut out = Vec::new();
     for branch in branches {
@@ -213,7 +209,7 @@ pub(crate) fn spans(branches: &[&hep_root::Branch], first: i64, last: i64) -> Ve
 mod tests {
     use super::*;
 
-    /// A source of known bytes that records every range asked of it.
+    /// In-memory `ByteSource` that records every requested `(offset, len)` range.
     struct Asked(Vec<u8>, std::sync::Arc<Mutex<Vec<(u64, usize)>>>);
 
     impl ByteSource for Asked {
@@ -248,18 +244,18 @@ mod tests {
         };
         held.hold(vec![(1_000, 100), (1_200, 100), (100_000, 50)])
             .unwrap();
-        // The two near spans were joined into one; the far one stayed apart.
+        // Nearby spans were coalesced into one read; the distant span stayed separate.
         assert_eq!(*log.lock().unwrap(), [(1_000, 300), (100_000, 50)]);
         log.lock().unwrap().clear();
 
-        // Held bytes come from memory; a read reaching past them fetches only what is missing.
+        // Cached bytes are served from memory; partial misses fetch only the uncovered tail.
         let read = held.read_ranges(&[(1_050, 200), (100_000, 80)]).unwrap();
         assert_eq!(read[0], bytes[1_050..1_250]);
         assert_eq!(read[1], bytes[100_000..100_080]);
         assert_eq!(*log.lock().unwrap(), [(100_050, 30)]);
         log.lock().unwrap().clear();
 
-        // The next chunk keeps what it shares with the last and fetches only the rest.
+        // Next prefetch retains overlapping cached ranges and fetches only new spans.
         held.hold(vec![(100_000, 50), (100_050, 100)]).unwrap();
         assert_eq!(*log.lock().unwrap(), [(100_050, 100)]);
         let mut buf = vec![0; 150];

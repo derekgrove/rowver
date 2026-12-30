@@ -1,5 +1,5 @@
-//! `rvr samples`: samples.toml in, samples.lock out, and what a press reads of each sample.
-//! samples.toml and samples.lock are rowver's (`rowver::study`); see docs/SPEC.md §6.
+//! `rvr samples`: expands, resolves, checks, and plans study sample manifests (`samples.toml` and
+//! `samples.lock`, parsed by `rowver::study`; see docs/SPEC.md §6).
 
 pub(crate) mod remote;
 pub(crate) mod resolve;
@@ -14,21 +14,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// How many of a thing, singular or plural as the count asks: `1 file`, `3 files`.
+/// Formats a comma-grouped count with singular `one` or plural `many` (e.g. `1 file`, `3 files`).
 pub fn some(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", count(n as u64), if n == 1 { one } else { many })
 }
 
-/// "all 1,234 events", or "50,000 of 1,234,567 events (random)".
+/// Formats a sample's selected event summary (e.g. `"all 1,234 events"` or `"50,000 of 1,234,567 events (random)"`).
 fn reading(sample: &Sample) -> String {
     let (read, total) = (count(sample.events_read), count(sample.events_total));
     let random = match sample.events {
         Events::Random { .. } => " (random)",
         _ => "",
     };
-    match sample.events_read == sample.events_total {
-        true => format!("all {total} events"),
-        false => format!("{read} of {total} events{random}"),
+    if sample.events_read == sample.events_total {
+        format!("all {total} events")
+    } else {
+        format!("{read} of {total} events{random}")
     }
 }
 
@@ -39,7 +40,7 @@ fn size(bytes: u64) -> String {
     }
 }
 
-/// Values made once a run, each by the first to ask for it while the others wait (a folder's listing).
+/// Thread-safe memoization table where concurrent callers for the same key wait on the first computation.
 pub(crate) struct Once<K, V>(Mutex<HashMap<K, Arc<OnceLock<V>>>>);
 
 impl<K, V> Default for Once<K, V> {
@@ -49,7 +50,7 @@ impl<K, V> Default for Once<K, V> {
 }
 
 impl<K: Eq + std::hash::Hash, V: Clone> Once<K, V> {
-    /// The value for `key`, made by `make` when no one has made it yet.
+    /// Returns the cached value for `key`, computing it once via `make` on first access.
     pub fn get(&self, key: K, make: impl FnOnce() -> V) -> V {
         let slot = lock(&self.0).entry(key).or_default().clone();
         slot.get_or_init(make).clone()
@@ -57,7 +58,7 @@ impl<K: Eq + std::hash::Hash, V: Clone> Once<K, V> {
 }
 
 impl Proxy {
-    /// Say what is to be said before remote work (`said`, and `trust`), once however often it is asked.
+    /// Prints any proxy/CA warnings to stderr at most once per process before remote I/O.
     pub fn say(&self) {
         use std::sync::atomic::{AtomicBool, Ordering};
         static SAID: AtomicBool = AtomicBool::new(false);
@@ -69,7 +70,7 @@ impl Proxy {
         }
     }
 
-    /// That the certificate folder adds no authority, when it adds none, and what to do.
+    /// Returns a warning if the configured extra CA directory is missing, unreadable, or loads zero roots.
     pub fn trust(&self) -> Option<String> {
         let ca = self.ca.as_ref()?;
         let named = std::env::var("X509_CERT_DIR").is_ok_and(|ca| !ca.trim().is_empty());
@@ -93,22 +94,21 @@ impl Proxy {
     }
 }
 
-/// The grid proxy to present, and what to say of it.
+/// Discovered X.509/VOMS grid proxy path, warning text, and optional extra CA directory.
 pub(crate) struct Proxy {
     pub path: Option<String>,
-    /// What to say of it before remote work: that it ends soon, or its attributes have ended.
+    /// Optional warning to print before remote work (e.g., proxy expiring soon or expired VOMS attributes).
     pub said: Option<String>,
-    /// A folder of extra certificate authorities, when one is named.
+    /// Extra certificate authority directory, if configured.
     pub ca: Option<String>,
 }
 
-/// Find the grid proxy to present.
+/// Discovers the active grid proxy and CA directory from the environment.
 pub(crate) fn proxy() -> Proxy {
     let credentials = voms_proxy::Credentials::found(None, None, &voms_proxy::Places::here());
     let status = voms_proxy::status(&credentials);
-    // Extra certificate authorities, when a folder of them is named; grid-trust already trusts the
-    // public roots and CERN's grid authorities, which FNAL and CERN EOS are signed by.
-    // voms-proxy takes X509_CERT_DIR trimmed, else the usual folder when it is there.
+    // Optional extra CA directory (`X509_CERT_DIR` or default grid dir); `grid-trust` already bundles
+    // public roots and CERN grid CAs (covering FNAL and CERN EOS).
     let ca = credentials.authorities.clone();
     let usable = status.usable();
     let said = match crate::proxy::left_of(&status) {
@@ -128,8 +128,7 @@ pub(crate) fn proxy() -> Proxy {
     Proxy { path, said, ca }
 }
 
-/// What resolving needs in the folder `base`, for files of these paths and URLs: the grid proxy is
-/// found, and what there is to say of it said when one is remote.
+/// Builds a resolve `Context` for `base`, emitting proxy warnings if any input in `files` is remote.
 fn context<'a>(base: &Path, mut files: impl Iterator<Item = &'a str>) -> Context {
     let proxy = proxy();
     if files.any(|at| at.contains("://")) {
@@ -138,8 +137,7 @@ fn context<'a>(base: &Path, mut files: impl Iterator<Item = &'a str>) -> Context
     Context::new(base.to_path_buf(), proxy.path, proxy.ca)
 }
 
-/// The samples samples.toml at `path` makes, or every problem with it; at a terminal, what it
-/// leaves out (its header lines and tables) is offered first, and written in on a yes.
+/// Reads and parses `samples.toml` at `path`, optionally offering to insert missing boilerplate headers/tables interactively.
 fn read_samples(path: &Path, offering: bool) -> Result<(String, Vec<samples::Sample>), String> {
     let read = || std::fs::read_to_string(path).map_err(|e| rowver::plain_io(path, &e));
     let text = read()?;
@@ -156,13 +154,12 @@ fn read_samples(path: &Path, offering: bool) -> Result<(String, Vec<samples::Sam
     }
 }
 
-/// At a terminal, offer to write into samples.toml (`source`, at `path`) what it leaves out: its
-/// header lines first, its tables in their places. Whether it did.
+/// Prompts interactively to insert missing boilerplate headers and empty tables into `samples.toml`, returning whether it was updated.
 fn offer(path: &Path, source: &str, missing: &[&'static str]) -> Result<bool, String> {
     if missing.is_empty() || !crate::at_terminal() {
         return Ok(false);
     }
-    // Placed before asking, so that a yes is not refused after.
+    // Verify rewritten TOML before asking so confirmation cannot fail placement.
     let text = match mended(source, missing) {
         Ok(text) => text,
         Err(why) => {
@@ -199,14 +196,13 @@ fn offer(path: &Path, source: &str, missing: &[&'static str]) -> Result<bool, St
     Ok(true)
 }
 
-/// The name in a table's heading, `[NAME]`; none for a line that is no heading.
+/// Strips `[` and `]` around a TOML table heading, returning `None` for non-table lines.
 fn unbracketed(heading: &str) -> Option<&str> {
     heading.strip_prefix('[')?.strip_suffix(']')
 }
 
-/// samples.toml (`source`) with what it leaves out written in: the header lines first (after a
-/// byte-order mark), the tables in their places; refused unless it reads as before with only
-/// these added.
+/// Inserts missing header keys (after any UTF-8 BOM) and empty tables into `samples.toml`,
+/// refusing the edit unless the parsed TOML equals the original plus only those additions.
 fn mended(source: &str, missing: &[&str]) -> Result<String, String> {
     let root: toml::Table = source
         .parse()
@@ -215,27 +211,29 @@ fn mended(source: &str, missing: &[&str]) -> Result<String, String> {
     let mut heads = missing.to_vec();
     heads.retain(|m| !m.starts_with('['));
     let heads = heads.join("\n");
-    // The tables in their order, then the samples.
+    // Canonical table order followed by `[[sample]]`.
     let names = samples::TABLES.iter().filter_map(|t| unbracketed(t));
     let order: Vec<&str> = names.chain(["sample"]).collect();
     let body = crate::tables::written(source, &root, &tables, &order, "samples.toml")?;
     let (mark, body) = body
         .strip_prefix('\u{feff}')
         .map_or(("", body.as_str()), |rest| ("\u{feff}", rest));
-    let text = match heads.is_empty() {
-        true => format!("{mark}{body}"),
-        false => format!("{mark}{heads}\n\n{body}"),
+    let text = if heads.is_empty() {
+        format!("{mark}{body}")
+    } else {
+        format!("{mark}{heads}\n\n{body}")
     };
     let mut expected = root.clone();
     expected.extend(heads.parse::<toml::Table>().unwrap_or_default());
     let empty = || toml::Value::Table(Default::default());
     expected.extend(tables.iter().map(|name| (name.to_string(), empty())));
-    match text.parse::<toml::Table>().ok() == Some(expected) {
-        true => Ok(text),
-        false => Err(format!(
+    if text.parse::<toml::Table>().ok() == Some(expected) {
+        Ok(text)
+    } else {
+        Err(format!(
             "{} could not be written into samples.toml, so it is as it was.",
             missing.join(", ")
-        )),
+        ))
     }
 }
 
@@ -278,9 +276,8 @@ fn expand(path: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// The sample `named` (the first when none is) of samples.toml at `path`, its first file found as
-/// resolve finds it and opened, nothing else asked (no adler32, no digest): the sample, its first
-/// file and that file's branch list. Nothing is written.
+/// Resolves only the first file of sample `named` (or the first sample) in `samples.toml` without
+/// computing checksums or writing `samples.lock`, returning `(sample, first_file_at, branches)`.
 pub(crate) fn first_file(
     path: &Path,
     named: Option<&str>,
@@ -296,7 +293,7 @@ pub(crate) fn first_file(
         let _ = first.set((locked.files[0].at.clone(), list.clone()));
         ctx.stop();
     });
-    // A sample resolves only with a branch list, which `first` is given before resolve returns.
+    // `resolve` invokes the callback with the first file's branch list before returning.
     match first.into_inner() {
         Some((at, list)) => Ok((sample, at, list)),
         None => Err(format!(
@@ -307,9 +304,8 @@ pub(crate) fn first_file(
     }
 }
 
-/// The recipe.toml beside samples.toml at `path`, as text and as its validator reads it; at a
-/// terminal, the tables it leaves out are offered first. resolve writes no lock a recipe cannot be
-/// pressed from.
+/// Reads and validates `recipe.toml` beside `samples.toml` (offering missing tables interactively)
+/// so `resolve` never writes a lock incompatible with the recipe.
 fn recipe_beside(path: &Path) -> Result<(String, rvr_recipe::Recipe), String> {
     let dir = rowver::change::folder(path);
     let text = crate::texts::recipe_file(dir)?;
@@ -323,20 +319,20 @@ fn recipe_beside(path: &Path) -> Result<(String, rvr_recipe::Recipe), String> {
     }
 }
 
-/// A sample as its first file makes it, and its branch list.
+/// First-file sample metadata paired with its branch list.
 type First = (Sample, Branches);
 
-/// The recipe checked against each sample as its first file makes it, once every sample has one
-/// (or failed first), so that a recipe that does not fit stops resolve before every other file is asked.
+/// Early recipe-compatibility gate: once every sample reports its first file (or fails), checks
+/// the recipe against those branch lists and aborts remaining resolution on mismatch.
 struct Early<'a> {
     recipe: &'a rvr_recipe::Recipe,
-    /// Each sample's report: none yet, or its first (`None` when it failed before one).
+    /// Per-sample first-file slot: `None` while pending, `Some(None)` if failed before first file.
     firsts: Mutex<Vec<Option<Option<First>>>>,
     refused: OnceLock<String>,
 }
 
 impl Early<'_> {
-    /// Sample `i` as its first file makes it, or `None` when it failed before; once a sample.
+    /// Records sample `i`'s first file (or early failure) and runs the recipe check once all samples report.
     fn tell(&self, ctx: &Context, i: usize, first: Option<First>) {
         let mut held = lock(&self.firsts);
         if held[i].is_some() {
@@ -362,7 +358,7 @@ impl Early<'_> {
     }
 }
 
-/// What resolve says when the recipe does not fit the samples (`said`, one problem a line).
+/// Prints each recipe-incompatibility line prefixed with `FAIL` and returns the refusal error.
 fn unfit(said: &str) -> String {
     for line in said.lines() {
         println!("  FAIL  {line}");
@@ -390,7 +386,7 @@ fn resolve_all(path: &Path) -> Result<(), String> {
             early.tell(&ctx, *i, Some((first, list.clone())))
         });
         early.tell(&ctx, *i, None);
-        // One that fails does not stop the others.
+        // Keep resolving remaining samples even if one sample fails.
         Ok::<_, String>(resolved)
     })?;
     let refused = early.refused.get().cloned();
@@ -415,7 +411,7 @@ fn resolve_all(path: &Path) -> Result<(), String> {
                 }
                 locked.push(sample);
             }
-            // A sample stopped because the recipe does not fit says nothing of its own.
+            // Suppress cancellation noise for samples stopped by an early recipe mismatch.
             Err(why) if refused.is_some() && why.ends_with(remote::STOPPED) => {}
             Err(why) => {
                 println!("  FAIL  {}: {why}", sample.name);
@@ -445,11 +441,11 @@ fn resolve_all(path: &Path) -> Result<(), String> {
         branches: lists,
     };
     let body = lock.write()?;
-    // What resolve writes is what every reader checks: a lock that does not read back is a bug.
+    // Round-trip validate the generated lock text before writing it to disk.
     let read = Lock::read(&body).map_err(|p| {
         format!("the lock resolve made does not check out (a bug in rvr: please report it): {p}")
     })?;
-    // The agreement check a press makes, but for its options and the file it builds on.
+    // Run full agreement checks against `recipe.toml` and `samples.toml` before writing `samples.lock`.
     let texts = crate::texts::Texts {
         recipe: recipe_text,
         samples: text,
@@ -467,30 +463,28 @@ fn resolve_all(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Every file these samples name, once each, by its path or URL.
+/// Deduplicates all files referenced across `samples`, keyed by their `at` path or URL.
 fn files_of(samples: &[Sample]) -> BTreeMap<&str, &File> {
     let files = samples.iter().flat_map(|sample| &sample.files);
     files.map(|file| (file.at.as_str(), file)).collect()
 }
 
-/// Say which `.root` files the folders of the files `read` hold that no sample reads, as a check
-/// that none was forgotten (not a failure).
+/// Prints an informational notice listing `.root` files in referenced directories not matched by any sample.
 fn unread(ctx: &Context, read: Vec<&str>) {
     let folders: BTreeSet<&str> = read.iter().map(|at| resolve::split(at).0).collect();
-    // Each file once, however its folder is written.
+    // Deduplicate canonical identities so equivalent paths are not reported as unread.
     let mut seen: BTreeSet<_> = read.iter().map(|at| ctx.which(at)).collect();
     let mut unread = Vec::new();
     for folder in folders {
-        // A folder that cannot be listed now is passed over.
-        let names: Vec<String> = match folder.contains("://") {
-            true => {
-                let listed = ctx.storage.as_ref().and_then(|s| s.list(folder).ok());
-                let listed = listed.into_iter().flatten();
-                listed.map(|entry| entry.name).collect()
-            }
-            false => resolve::local(folder, &ctx.base)
+        // Ignore directories that cannot be listed during this advisory check.
+        let names: Vec<String> = if folder.contains("://") {
+            let listed = ctx.storage.as_ref().and_then(|s| s.list(folder).ok());
+            let listed = listed.into_iter().flatten();
+            listed.map(|entry| entry.name).collect()
+        } else {
+            resolve::local(folder, &ctx.base)
                 .and_then(|dir| ctx.listed(&dir))
-                .map_or(Vec::new(), |names| names.to_vec()),
+                .map_or(Vec::new(), |names| names.to_vec())
         };
         for name in names.into_iter().filter(|n| n.ends_with(".root")) {
             let at = resolve::join(folder, &name);
@@ -514,23 +508,23 @@ fn unread(ctx: &Context, read: Vec<&str>) {
     }
 }
 
-/// The lock at `path`, read on rails.
+/// Reads and validates a `samples.lock` file at `path`.
 pub(crate) fn read_lock(path: &Path) -> Result<Lock, String> {
     let text = std::fs::read_to_string(path).map_err(|e| rowver::plain_io(path, &e))?;
     crate::texts::lock_of(&text, &path.display().to_string())
 }
 
-/// What a file of a lock is found to be now.
+/// Current on-disk or remote verification result for one locked file.
 enum Now {
-    /// Its size and its adler32, each when its storage gives it.
+    /// File exists with optional size and Adler-32 checksum.
     There(Option<u64>, Option<String>),
-    /// No longer there, as this says.
+    /// File no longer exists, with explanation.
     Gone(String),
-    /// It could not be asked: why.
+    /// File could not be queried, with explanation.
     Unasked(String),
 }
 
-/// Ask what the file `at` of a lock is now: a local one is read for its adler32.
+/// Queries current size and Adler-32 checksum for `at` (scanning local files or issuing a remote HEAD).
 fn now(ctx: &Context, at: &str) -> Now {
     if at.contains("://") {
         return match ctx.storage.as_ref().map(|storage| storage.digest(at)) {
@@ -555,16 +549,14 @@ fn now(ctx: &Context, at: &str) -> Now {
         Err(_) if path.parent().is_none_or(Path::exists) => {
             Now::Gone(format!("{at} no longer exists"))
         }
-        // Its folder is not there either: it may be on a disk not mounted.
+        // Missing parent directory indicates an unmounted volume rather than a deleted file.
         Err(_) => Now::Unasked(format!(
             "{at}: parent directory not found (check mount or path)"
         )),
     }
 }
 
-/// How each file a lock names differs from what it recorded, one line each: a local file (its
-/// path relative to `base`) by its size and adler32, a storage file by its digest; and the files
-/// that could not be asked, with why. Both empty when every file is as recorded.
+/// Checks every file in `lock` against current disk/storage state, returning `(changed_or_gone, unasked)`.
 pub(crate) fn differing(lock: &Lock, base: &Path) -> (Vec<String>, Vec<String>) {
     let files = files_of(&lock.samples);
     let ctx = context(base, files.keys().copied());
@@ -590,7 +582,7 @@ fn check(path: &Path) -> Result<bool, String> {
             same = false;
         }
         Ok(_) => {}
-        // The lock is checked against the samples.toml beside it (SPEC §6.3.1), which a press needs too.
+        // Verify the adjacent `samples.toml` exists and matches the lock hash (SPEC §6.3.1).
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             println!("There is no samples.toml beside the lock: a press needs both, so put it back (git checkout samples.toml).");
             same = false;
@@ -635,19 +627,19 @@ fn check(path: &Path) -> Result<bool, String> {
     Ok(same)
 }
 
-/// What `--events N|all`, `--random` and `--seed S` ask of every sample, as the options validator read them.
+/// CLI event-selection overrides (`--events`, `--random`, `--seed`).
 #[derive(Clone, Debug, Default)]
 pub struct Choice {
-    /// `--events N` (the first N) or `all`.
+    /// `--events N` (first N) or `--events all`.
     pub events: Option<Events>,
-    /// `--random`.
+    /// Whether `--random` was passed.
     pub random: bool,
-    /// `--seed S`.
+    /// Optional `--seed S` value.
     pub seed: Option<u64>,
 }
 
 impl Choice {
-    /// The choice the options give, refused when a value is not of its form or `--events all --random`.
+    /// Parses event-selection flags from `options`, rejecting `--events all --random`.
     pub fn read(options: &crate::options::Options) -> Result<Choice, String> {
         let events = options.value("--events").map(crate::options::events);
         let seed = options.value("--seed").map(crate::options::seed);
@@ -665,7 +657,7 @@ impl Choice {
         Ok(choice)
     }
 
-    /// The options in words.
+    /// Formats the active event-selection options for human-readable output.
     pub fn said(&self) -> String {
         let seed = match self.seed {
             Some(seed) => format!(" --seed {seed}"),
@@ -685,7 +677,7 @@ impl Choice {
         }
     }
 
-    /// What a sample reads: its samples.toml choice as the options change it (a `--random` without a number refused).
+    /// Resolves the effective `Events` selection for `sample`, rejecting `--random` on an `all` sample without `--events N`.
     pub fn of(&self, sample: &Sample) -> Result<Events, String> {
         use Events::{All, First, Random};
         let own = sample.events;
@@ -704,7 +696,7 @@ impl Choice {
         })
     }
 
-    /// Refuse options that would change nothing: a `--seed` when no sample is chosen at random.
+    /// Rejects `--seed` when no sample uses random event selection.
     pub fn check(&self, samples: &[Sample]) -> Result<(), String> {
         let random = |s| matches!(self.of(s), Ok(Events::Random { .. }));
         if self.seed.is_some() && !samples.iter().any(random) {
@@ -717,9 +709,7 @@ impl Choice {
     }
 }
 
-/// What a press would read of each sample, from the lock alone, with the overrides a press takes:
-/// `--events N` (every sample at most N), `--events all` (every sample whole, whatever
-/// samples.toml says), `--random` (chosen at random rather than the first) and `--seed S`.
+/// Prints the exact per-sample file and event plan computed solely from `samples.lock` and `choice`.
 fn plan_all(path: &Path, choice: &Choice) -> Result<(), String> {
     let lock = read_lock(path)?;
     let started = std::time::Instant::now();
@@ -734,11 +724,7 @@ fn plan_all(path: &Path, choice: &Choice) -> Result<(), String> {
         let files = sample.files.iter();
         let read = files.filter(|f| f.stop != Some(0) && f.take != Some(0));
         let files = format!("{} of {} files", read.count(), sample.files.len());
-        let mut stopped = sample
-            .files
-            .iter()
-            .filter(|f| f.stop.is_some_and(|n| n > 0));
-        let cut = match stopped.next() {
+        let cut = match sample.files.iter().find(|f| f.stop.is_some_and(|n| n > 0)) {
             Some(file) => format!(
                 "; stops at entry {} of {}",
                 count(file.stop.unwrap_or_default()),
@@ -758,7 +744,7 @@ fn plan_all(path: &Path, choice: &Choice) -> Result<(), String> {
     Ok(())
 }
 
-/// `rvr samples …` (`name`, as `samples plan`) with its options read: the exit status.
+/// Dispatches `rvr samples expand|resolve|check|plan` and returns the CLI exit status.
 pub fn main(name: &str, options: &crate::options::Options) -> u8 {
     let file = Path::new(&options.words[0]);
     let result = match name {
@@ -795,7 +781,7 @@ mod tests {
         ];
         let source = "\u{feff}# my study\n[eras.UL18]\nera = 3\n\n[[sample]]\nname = \"a\"\nfiles = \"x\"\ntree = \"T\"\n";
         let text = mended(source, &missing).unwrap();
-        // The file's first comment stays first; the tables go before the era's.
+        // Leading file comment stays before the inserted tables, which go before `[eras.UL18]`.
         assert!(text.starts_with("\u{feff}format = \"rvr-samples\"\nversion = 1\n\n# my study\n\n[places]\n\n[defaults]\n\n[eras.UL18]"), "{text:?}");
         assert!(
             samples::read(text.trim_start_matches('\u{feff}')).is_ok(),

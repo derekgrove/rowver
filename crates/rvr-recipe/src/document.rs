@@ -1,5 +1,5 @@
-//! A recipe as it is saved: TOML naming expressions, cuts and columns, each value one
-//! expression.
+//! Recipe document loader and validator for `recipe.toml`: parses defines, event cuts,
+//! stored columns, sample totals, and derived columns.
 //!
 //! ```toml
 //! format = "rvr-recipe"
@@ -25,7 +25,7 @@
 //! weight = "genWeight / sample.sumw"
 //! ```
 //!
-//! Every table, key and function is described in this crate's README.
+//! See this crate's README for the complete specification of tables, keys, and functions.
 
 use crate::check::{Checks, Sort};
 use crate::parse::{parse, parsed, Expression};
@@ -33,23 +33,23 @@ use crate::{problem, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
 
-/// One named condition of a recipe; every cut must pass for an event to be kept.
+/// A named selection cut in `[keep]`; an event must pass every applicable cut to be kept.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cut {
     pub name: String,
-    /// The samples the cut applies to, when it is not all of them.
+    /// Optional sample-level condition restricting which samples this cut applies to.
     pub when: Option<Expression>,
     pub pass: Expression,
 }
 
 impl Cut {
-    /// Its expressions: the condition of the samples it applies to, if any, then the cut.
+    /// Iterate over this cut's expressions (`when` if present, followed by `pass`).
     pub fn expressions(&self) -> impl Iterator<Item = &Expression> {
         self.when.iter().chain([&self.pass])
     }
 }
 
-/// One line of `[totals]`: a sum over every event read before the cuts, or over another `tree`'s entries.
+/// An entry in `[totals]`: summed across all read events before cuts, or over an auxiliary `tree`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Total {
     pub name: String,
@@ -57,46 +57,46 @@ pub struct Total {
     pub tree: Option<String>,
 }
 
-/// A parsed recipe.
+/// Parsed and statically checked `recipe.toml`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Recipe {
     pub title: Option<String>,
-    /// The rows of one chunk of the file's arrays, as `chunk_rows` gives it (FORMAT.md §7).
+    /// Optional `chunk_rows` override for `.rvr` chunk sizing (`docs/FORMAT.md` §7).
     pub chunk_rows: Option<usize>,
-    /// The names `[define]` gives expressions; none is stored.
+    /// Named expression aliases from `[define]` (not written to the `.rvr` file).
     pub defines: BTreeMap<String, Expression>,
-    /// The cuts in the order written, which is the order of the cutflow.
+    /// Event cuts from `[keep]` in file order (defining cutflow order).
     pub keep: Vec<Cut>,
-    /// The stored columns in the order written, each with the expression that makes it.
+    /// Stored per-event columns from `[columns]` in file order.
     pub columns: Vec<(String, Expression)>,
-    /// The number kind a column is stored as, where it is not the kind it is computed in.
+    /// Explicit output storage types specified via `{ value = ..., stored = ... }`.
     pub stored: BTreeMap<String, crate::Kind>,
-    /// The totals in the order written.
+    /// Pre-cut or auxiliary-tree totals from `[totals]` in file order.
     pub totals: Vec<Total>,
-    /// The derived columns in the order written, each with its expression as written.
+    /// Derived columns from `[derived]` in file order as `(name, raw_expression)`.
     pub derived: Vec<(String, String)>,
-    /// The defined names in the order written, each with how many levels deep it is (README "How deep").
+    /// `[define]` names in declaration order paired with their expanded nesting depth.
     pub depths: Vec<(String, usize)>,
 }
 
-/// The rows of one chunk of a file's arrays when the recipe gives no `chunk_rows` (FORMAT.md §7).
+/// Default rows per chunk when `chunk_rows` is omitted (`docs/FORMAT.md` §7).
 pub const CHUNK_ROWS: usize = 65_536;
 
-/// The fewest and the most rows a chunk may have (FORMAT.md §3).
+/// Inclusive `(min, max)` bounds allowed for `chunk_rows` (`docs/FORMAT.md` §3).
 pub const CHUNK_BOUNDS: (usize, usize) = (1_024, 16_777_216);
 
-/// The names every row has (its sample, entry and file), which no column may have.
+/// Reserved per-row field names that cannot be used for user columns.
 pub const RESERVED: [&str; 3] = ["sample", "entry", "file"];
 
-/// The metadata a press gives every sample beside the keys of samples.toml, which no expression sees.
+/// Press-generated per-sample metadata keys that expressions cannot read and columns cannot shadow.
 pub const ADDED: [&str; 3] = ["events_read", "events_total", "events_missing"];
 
-/// Whether a column, total or derived column may not be named `name`: one of `RESERVED` and `ADDED`.
+/// Return true if `name` is reserved (either in [`RESERVED`] or [`ADDED`]).
 pub fn taken(name: &str) -> bool {
     RESERVED.contains(&name) || ADDED.contains(&name)
 }
 
-/// The names a column may not have, `RESERVED` and `ADDED`, in words: "sample, entry, … or events_missing".
+/// Format all reserved column names (`RESERVED` and `ADDED`) as a human-readable list.
 pub fn given() -> String {
     let names: Vec<&str> = RESERVED.iter().chain(&ADDED).copied().collect();
     format!(
@@ -106,27 +106,27 @@ pub fn given() -> String {
     )
 }
 
-/// Whether text is one plain name, as an expression would read it.
+/// Return true if `text` parses as a single bare identifier matching `text`.
 pub fn plain(text: &str) -> bool {
     matches!(parse(text), Ok(Expression::Name(name)) if name == text)
 }
 
-/// Add every name an expression mentions: branches, defined names, and any text (`branch('…')`'s).
+/// Collect all identifiers and string literals mentioned in `expression` (including `branch('...')` targets).
 pub fn names(expression: &Expression, found: &mut BTreeSet<String>) {
     gather(expression, found, true, false);
 }
 
-/// Add the bare names an expression uses, branches and defined names, and no text.
+/// Collect all bare identifiers (branches and `[define]` names) referenced in `expression`.
 pub fn uses(expression: &Expression, found: &mut BTreeSet<String>) {
     gather(expression, found, false, false);
 }
 
-/// Add the columns an expression reads: its bare names, and each `branch('…')`'s.
+/// Collect all column names read by `expression` (bare identifiers plus literal `branch('...')` targets).
 pub fn reads(expression: &Expression, found: &mut BTreeSet<String>) {
     gather(expression, found, false, true);
 }
 
-/// Add what a `branch(…)` not given text may name: its sample fields to `fields`, its text and names to `texts`.
+/// For dynamic `branch(...)` calls with non-literal arguments, collect referenced `sample.*` fields and candidate names/literals.
 pub fn branch_names(
     expression: &Expression,
     fields: &mut BTreeSet<String>,
@@ -147,7 +147,7 @@ pub fn branch_names(
     }
 }
 
-/// The text a call's only value is, as `branch('Jet.pt')` names its branch.
+/// Return the single literal string argument of a call such as `branch('Jet.pt')`, if present.
 fn named(arguments: &[Expression]) -> Option<&String> {
     match arguments {
         [Expression::Constant(crate::Constant::Text(held))] => Some(held),
@@ -155,8 +155,7 @@ fn named(arguments: &[Expression]) -> Option<&String> {
     }
 }
 
-/// Add the bare names an expression holds; with `text` the text it holds too, and with
-/// `branches` the text each `branch` names.
+/// Walk `expression`, collecting bare names and optionally string literals (`text`) or `branch('...')` literals (`branches`).
 fn gather(expression: &Expression, found: &mut BTreeSet<String>, text: bool, branches: bool) {
     let held = match expression {
         Expression::Constant(crate::Constant::Text(held)) if text => Some(held),
@@ -174,7 +173,7 @@ fn gather(expression: &Expression, found: &mut BTreeSet<String>, text: bool, bra
     }
 }
 
-/// Add the sample fields an expression reads (`sample.KEY`).
+/// Collect all `sample.<KEY>` metadata field names referenced in `expression`.
 pub fn fields_of(expression: &Expression, found: &mut BTreeSet<String>) {
     match expression {
         Expression::Sample(field) => drop(found.insert(field.clone())),
@@ -184,8 +183,7 @@ pub fn fields_of(expression: &Expression, found: &mut BTreeSet<String>) {
     }
 }
 
-/// Add each `==`, `!=` or `in` of a sample field with fixed values alone: the field, whether it
-/// is `!=`, and the values.
+/// Collect all constant comparisons (`==`, `!=`, `in [...]`) against `sample.*` fields as `(field, is_not_equal, values)`.
 pub fn compared(expression: &Expression, found: &mut Vec<(String, bool, Vec<crate::Constant>)>) {
     use crate::Operator;
     use Expression::{Binary, Constant, In, Sample};
@@ -221,15 +219,13 @@ pub fn compared(expression: &Expression, found: &mut Vec<(String, bool, Vec<crat
         .for_each(|child| compared(child, found));
 }
 
-/// Whether an expression names a branch by anything but text, as `branch(sample.KEY)`.
+/// Return true if `expression` calls `branch(...)` with a non-literal (e.g. `sample.KEY`) argument.
 fn by_sample(expression: &Expression) -> bool {
     matches!(expression, Expression::Call(function, arguments) if function == "branch" && named(arguments).is_none())
         || expression.children().any(by_sample)
 }
 
-/// Say why a recipe's text is not TOML: the line, and what the parser found there. The
-/// parser has no words for some mistakes, such as a name with no value; those are said here,
-/// so that a problem is never an empty sentence.
+/// Format a TOML syntax error with its line number and a fallback description for empty parser messages.
 fn unparsed(text: &str, error: &toml::de::Error) -> String {
     let line = error.span().map(|span| {
         let before = &text.as_bytes()[..span.start.min(text.len())];
@@ -245,7 +241,7 @@ fn unparsed(text: &str, error: &toml::de::Error) -> String {
     }
 }
 
-/// The keys a recipe has at its top: these and no others.
+/// Allowed top-level keys in `recipe.toml`.
 const TOP: [&str; 9] = [
     "format",
     "version",
@@ -258,10 +254,10 @@ const TOP: [&str; 9] = [
     "derived",
 ];
 
-/// The tables every recipe writes, even empty, in their order.
+/// Required top-level tables in `recipe.toml`, in canonical order.
 pub const TABLES: [&str; 5] = ["define", "keep", "columns", "totals", "derived"];
 
-/// `tables` in brackets, the last joined by `word`: "[define], [keep] and [totals]".
+/// Format bracketed table names joined with commas and `word` (e.g., `"[define], [keep] and [totals]"`).
 fn listed(tables: &[&str], word: &str) -> String {
     let named: Vec<String> = tables.iter().map(|table| format!("[{table}]")).collect();
     match named.split_last() {
@@ -270,7 +266,7 @@ fn listed(tables: &[&str], word: &str) -> String {
     }
 }
 
-/// Why a recipe that leaves out the tables `missing` is refused, and what to add.
+/// Format an error message listing missing required tables and how to add them.
 fn lacks(missing: &[&str]) -> String {
     let add = match missing {
         [one] => format!("Add the line [{one}]."),
@@ -279,7 +275,7 @@ fn lacks(missing: &[&str]) -> String {
     format!("A recipe has no {} table: every recipe has its five tables, {}, each written even when it is empty. {add}", listed(missing, "or"), listed(&TABLES, "and"))
 }
 
-/// An expression read: what it gives, how many levels deep it is, and every problem its text shows.
+/// Result of parsing and statically checking a single expression.
 struct Checked {
     expression: Expression,
     sort: Sort,
@@ -287,7 +283,7 @@ struct Checked {
     said: Vec<String>,
 }
 
-/// The expression `text` holds, checked, each name in it giving what `sorts` says and as deep as `depths` says.
+/// Parse and statically check `text` using the known identifier `sorts` and nesting `depths`.
 fn checked(
     text: &str,
     sorts: &BTreeMap<String, Sort>,
@@ -307,25 +303,24 @@ fn checked(
     })
 }
 
-/// A recipe as it is read: every problem found so far, and what each name read gives.
+/// Mutable state accumulated while parsing and validating a `recipe.toml` document.
 struct Reading {
     said: Vec<String>,
-    /// The tables of the five it leaves out.
+    /// Required top-level tables absent from the document.
     lacking: Vec<&'static str>,
-    /// What each defined name gives, as far as its text tells.
+    /// Static sort inferred for each `[define]` alias seen so far.
     sorts: BTreeMap<String, Sort>,
-    /// How many levels deep each name is, a defined or derived name as deep as its expression.
+    /// Expanded nesting depth of each `[define]` or `[derived]` name seen so far.
     depths: BTreeMap<String, usize>,
 }
 
 impl Reading {
-    /// Say a problem at a place.
+    /// Record an error prefixed with its location `place`.
     fn say(&mut self, place: &str, said: impl std::fmt::Display) {
         self.said.push(format!("{place}: {said}"));
     }
 
-    /// The expression a TOML value holds, read and checked, with what it gives and how deep it is;
-    /// none, said, when it is not one. `place` names where it sits.
+    /// Parse and statically check a TOML string value at `place`, returning `(expr, sort, depth)`.
     fn expression(&mut self, value: &Value, place: &str) -> Option<(Expression, Sort, usize)> {
         let Some(text) = value.as_str() else {
             self.said
@@ -346,19 +341,18 @@ impl Reading {
         }
     }
 
-    /// Say so when `name`, at `place`, cannot name `what` (as `such` could): it is not one plain
-    /// name, or one that every row or sample has already.
-    fn nameable(&mut self, name: &str, place: &str, what: &str, such: &str) {
+    /// Record an error if `name` at `place` is not a plain identifier or collides with reserved names.
+    fn nameable(&mut self, name: &str, place: &str, what: &str, example: &str) {
         if !plain(name) || taken(name) {
             let given = given();
             self.say(
                 place,
-                format!("{what} is named with one plain name, such as {such}, and not {given}"),
+                format!("{what} is named with one plain name, such as {example}, and not {given}"),
             );
         }
     }
 
-    /// The table under `key`, or none when it is absent (or, said, not a table).
+    /// Look up table `key` in `root`, recording an error if present with a non-table value.
     fn table<'a>(&mut self, root: &'a Table, key: &str) -> Option<&'a Table> {
         match root.get(key) {
             None => None,
@@ -370,7 +364,7 @@ impl Reading {
         }
     }
 
-    /// Say each key of `found` that `allowed` does not hold.
+    /// Record an error for every key in `found` that is not in `allowed`.
     fn only(&mut self, found: &Table, allowed: &[&str], place: &str) {
         for key in found.keys().filter(|key| !allowed.contains(&key.as_str())) {
             self.said.push(crate::unknown(place, key, allowed));
@@ -379,7 +373,7 @@ impl Reading {
 }
 
 impl Recipe {
-    /// Whether an expression is a branch alone: a name the recipe does not define, or `branch(…)`.
+    /// Return true if `expression` directly selects a single branch (either an undefined identifier or `branch(...)`).
     pub fn alone(&self, expression: &Expression) -> bool {
         match expression {
             Expression::Name(name) => !self.defines.contains_key(name),
@@ -388,17 +382,17 @@ impl Recipe {
         }
     }
 
-    /// Whether a `[columns]` column keeps its NaNs' bits, a branch alone with no `stored` kind (FORMAT.md §4).
+    /// Return true if `[columns]` entry `column` preserves input NaN bit patterns (unconverted direct branch copy, `docs/FORMAT.md` §4).
     pub fn keeps_bits(&self, column: &str, expression: &Expression) -> bool {
         self.alone(expression) && !self.stored.contains_key(column)
     }
 
-    /// The rows of one chunk of the file's arrays: `chunk_rows`, or `CHUNK_ROWS`.
+    /// Return the configured `chunk_rows`, or [`CHUNK_ROWS`] if unset.
     pub fn chunk_rows(&self) -> usize {
         self.chunk_rows.unwrap_or(CHUNK_ROWS)
     }
 
-    /// Read a recipe from its TOML text, refusing it with every problem it has, one a line.
+    /// Parse and statically validate a `recipe.toml` string, collecting all diagnostics across lines.
     pub fn read(text: &str) -> Result<Self> {
         let root: Table = text
             .parse()
@@ -410,19 +404,20 @@ impl Recipe {
             depths: BTreeMap::new(),
         };
         let recipe = reading.recipe(&root);
-        match reading.said.is_empty() {
-            true => Ok(recipe),
-            false => Err(crate::Error(
+        if reading.said.is_empty() {
+            Ok(recipe)
+        } else {
+            Err(crate::Error(
                 reading.said.join("\n"),
                 None,
                 crate::Cause::Lacking(reading.lacking),
-            )),
+            ))
         }
     }
 
-    /// Read one expression as a line of this recipe's `[columns]`, refused with every problem it has.
+    /// Parse and statically check a standalone expression in the context of this recipe's `[define]` table.
     pub fn expression(&self, text: &str) -> Result<Expression> {
-        // What each defined name gives, in the order written: each uses only those above it.
+        // Compute static sorts for `[define]` entries in declaration order (each only sees earlier ones).
         let mut sorts = BTreeMap::new();
         for (name, _) in &self.depths {
             let sort = Checks {
@@ -434,15 +429,16 @@ impl Recipe {
         }
         let depths = self.depths.iter().cloned().collect();
         let checked = checked(text, &sorts, &depths)?;
-        match checked.said.is_empty() {
-            true => Ok(checked.expression),
-            false => Err(problem(checked.said.join("\n"))),
+        if checked.said.is_empty() {
+            Ok(checked.expression)
+        } else {
+            Err(problem(checked.said.join("\n")))
         }
     }
 }
 
 impl Reading {
-    /// The recipe `root` holds, with every problem it has said.
+    /// Parse all sections of `root` into a [`Recipe`], collecting any validation errors.
     fn recipe(&mut self, root: &Table) -> Recipe {
         self.only(root, &TOP, "A recipe");
         if root.get("format").and_then(Value::as_str) != Some("rvr-recipe")
@@ -747,14 +743,12 @@ impl Reading {
         }
     }
 
-    /// `[derived]`: columns kept as expressions over what the file holds, each using only the
-    /// stored columns and the derived columns above it.
+    /// Parse `[derived]`: expressions evaluated over stored columns and earlier derived columns.
     fn derived(&mut self, root: &Table, recipe: &mut Recipe) {
         let Some(derived) = self.table(root, "derived") else {
             return;
         };
-        // Defined names are not what a derived column reads: each name is one level, a derived
-        // column above as deep as its expression.
+        // Derived columns cannot see `[define]` aliases; reset depth tracking so stored columns have depth 1.
         self.sorts.clear();
         self.depths.clear();
         let mut held: BTreeSet<String> = recipe

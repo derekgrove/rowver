@@ -1,10 +1,8 @@
-//! Read chosen columns of an `.rvr` file, leaving every other array compressed on disk.
+//! On-demand reader for `.rvr` files; decodes only requested columns and chunks.
 //!
-//! Documentation: `docs/FORMAT.md` ("Arrays", "Checksums").
-//! Every fact of the header is checked when the file is opened (`checked_header`), and each
-//! array against its `sha256` when it is read (a `trusting` reader leaves the chunks' SHA-256s
-//! to `validate_file`). Per-sample array checksums, column facts and
-//! the event choice need every array; `validate_file` checks those.
+//! See `docs/FORMAT.md` ("Arrays", "Checksums"). Opening validates the full header
+//! (`checked_header`), and reading verifies chunk checksums (unless `.trusting()` defers
+//! chunk SHA-256 verification to `validate_file`).
 
 use super::{count, text};
 use crate::change::Handle;
@@ -18,65 +16,62 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-/// An open `.rvr` file whose header has been read and whose arrays are read on request.
+/// Open `.rvr` file handle with parsed header and on-demand parallel chunk decoding.
 #[derive(Debug)]
 pub struct Reader {
     path: PathBuf,
     header: Value,
     arrays: Arrays,
-    /// Whether the file is empty: its arrays let go, as it was when opened.
+    /// True if column arrays were stripped (`rvr empty`) at the time of open.
     empty: bool,
-    /// The file's chunks, made when first wanted, or why they cannot be.
+    /// Lazily computed chunk row spans, or the error if header row counts are invalid.
     chunks: std::sync::OnceLock<std::result::Result<Arc<Vec<Rows>>, String>>,
-    /// Each array's place among the arrays, by where its record lies in the header.
+    /// Map from header record pointer address to array index, for chunk-table caching.
     places: HashMap<usize, usize>,
-    /// The chunk tables a read of some chunks of an array checked, kept for the next, by place.
+    /// Cached validated chunk tables keyed by array index, populated during partial chunk reads.
     tables: Mutex<HashMap<usize, Arc<Table>>>,
-    /// Whether each chunk read is checked against its SHA-256: not by a `trusting` reader.
+    /// Whether to verify per-chunk SHA-256 digests on decode (`false` for `.trusting()`).
     sums: bool,
-    /// The derived columns checked against their records.
+    /// Names of derived columns already verified against their full-file header records.
     checked: Mutex<HashSet<String>>,
-    /// The tail it was read from, when it was read under a file's lock (`Locked::inspect`).
+    /// Cached tail snapshot when opened via `Locked::inspect`, allowing `Change::of` to avoid re-reading.
     pub(crate) seen: Option<crate::change::Seen>,
 }
 
-/// An array read whole: its record, kind, place, and how many values each chunk holds.
+/// Specification of one array to stream: `(header_record, scalar_kind, label, counts_per_chunk)`.
 pub(crate) type Whole<'a> = (&'a Value, &'a str, String, std::borrow::Cow<'a, [usize]>);
 
-/// What is handed each chunk of arrays read whole: the array, the chunk, its values, and with an
-/// array's first chunk the bytes its chunks decode to.
+/// Callback invoked per decoded chunk: `(array_index, chunk_index, decoded_bytes, total_decoded_bytes_on_first_chunk)`.
 pub(crate) type Chunked<'f> = dyn FnMut(usize, usize, Vec<u8>, Option<usize>) -> Result<()> + 'f;
 
-/// The fewest bytes a chunk takes in the arrays: its `sample` array's table entry and four frames.
+/// Minimum bytes per chunk in the array section (`sample` table entry plus 4 lane frames).
 const LEAST: u64 = 64 + 4 * crate::chunks::FRAME as u64;
 
-/// Where a Reader's arrays lie, in the file read through the handle it was opened with, whatever
-/// is renamed over it since.
+/// Backing file handle and byte bounds of the array section for a `Reader`.
 #[derive(Debug)]
 struct Arrays {
     file: Handle,
-    /// The file as it was opened, to tell that it changed in place since; `None` for a file still
-    /// being written, its header to come.
+    /// Initial `(len, mtime)` used to detect concurrent in-place edits; `None` while still writing.
     seen: Option<Stamp>,
     start: u64,
     length: u64,
 }
 
-/// A file's length and time of change.
+/// File length and modification timestamp snapshot.
 pub(crate) type Stamp = (u64, Option<std::time::SystemTime>);
 
-/// A file's length and time of change, as its handle sees them.
+/// Reads the current `(len, mtime)` stamp of an open file descriptor.
 pub(crate) fn stamp(file: &File) -> Result<Stamp> {
     let held = file.metadata()?;
     Ok((held.len(), held.modified().ok()))
 }
 
-/// What a read of the file at `path`, changed in place since it was opened, fails with.
+/// Returns an error indicating `path` was modified in place while open.
 pub(crate) fn changed(path: &Path) -> crate::Error {
     changed_while_read(path).into()
 }
 
-/// The same failure, as a read of its bytes gives it.
+/// Builds an `UnexpectedEof` I/O error indicating `path` changed while being read.
 fn changed_while_read(path: &Path) -> std::io::Error {
     crate::tagged(
         path,
@@ -87,8 +82,7 @@ fn changed_while_read(path: &Path) -> std::io::Error {
     )
 }
 
-/// A debug build's note of an array about to be read, `size` bytes of the file at `path` from
-/// `at`, in the file `RVR_READ_LOG` names when it is set: so a test sees what a change reads.
+/// Debug-only trace hook: appends `path\toffset\tsize` to `RVR_READ_LOG` so tests can verify array I/O.
 #[cfg(debug_assertions)]
 fn logged(path: &Path, at: u64, size: u64) {
     use std::io::Write;
@@ -107,7 +101,7 @@ fn logged(path: &Path, at: u64, size: u64) {
     }
 }
 
-/// One array's compressed bytes, read from where they lie in an open file; a failure names the file.
+/// Positional `Read` view over one array's byte range `[at, end)` in an open file.
 #[derive(Clone)]
 pub(crate) struct Span {
     file: Arc<File>,
@@ -127,7 +121,7 @@ impl Read for Span {
         let read =
             std::os::windows::fs::FileExt::seek_read(&*self.file, &mut buffer[..room], self.at);
         let read = read.map_err(|e| crate::tagged(&self.path, e))?;
-        // Bytes its record lays out that are no longer there: the file was cut short since.
+        // Unexpected EOF within a validated span indicates the file was truncated concurrently.
         if read == 0 && room > 0 {
             return Err(changed_while_read(&self.path));
         }
@@ -137,7 +131,7 @@ impl Read for Span {
 }
 
 impl Span {
-    /// Its bytes `from..to`, counted from its own beginning.
+    /// Reads relative byte slice `from..to` within this span.
     fn range(&self, (from, to): (u64, u64)) -> std::io::Result<Vec<u8>> {
         let mut bytes = vec![0; (to - from) as usize];
         let mut span = Span {
@@ -150,10 +144,10 @@ impl Span {
     }
 }
 
-/// A chunk read: its SHA-256, its frames as the file holds them, and its values.
+/// Decoded chunk data along with its SHA-256 digest and raw compressed lane frames.
 pub(crate) type ChunkRead = ([u8; 32], crate::chunks::Frames, Vec<u8>);
 
-/// One array of an open file, read a chunk at a time on any thread.
+/// Thread-safe handle for reading individual chunks of one array.
 #[derive(Clone)]
 pub(crate) struct ArrayChunks<'r> {
     reader: &'r Reader,
@@ -163,8 +157,7 @@ pub(crate) struct ArrayChunks<'r> {
 }
 
 impl ArrayChunks<'_> {
-    /// Chunk `k`, of `n` values: its SHA-256, its frames as the file holds them, and its values
-    /// decoded and checked against its SHA-256.
+    /// Reads, decodes, and verifies chunk `k` containing `n` elements.
     pub(crate) fn read(&self, k: usize, n: usize) -> Result<ChunkRead> {
         let read = || -> Result<_> {
             let frames = self.span.range(self.table.span(k))?;
@@ -179,21 +172,20 @@ impl ArrayChunks<'_> {
     }
 }
 
-/// One column as the file holds it: little-endian values, and for a list column each row's bounds.
+/// Decoded column buffer: raw little-endian scalar values plus optional jagged row offsets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Held {
-    /// The kind of the values: `f4`, `i8`, `b1`.
+    /// Scalar element type (`f4`, `f8`, `i8`, `b1`, etc.).
     pub kind: String,
-    /// The values, little-endian.
+    /// Raw little-endian element bytes.
     pub bytes: Vec<u8>,
-    /// For a list column, row `r` holds values `offsets[r]..offsets[r + 1]`: one allocation for
-    /// the list columns read together that share their offsets array (docs/FORMAT.md §7).
+    /// Row boundary offsets for jagged columns: row `r` owns elements `offsets[r]..offsets[r + 1]`.
+    /// Shared via `Arc` across jagged columns that share an on-disk offsets array (docs/FORMAT.md §7).
     pub offsets: Option<Arc<Vec<usize>>>,
 }
 
 impl Held {
-    /// Rows `from..to` as they lie in it: their bytes, and a list column's offsets counted from 0;
-    /// refused unless they lie in it.
+    /// Borrows the byte slice and re-based offsets for row range `from..to`.
     pub(super) fn part(&self, from: usize, to: usize) -> Result<(&[u8], Option<Vec<usize>>)> {
         let w = crate::numeric::width(&self.kind)?;
         let rows = self
@@ -222,7 +214,7 @@ impl Held {
         Ok((self.bytes.get(a * w..b * w).ok_or_else(outside)?, offsets))
     }
 
-    /// Its rows `from..to`: their values, and a list column's offsets counted from 0.
+    /// Returns an owned copy of rows `from..to`, with jagged offsets re-based to 0.
     pub fn rows(&self, from: usize, to: usize) -> Result<Held> {
         let (bytes, offsets) = self.part(from, to)?;
         Ok(Held {
@@ -233,8 +225,7 @@ impl Held {
     }
 }
 
-/// A list column's offsets put together a chunk at a time: where they end, each chunk's members,
-/// and, when kept, every offset.
+/// Accumulates chunk-local jagged offsets into file-wide cumulative offsets and per-chunk element counts.
 pub(super) struct Stitched {
     pub end: usize,
     pub members: Vec<usize>,
@@ -242,7 +233,7 @@ pub(super) struct Stitched {
 }
 
 impl Stitched {
-    /// None yet, every offset kept when `keep`.
+    /// Creates an empty accumulator, retaining the full offset vector when `keep` is true.
     pub fn new(keep: bool) -> Self {
         Stitched {
             end: 0,
@@ -251,7 +242,7 @@ impl Stitched {
         }
     }
 
-    /// One chunk's offsets, counted on from where those before it end.
+    /// Appends one chunk's decoded `i8` offsets, validating monotonic accumulation within `i64::MAX`.
     pub fn add(&mut self, values: &[u8], label: &str) -> Result<()> {
         let (chunk, members) = crate::chunks::offsets(values, label)?;
         let past = || {
@@ -271,10 +262,8 @@ impl Stitched {
     }
 }
 
-/// The place among `arrays` of the array that holds the column `record`, at `place` in the header
-/// and of `kind`, row by row: its values, or a list column's offsets. It is added to them unless
-/// it is an offsets array that an earlier list column shares (docs/FORMAT.md §7). A chunk of
-/// values holds `per` of them, and one of offsets `more`.
+/// Registers a column's row-indexed array (flat values or jagged offsets) in `arrays` and returns
+/// its index, deduplicating shared jagged offsets arrays (docs/FORMAT.md §7).
 pub(super) fn by_row<'a>(
     arrays: &mut Vec<Whole<'a>>,
     (record, place, kind): (&'a Value, &str, &'a str),
@@ -296,31 +285,31 @@ pub(super) fn by_row<'a>(
     })
 }
 
-/// Refuse a list column at `place` whose offsets end at `end`, not at its content's count.
+/// Verifies that stitched offsets end at `content.count`.
 pub(super) fn ends(end: usize, content: &Value, place: &str) -> Result<()> {
     let values = count(content, place, "count")?;
-    match end == values {
-        true => Ok(()),
-        false => Err(invalid(format!("{place}.offsets end at {end}, which disagrees with content.count ({values}) (docs/FORMAT.md §4): the file is corrupt; re-copy or re-press it"))),
+    if end == values {
+        Ok(())
+    } else {
+        Err(invalid(format!("{place}.offsets end at {end}, which disagrees with content.count ({values}) (docs/FORMAT.md §4): the file is corrupt; re-copy or re-press it")))
     }
 }
 
 impl Reader {
-    /// Open a file and check every fact its header holds, without reading event arrays.
+    /// Opens an `.rvr` file and validates its header without reading column arrays.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let (reader, checked) = Self::inspect(path)?;
         checked.map(|()| reader)
     }
 
-    /// Open a file to look inside it, even one whose header fails its checks: the reader, and what checking the header found.
+    /// Opens an `.rvr` file and returns `(Reader, header_validation_result)` even if validation fails.
     pub fn inspect(path: impl AsRef<Path>) -> Result<(Self, Result<()>)> {
         let path = path.as_ref();
         let (file, size, text, seen) = super::head(path)?;
         Self::looked(path, file, seen, &text, size - 20 - text.len())
     }
 
-    /// The file at `path` read through `file`, the descriptor that holds its lock, its header
-    /// `text` from `start`: as `inspect` reads it.
+    /// Builds a `Reader` sharing a `Locked` file descriptor and its already-read header bytes.
     pub(crate) fn locked(
         path: &Path,
         file: Arc<File>,
@@ -337,8 +326,7 @@ impl Reader {
         )
     }
 
-    /// The file at `path`, opened as `file` (`seen`), its header `text` after `length` bytes of
-    /// arrays: the reader, and what checking the header found.
+    /// Parses and validates `text` and constructs a `Reader` over `length` array bytes.
     fn looked(
         path: &Path,
         file: Handle,
@@ -346,7 +334,7 @@ impl Reader {
         text: &[u8],
         length: usize,
     ) -> Result<(Self, Result<()>)> {
-        // Parsed once: strictly, or, when that fails, as it is, to look inside all the same.
+        // Parse strictly first; on §1 failure, fall back to plain JSON so `inspect` still exposes the header.
         let (header, checked) = match crate::json::strict(text) {
             Ok(header) => {
                 let checked =
@@ -361,7 +349,7 @@ impl Reader {
         ))
     }
 
-    /// The file opened at `path` (`seen` as it was opened) whose `header`, already checked, is followed by `length` bytes of arrays from `start`.
+    /// Constructs a `Reader` from an open handle, initial file stamp, parsed header, and array bounds.
     pub(super) fn of(
         path: &Path,
         file: Handle,
@@ -379,8 +367,7 @@ impl Reader {
         Self::made(path, header, arrays)
     }
 
-    /// Read the arrays of the file at `path` that is being written, through `file`, its `end` bytes
-    /// from byte 8, under `header`, checked as `open` checks it, before the header is written.
+    /// Constructs a `Reader` over newly written arrays before their header is flushed to disk.
     pub(crate) fn laid(path: &Path, file: Arc<File>, written: u64, header: Value) -> Result<Self> {
         let end = super::checked_to_write(&serde_json::to_vec(&header)?)?;
         super::arrays::fill(
@@ -396,7 +383,7 @@ impl Reader {
         Ok(Self::made(path, header, arrays))
     }
 
-    /// A reader of the `arrays` that `header` lays out.
+    /// Initializes a `Reader` and indexes header array record pointers for chunk-table caching.
     fn made(path: &Path, header: Value, arrays: Arrays) -> Self {
         let empty =
             arrays.length == 0 && super::arrays::end(&header["data"]).is_none_or(|end| end > 0);
@@ -412,7 +399,7 @@ impl Reader {
             checked: Default::default(),
             seen: None,
         };
-        // The records lie in the header's own allocations, which stay where they are as it moves.
+        // Record addresses inside `header` stay stable across moves of `Reader` (heap-allocated `Value`).
         reader.places = super::arrays::records(&reader.header["data"])
             .iter()
             .enumerate()
@@ -421,51 +408,54 @@ impl Reader {
         reader
     }
 
-    /// This reader, its reads leaving each chunk's SHA-256 to `validate_file` (docs/FORMAT.md §12).
+    /// Disables per-chunk SHA-256 verification on read (relying on zstd frame checksums; docs/FORMAT.md §12).
     pub fn trusting(mut self) -> Self {
         self.sums = false;
         self
     }
 
-    /// Whether the file is empty: its header alone, its arrays let go by `write::empty` (a file of
-    /// no rows, whose arrays hold no bytes, is whole).
+    /// Returns true if the file is header-only (`rvr empty`); zero-row files with no arrays return false.
     pub fn empty(&self) -> bool {
         self.empty
     }
 
-    /// The header's text as the file opened holds it, read through the handle it was opened with.
+    /// Reads the raw JSON header bytes through the open file descriptor.
     pub fn header_text(&self) -> Result<Vec<u8>> {
         let Some((size, _)) = self.arrays.seen else {
             return Err(invalid(
                 "the file is being written: its header has no text yet",
             ));
         };
-        // The header lies after the arrays and before its length and the magic (docs/FORMAT.md §1).
+        // Header sits between the array payload and the 12-byte length+magic footer (docs/FORMAT.md §1).
         let start = self.arrays.start + self.arrays.length;
         let length = size.saturating_sub(12).saturating_sub(start);
         let read = self.span(start, length).range((0, length));
-        // A change in place since it was opened leaves other bytes there, which read without error.
-        match self.changed() {
-            true => Err(changed(&self.path)),
-            false => read.map_err(Into::into),
+        // Detect concurrent in-place edits that left different bytes at the old offset.
+        if self.changed() {
+            Err(changed(&self.path))
+        } else {
+            read.map_err(Into::into)
         }
     }
 
-    /// Whether the file was changed in place since it was opened (emptied, cut short, written over).
+    /// Returns true if the underlying file's length or mtime changed since this `Reader` was opened.
     fn changed(&self) -> bool {
         let seen = &self.arrays.seen;
         seen.is_some() && stamp(&self.arrays.file).ok() != *seen
     }
 
-    /// What was `read`, a failure being that the file changed in place while it was read, if it did.
+    /// Replaces a read error with a concurrent-modification error if the file changed while open.
     fn unless_changed<T>(&self, read: Result<T>) -> Result<T> {
-        read.map_err(|e| match self.changed() {
-            true => changed(&self.path),
-            false => e,
+        read.map_err(|e| {
+            if self.changed() {
+                changed(&self.path)
+            } else {
+                e
+            }
         })
     }
 
-    /// `size` bytes of the file from byte `at`.
+    /// Creates a `Span` covering `size` bytes starting at absolute file offset `at`.
     fn span(&self, at: u64, size: u64) -> Span {
         Span {
             file: Arc::clone(&self.arrays.file),
@@ -475,34 +465,34 @@ impl Reader {
         }
     }
 
-    /// Where the file is.
+    /// Returns the path this file was opened from.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// The whole header.
+    /// Returns the parsed JSON header.
     pub fn header(&self) -> &Value {
         &self.header
     }
 
-    /// The header's `data` section.
+    /// Returns the header's `data` object.
     fn data(&self) -> &Value {
         &self.header["data"]
     }
 
-    /// How many rows the file has.
+    /// Returns the total row count declared in `data.rows`.
     pub fn rows(&self) -> Result<usize> {
         count(self.data(), "data", "rows")
     }
 
-    /// The record of a row column, when the file itself holds one of that name.
+    /// Looks up a stored column record by `name` in `data.cols`.
     pub fn record(&self, name: &str) -> Option<&Value> {
         super::items(&self.data()["cols"])
             .iter()
             .find(|column| column["name"] == name)
     }
 
-    /// Where one array's compressed bytes lie.
+    /// Resolves an array record's `(at, size)` to a validated `Span` within the array section.
     fn placed(&self, record: &Value, label: &str) -> Result<Span> {
         if self.empty() {
             return Err(invalid(super::EMPTY));
@@ -525,8 +515,7 @@ impl Reader {
         Ok(self.span(at, size))
     }
 
-    /// The file's chunks: each one's sample, first row and end row; refused for an empty file, and
-    /// when its header's rows make more chunks than its arrays could hold, before any is made.
+    /// Lazily computes chunk row spans, rejecting headers whose implied chunk count exceeds array bytes.
     pub(crate) fn chunks(&self) -> Result<Arc<Vec<Rows>>> {
         if self.empty {
             return Err(invalid(super::EMPTY));
@@ -542,24 +531,26 @@ impl Reader {
         made.clone().map_err(invalid)
     }
 
-    /// The rows the file's arrays hold: those its chunks cover (`data.rows` for an empty file).
+    /// Returns the total row count covered by chunks (or `data.rows` for an empty file).
     fn held_rows(&self) -> Result<usize> {
-        match self.empty {
-            true => self.rows(),
-            false => Ok(self.chunks()?.last().map_or(0, |chunk| chunk.2)),
+        if self.empty {
+            self.rows()
+        } else {
+            Ok(self.chunks()?.last().map_or(0, |chunk| chunk.2))
         }
     }
 
-    /// Refuse rows `from..to` of `what` unless they lie in the file, the first no later than the last.
+    /// Validates that row slice `from..to` lies within `0..=rows` with `from <= to`.
     pub(super) fn within(&self, what: &str, from: usize, to: usize) -> Result<()> {
         let rows = self.held_rows()?;
-        match from <= to && to <= rows {
-            true => Ok(()),
-            false => Err(outside(what, from, to, rows)),
+        if from <= to && to <= rows {
+            Ok(())
+        } else {
+            Err(outside(what, from, to, rows))
         }
     }
 
-    /// Rows `from..to` of `what`, asked for as signed numbers: refused unless they lie in the file.
+    /// Validates signed row bounds `from..to` against the file's row count and converts them to `usize`.
     pub fn asked(&self, what: &str, from: i64, to: i64) -> Result<(usize, usize)> {
         let rows = self.held_rows()?;
         match (usize::try_from(from), usize::try_from(to)) {
@@ -568,7 +559,7 @@ impl Reader {
         }
     }
 
-    /// Whether derived column `name` was checked against its record; with `now`, that it is.
+    /// Queries whether derived column `name` has been verified, marking it verified when `now` is true.
     pub(super) fn checked(&self, name: &str, now: bool) -> bool {
         let mut checked = lock(&self.checked);
         if now {
@@ -577,8 +568,7 @@ impl Reader {
         checked.contains(name)
     }
 
-    /// One array's chunk table, read and checked against its record (its size, sha256 and
-    /// by_sample), or as an earlier read of some of its chunks kept it; kept when `keep`.
+    /// Reads and validates an array's chunk table (caching it when `keep` is true for slice reads).
     fn table(
         &self,
         record: &Value,
@@ -587,8 +577,7 @@ impl Reader {
         span: &Span,
         keep: bool,
     ) -> Result<Arc<Table>> {
-        // By the array's place among the arrays, as `at` is not one place: a file of no rows has
-        // every array at 0.
+        // Key by record index rather than `at`, since zero-row files place every array at offset 0.
         let place = self.places.get(&(record as *const Value as usize)).copied();
         let known = place.and_then(|place| lock(&self.tables).get(&place).cloned());
         if let Some(known) = known {
@@ -609,8 +598,7 @@ impl Reader {
         Ok(table)
     }
 
-    /// One array of `kind`, its chunk table read and checked against its record, to read a chunk
-    /// at a time on any thread.
+    /// Opens an `ArrayChunks` handle for streaming individual verified chunks of one array.
     pub(crate) fn array_chunks(
         &self,
         record: &Value,
@@ -627,10 +615,8 @@ impl Reader {
         })
     }
 
-    /// Every chunk of every one of `arrays` (only those `wanted`, when given, each array's counts
-    /// then from the first of them), decoded in one pool of threads a few ahead of `each`, which is
-    /// handed them in order, each checked (its SHA-256 unless `trusting`); each array's table read
-    /// with its first chunk, and kept for the next read when only some chunks are wanted.
+    /// Decodes the requested chunks (`wanted`, or all chunks if `None`) across `arrays` in parallel
+    /// and delivers them to `each` in deterministic `(array, chunk)` order.
     pub(crate) fn each_chunks(
         &self,
         arrays: &[Whole],
@@ -644,7 +630,7 @@ impl Reader {
             .iter()
             .map(|(record, _, label, _)| self.placed(record, label))
             .collect::<Result<Vec<_>>>()?;
-        // With no chunk to read a table with (a file of no rows, or no rows wanted), each is checked all the same.
+        // Validate chunk tables even when 0 chunks are decoded (zero-row file or empty slice).
         if chunks == 0 {
             for ((record, kind, label, _), span) in arrays.iter().zip(&placed) {
                 self.unless_changed(self.table(record, kind, label, span, keep))?;
@@ -688,7 +674,7 @@ impl Reader {
             crate::parallel::cores(),
             work,
             |(a, k, values, bytes)| {
-                // Every chunk wanted of the array is read: none needs its table again.
+                // Release the per-call table reference once the last chunk of array `a` is delivered.
                 if k + 1 == wanted.end {
                     *lock(&tables[a]) = None;
                 }
@@ -697,22 +683,22 @@ impl Reader {
         )
     }
 
-    /// Stored columns by name (`sample` and `entry` too), every chunk of every one decoded in one pool of threads; `None` for a name it stores no column of.
+    /// Reads stored columns by name (including `sample` and `entry`) in parallel; returns `None` for missing names.
     pub fn stored_columns(&self, names: &[String]) -> Result<Vec<Option<Held>>> {
         self.together(names, None)
     }
 
-    /// Row columns by name (`sample` and `entry` too), stored or derived, read together; `None` for a name there is no column of.
+    /// Reads stored or derived columns by name (including `sample` and `entry`); returns `None` for missing names.
     pub fn columns(&self, names: &[String]) -> Result<Vec<Option<Held>>> {
         self.read(names, None)
     }
 
-    /// Rows `from..to` of row columns by name, as `columns` reads them: only the chunks holding them read.
+    /// Reads rows `from..to` of stored or derived columns by name, decoding only intersecting chunks.
     pub fn slices(&self, names: &[String], from: usize, to: usize) -> Result<Vec<Option<Held>>> {
         self.read(names, Some((from, to)))
     }
 
-    /// Row columns by name, whole or their `rows` alone: the stored ones read together, then the derived ones worked out together.
+    /// Reads full or sliced columns: fetches stored columns together, then evaluates any derived columns.
     fn read(&self, names: &[String], rows: Option<(usize, usize)>) -> Result<Vec<Option<Held>>> {
         let mut held = self.together(names, rows)?;
         if held.iter().all(Option::is_some) {
@@ -737,7 +723,7 @@ impl Reader {
             .enumerate()
             .filter(|(_, (_, held))| held.is_none())
         {
-            // A name asked for twice is copied for all but its last.
+            // Clone duplicate requests, moving out on the final occurrence.
             *held = if names[at + 1..].contains(name) {
                 worked.get(name).cloned()
             } else {
@@ -747,8 +733,7 @@ impl Reader {
         Ok(held)
     }
 
-    /// Stored columns by name (`sample` and `entry` too), whole or their `rows` alone, the chunks
-    /// holding them decoded in one pool of threads; `None` for a name it stores no column of.
+    /// Decodes requested stored columns (full or sliced to `rows`) in one parallel chunk pass.
     pub(super) fn together(
         &self,
         names: &[String],
@@ -763,7 +748,7 @@ impl Reader {
             self.within(&names.join(", "), from, to)?;
         }
         let chunks = self.chunks()?;
-        // The chunks read, and the rows they hold: all of them, or those holding the rows asked for.
+        // Select all chunks or only those overlapping `from..to`.
         let (wanted, first) = match rows {
             Some((from, to)) => Self::wanted(&chunks, from, to),
             None => (0..chunks.len(), 0),
@@ -775,9 +760,8 @@ impl Reader {
             Self::rows_of(read),
             read.iter().map(|c| c.2 - c.1 + 1).collect::<Vec<_>>(),
         );
-        // The flat columns' arrays and the list columns' offsets first, then the list columns'
-        // content. `owner` is each column asked for and its array among `arrays`: list columns that
-        // share one offsets array (docs/FORMAT.md §7) read it once.
+        // Pass 1: decode flat columns and jagged offsets (deduplicating shared offsets arrays, §7).
+        // Pass 2: decode jagged contents using the element counts derived from pass 1.
         let (mut arrays, mut owner): (Vec<Whole>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
         let mut stitched: Vec<Option<Stitched>> = Vec::new();
         for (index, stored) in stored.iter().enumerate() {
@@ -851,17 +835,24 @@ impl Reader {
             }
             Ok(())
         })?;
-        // Rows that end within a chunk are cut from the chunks read: whole chunks are handed on as read.
+        // Trim partial edge chunks to the exact requested row window; return full-chunk slices as-is.
         if let Some((from, to)) = rows.filter(|rows| *rows != (first, end)) {
-            // Offsets shared as read stay one allocation, cut once: each as read, and as cut.
-            let mut cut: Vec<[Arc<Vec<usize>>; 2]> = Vec::new();
+            // Preserve `Arc` sharing of jagged offsets across columns when slicing.
+            struct SlicedOffsets {
+                original: Arc<Vec<usize>>,
+                sliced: Arc<Vec<usize>>,
+            }
+            let mut cut: Vec<SlicedOffsets> = Vec::new();
             for column in held.iter_mut().flatten() {
-                let read = column.offsets.clone();
+                let original = column.offsets.clone();
                 *column = column.rows(from - first, to - first)?;
-                if let (Some(read), Some(offsets)) = (read, &mut column.offsets) {
-                    match cut.iter().find(|[known, _]| Arc::ptr_eq(known, &read)) {
-                        Some([_, shared]) => *offsets = shared.clone(),
-                        None => cut.push([read, offsets.clone()]),
+                if let (Some(original), Some(offsets)) = (original, &mut column.offsets) {
+                    match cut.iter().find(|c| Arc::ptr_eq(&c.original, &original)) {
+                        Some(shared) => *offsets = shared.sliced.clone(),
+                        None => cut.push(SlicedOffsets {
+                            original,
+                            sliced: offsets.clone(),
+                        }),
                     }
                 }
             }
@@ -869,8 +860,7 @@ impl Reader {
         Ok(held)
     }
 
-    /// The record of column `name` where the file stores it, and its place in the header;
-    /// `sample` and `entry` are arrays of every file (docs/FORMAT.md §3).
+    /// Looks up a stored column record (including `sample` and `entry`) and its header label.
     fn stored(&self, name: &str) -> Option<(&Value, String)> {
         match name {
             "sample" | "entry" => Some((&self.data()[name], format!("data.{name}"))),
@@ -878,12 +868,12 @@ impl Reader {
         }
     }
 
-    /// Each chunk's rows.
+    /// Returns the row count of each chunk in `rows`.
     pub(super) fn rows_of(rows: &[Rows]) -> Vec<usize> {
         rows.iter().map(|chunk| chunk.2 - chunk.1).collect()
     }
 
-    /// The chunks holding rows `from..to`, and the first row of the first of them; for no rows, no chunk, and `from`.
+    /// Returns the chunk index range covering rows `from..to` and the starting row of the first chunk.
     fn wanted(rows: &[Rows], from: usize, to: usize) -> (std::ops::Range<usize>, usize) {
         let start = rows.partition_point(|c| c.2 <= from);
         if from >= to {
@@ -895,7 +885,7 @@ impl Reader {
         )
     }
 
-    /// Each chunk's first and end row, in order (docs/FORMAT.md §7).
+    /// Returns `(start_row, end_row)` for each chunk in file order (docs/FORMAT.md §7).
     pub fn chunk_spans(&self) -> Result<Vec<(usize, usize)>> {
         Ok(self
             .chunks()?
@@ -904,28 +894,27 @@ impl Reader {
             .collect())
     }
 
-    /// Rows `from..to`'s indices into `data.samples`.
+    /// Reads sample indices (`i32`) for rows `from..to`.
     pub fn sample_slice(&self, from: usize, to: usize) -> Result<Vec<i32>> {
         self.numbers("sample", Some((from, to)), i32::from_le_bytes)
     }
 
-    /// Rows `from..to`'s entry numbers in their source trees.
+    /// Reads source tree entry numbers (`i64`) for rows `from..to`.
     pub fn entry_slice(&self, from: usize, to: usize) -> Result<Vec<i64>> {
         self.numbers("entry", Some((from, to)), i64::from_le_bytes)
     }
 
-    /// Each row's index into `data.samples`.
+    /// Reads sample indices (`i32`) for all rows.
     pub fn sample(&self) -> Result<Vec<i32>> {
         self.numbers("sample", None, i32::from_le_bytes)
     }
 
-    /// Each row's entry number in its source tree.
+    /// Reads source tree entry numbers (`i64`) for all rows.
     pub fn entry(&self) -> Result<Vec<i64>> {
         self.numbers("entry", None, i64::from_le_bytes)
     }
 
-    /// The values of `sample` or `entry`, all of them or those of `rows`, each of `W` bytes that
-    /// `value` reads.
+    /// Reads a fixed-width integer system array (`sample` or `entry`), full or sliced.
     fn numbers<T, const W: usize>(
         &self,
         name: &str,
@@ -937,18 +926,18 @@ impl Reader {
         Ok(bytes.as_chunks().0.iter().map(|v| value(*v)).collect())
     }
 
-    /// Read one row column, stored or derived (worked out and checked), or `sample` or `entry`; `None` when there is none.
+    /// Reads one stored or derived column (or `sample`/`entry`); returns `None` if absent.
     pub fn column(&self, name: &str) -> Result<Option<Held>> {
         Ok(self.columns(&[name.to_owned()])?.pop().flatten())
     }
 
-    /// Rows `from..to` of a row column, as `column` reads it: only the chunks holding them read and checked.
+    /// Reads rows `from..to` of one stored or derived column (or `sample`/`entry`); returns `None` if absent.
     pub fn slice(&self, name: &str, from: usize, to: usize) -> Result<Option<Held>> {
         Ok(self.slices(&[name.to_owned()], from, to)?.pop().flatten())
     }
 }
 
-/// The refusal of rows `from..to` of `what` that do not lie in a file of `rows` rows.
+/// Formats an out-of-bounds row slice error for `what` against a file with `rows` rows.
 fn outside(
     what: &str,
     from: impl std::fmt::Display,

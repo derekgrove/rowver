@@ -1,6 +1,5 @@
-//! The pressing core (docs/SPEC.md §2.5, §7): it takes only a Plan, reads the entries the Plan
-//! names with a few workers, and writes the file. It checks nothing the validators or the
-//! agreement check checked: it fails only on the data streaming in.
+//! Pressing execution engine (docs/SPEC.md §2.5, §7): executes a validated `Plan` across worker
+//! threads, spools extracted columns, checkpoints progress, and writes the final `.rvr` file.
 
 use crate::holes::{passing, Failed, Fault};
 use crate::journal::Staged;
@@ -21,11 +20,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Press what `plan` says: the number of holes the file written has.
+/// Executes `plan`, writing the target `.rvr` file and returning the number of recorded holes.
 pub fn press(plan: Plan) -> Result<usize, String> {
     let started = std::time::Instant::now();
     let staged = Staged::lock(&plan.target)?;
-    // A press is carried on unless it is a reproduction, or its build names no one build.
+    // Resume from an interrupted press journal unless disabled (e.g. reproduce or unknown build commit).
     let mut picked = crate::journal::pick_up(&staged, &plan.identity, plan.carries);
     let resumed = picked
         .as_mut()
@@ -41,7 +40,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
     let (storage, offline) = connect(&files, &watch);
     let (spool, journal) = crate::journal::stage(&plan.target, &staged, &plan.identity, picked)?;
     announce(&plan);
-    // The bars: each sample's entries chosen of what this press reads, and what it picked up.
+    // Compute initial per-sample progress bar totals and resumed counts.
     let samples = plan.lock.samples.len();
     let (mut chosen, mut already, mut holed) = (vec![0; samples], vec![0; samples], 0);
     for (at, input) in plan.reads().iter().enumerate() {
@@ -85,7 +84,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
             .ok()
             .and_then(|n| n.parse().ok()),
     };
-    // What was read made durable, and the folder kept when that holds any file.
+    // Checkpoint completed inputs to disk and retain the staging directory if any progress was saved.
     let save = || {
         let saved = plan.carries.then(|| journal.checkpoint(&spool));
         staged.keep.set(!matches!(saved, None | Some(Ok(0))));
@@ -96,19 +95,16 @@ pub fn press(plan: Plan) -> Result<usize, String> {
     drop(display);
     let read = match result {
         Ok(read) => read,
-        // A file that will not be read as it is, building on an earlier file (whose remedy is
-        // another press), is pressed again from the start; anything else keeps what was read.
+        // Non-transient file errors during incremental reuse require a full re-press rather than resuming.
         Err(failed) if failed.fault.kind().is_some_and(|k| !passing(k)) => return Err(failed.why),
         Err(failed) => return Err(ended(failed, &plan.target, &save(), plan.reads().len())),
     };
-    // What the last files gave is made durable before the file is written, when that is worth a
-    // sync: a press of a few seconds is read again soon enough.
+    // Sync final journal entries before writing when the run was long enough (or resumed) to be worth keeping.
     let worth = picked_up || started.elapsed() >= crate::journal::EVERY;
     if plan.carries && worth {
         let _ = journal.checkpoint(&spool);
     }
-    // Every file is read: a failure from here on (the disk, the key, the spool) keeps what was
-    // read; a sum too large for its kind does not, for its [totals] must change.
+    // Preserve spooled work if final output writing fails (e.g. disk full or signing error).
     let stuck = |why: String| {
         format!(
             "{} Mend it, then {}.",
@@ -119,7 +115,7 @@ pub fn press(plan: Plan) -> Result<usize, String> {
     if let Base::Holes(fill) = &plan.from {
         let chosen: u64 = plan.reads().iter().map(chosen_of).sum();
         let missing: u64 = read.iter().map(|t| t.missing).sum();
-        // A fill that read none of its holes again, each failing as before, leaves the file.
+        // Leave the existing file untouched if `--fill` recovered no holes and every hole failed the same way.
         if missing == chosen && crate::fill::same_kinds(fill, &plan.lock, plan.reads(), &read) {
             println!(
                 "None of the {} could be read: {} is as it was.",
@@ -176,7 +172,7 @@ fn write_stats(stats: &IoStats) -> Result<(), String> {
     })
 }
 
-/// What a press of every column reads: `S samples, F files, E entries`.
+/// Formats the summary of a full press (`S samples, F files, E entries`).
 pub(crate) fn pressed(plan: &Plan) -> String {
     let read: u64 = plan.lock.samples.iter().map(|s| s.events_read).sum();
     format!(
@@ -187,7 +183,7 @@ pub(crate) fn pressed(plan: &Plan) -> String {
     )
 }
 
-/// What the press says it presses, before it reads.
+/// Prints the startup summary line describing what this press will read or reuse.
 fn announce(plan: &Plan) {
     let (target, reads, samples) = (plan.target.display(), plan.reads(), plan.lock.samples.len());
     let at_a_time = plan.workers.min(reads.len()).max(1);
@@ -222,7 +218,7 @@ fn announce(plan: &Plan) {
     }
 }
 
-/// The samples a press of other samples than the file's reads: "sample c", "samples c, d".
+/// Formats a list of added sample names (`"sample c"` or `"samples c, d"`).
 pub(crate) fn named(added: &[String]) -> String {
     let what = match added.len() {
         1 => "sample",
@@ -231,13 +227,12 @@ pub(crate) fn named(added: &[String]) -> String {
     format!("{what} {}", added.join(", "))
 }
 
-/// How many holes a fill reads of `reads`.
+/// Counts the total number of hole ranges scheduled across `reads`.
 fn holes_of(reads: &[Input]) -> usize {
     reads.iter().flat_map(|i| i.ranges.iter().flatten()).count()
 }
 
-/// The holes this press found in `input`: building on an earlier file, its holes are carried, not
-/// found again.
+/// Returns holes newly discovered while reading `input` (empty when carrying rows from an earlier file).
 fn found<'a>(input: &Input, taken: &'a Taken) -> &'a [Value] {
     match input.kept {
         Some(_) => &[],
@@ -245,8 +240,7 @@ fn found<'a>(input: &Input, taken: &'a Taken) -> &'a [Value] {
     }
 }
 
-/// Building on columns with none to read, what each file gives: the earlier file's rows of it and
-/// its record, its entries put in the spool.
+/// Builds `Taken` records and spools entry numbers when reusing all columns without reading ROOT inputs.
 fn copied(plan: &Plan, spool: &Spool) -> Result<Vec<Taken>, String> {
     let mut taken = Vec::new();
     for input in &plan.work {
@@ -268,8 +262,7 @@ fn copied(plan: &Plan, spool: &Spool) -> Result<Vec<Taken>, String> {
     Ok(taken)
 }
 
-/// Read every file the Plan reads with a few workers, but those an earlier press of this one
-/// finished (`picked`, by place), noting each in the journal; what each gave, in the lock's order.
+/// Reads all unresumed inputs in `plan.reads()` using up to `plan.workers` threads, returning results in order.
 fn take_all(
     shared: &Shared,
     plan: &Plan,
@@ -331,7 +324,7 @@ fn take_all(
                 })
             })
             .collect();
-        // Joined by hand: a scope left with a panicked thread would panic in turn.
+        // Join worker threads explicitly so a panic yields `Fault::Bug` instead of unwinding the scope.
         let crashed = readers
             .into_iter()
             .fold(false, |crashed, reader| reader.join().is_err() || crashed);
@@ -346,7 +339,7 @@ fn take_all(
     }
     let done = done.into_inner().unwrap_or_else(|e| e.into_inner());
     let errors = || done.iter().flatten().filter_map(|t| t.as_ref().err());
-    // A value the recipe cannot take comes first; then the network gone, which is no file's fault.
+    // Prioritize data/recipe errors first, then global network loss, then any other non-cancellation error.
     if let Some(data) = errors().find(|e| e.fault == Fault::Data) {
         return Err(data.clone());
     }
@@ -364,7 +357,7 @@ fn take_all(
         .ok_or_else(|| Failed::new(Fault::Bug, "a file was left unread"))?
 }
 
-/// A file read: told to the bars, noted in the journal unless a hole of it may pass, and printed.
+/// Updates progress bars, logs a completed file (and any holes), and records it in the journal if permanent.
 fn finished_one(
     shared: &Shared,
     input: &Input,
@@ -374,11 +367,11 @@ fn finished_one(
     files: usize,
     finished: &AtomicUsize,
 ) {
-    // What its runs did not tell the bars: a hole, a file not read.
+    // Advance progress bar for entries skipped due to holes or unread ranges.
     let rest = (taken.entries + taken.missing).saturating_sub(progressed);
     shared.counts.ran(input.sample, rest, 0);
     let holes = found(input, taken);
-    // A file holed for a passing reason is read again by a press that carries on.
+    // Do not journal files with transient holes so resuming retries them.
     let passes = |hole: &Value| passing(hole["kind"].as_str().unwrap_or(""));
     if shared.carries && !holes.iter().any(passes) {
         let orders: Vec<usize> = match &input.ranges {
@@ -420,7 +413,7 @@ fn finished_one(
     }
 }
 
-/// What pressing again does after a press stopped: carry on from the files `saved` of `files`.
+/// Formats resume instructions after an interrupted press based on how many files were checkpointed.
 pub(crate) fn again(saved: &Option<Result<usize, String>>, files: usize) -> String {
     match saved {
         None | Some(Ok(0)) => "press again".into(),
@@ -429,7 +422,7 @@ pub(crate) fn again(saved: &Option<Result<usize, String>>, files: usize) -> Stri
     }
 }
 
-/// What a press that stopped part way says: why, and what pressing again does.
+/// Formats the final failure message explaining why pressing stopped and how to resume or fix it.
 fn ended(
     failed: Failed,
     target: &Path,
@@ -439,7 +432,7 @@ fn ended(
     let why = sentence(&failed.why);
     let then = match failed.fault {
         Fault::Save => format!("{why} It is not a file's fault, so no file was made a hole of it: fix it, then {}.", again(saved, files)),
-        // Pressing again would meet it again: it is reported, not pressed past.
+        // Internal bugs are reported directly rather than bypassed as holes.
         Fault::Bug => format!("{why} This is a bug in rvr: please report it, with this message and the command you ran. What was read is kept."),
         Fault::Data => match saved {
             Some(Ok(done)) if *done > 0 => format!("{why} The recipe cannot take what this file holds: a press of the same study carries on from the {done} of {} done, and stops here again; mend the recipe (or the file), and the press starts over.", some(files, "file", "files")),

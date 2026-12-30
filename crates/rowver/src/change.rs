@@ -1,6 +1,6 @@
-//! Changes made in a file itself under its lock, journaled beside it or written anew (docs/SPEC.md §8.12).
-// Columns added after its arrays, or a new header: a change cut short is put back from the journal,
-// and a file that cannot be changed in place is written anew and moved over it.
+//! Atomic file updates under exclusive locks, with rollback journals or staged replacement (docs/SPEC.md §8.12).
+// Appends new columns or rewrites the header in place with a rollback journal, or stages a full
+// replacement file when the target cannot be locked or written in place.
 
 use crate::write::{read_at, write_at, Source};
 use crate::{invalid, Error, Result};
@@ -12,18 +12,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// The first 8 bytes of a journal.
+/// Magic header for rowver rollback journal files.
 const MAGIC: &[u8; 8] = b"\x89RVJ\r\n\x1a\n";
 
-/// How many bytes before a file's tail, at most, its journal names it by.
+/// Maximum number of pre-tail bytes hashed into a journal to identify its target file.
 const NAMED: u64 = 65_536;
 
-/// What a file too long to address is told.
+/// Error message when a file exceeds `usize::MAX` bytes on a 32-bit platform.
 pub(crate) const LONG: &str =
     "the file is longer than this computer can address: read it on a 64-bit computer";
 
-/// Why a file that may not be written, refused with `kind` when opened to be written, is not
-/// changed in place.
+/// Returns a short reason why `kind` prevents opening a file for writing, if applicable.
 fn unwritable(kind: ErrorKind) -> Option<&'static str> {
     match kind {
         ErrorKind::PermissionDenied => Some("you may not write it"),
@@ -32,7 +31,7 @@ fn unwritable(kind: ErrorKind) -> Option<&'static str> {
     }
 }
 
-/// Why the file at `path` met `kind` when opened to be written, and what lets it be written.
+/// Formats a user-facing description and fix hint for an unwritable file error.
 pub fn unwritable_said(kind: ErrorKind, path: &Path) -> (&'static str, String) {
     match kind {
         ErrorKind::ReadOnlyFilesystem => (
@@ -43,12 +42,12 @@ pub fn unwritable_said(kind: ErrorKind, path: &Path) -> (&'static str, String) {
     }
 }
 
-/// The journal of a change to the file at `path`: its name with `-journal` added.
+/// Returns the rollback journal path for `path` (`<path>-journal`).
 pub fn journal(path: &Path) -> PathBuf {
     crate::write::beside(path, "-journal")
 }
 
-/// The file `path` names: a symbolic link resolved, so that the file it names is the one changed.
+/// Resolves symlinks so updates lock and modify the underlying target file.
 pub fn resolved(path: &Path) -> PathBuf {
     match std::fs::symlink_metadata(path) {
         Ok(held) if held.file_type().is_symlink() => {
@@ -58,31 +57,31 @@ pub fn resolved(path: &Path) -> PathBuf {
     }
 }
 
-/// What became of a change to a file that was cut short (docs/SPEC.md §8.12).
+/// Outcome of recovering from an interrupted update journal (docs/SPEC.md §8.12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Restored {
-    /// There was none.
+    /// No journal file existed.
     Nothing,
-    /// Its journal checked out, and the file was put back as it was.
+    /// Valid journal found and the file was rolled back under an exclusive lock.
     PutBack,
-    /// As `PutBack`, without the file's lock: its filesystem gives none.
+    /// Valid journal found and the file was rolled back without a filesystem lock.
     PutBackWithoutLock,
-    /// Its journal did not check out: it was cut short before the file was touched, and was let go.
+    /// Incomplete or corrupt journal discarded because the update never modified the file.
     LetGo,
-    /// The change had finished, all but letting its journal go: the journal was let go, the file untouched.
+    /// The update had already completed; only the leftover journal was removed.
     Finished,
-    /// The file was not there: its journal, of no file, was let go.
+    /// The target file no longer existed, so its orphaned journal was removed.
     NoFile,
 }
 
-/// Put back the file at `path` as it was before a change to it cut short: what became of it.
+/// Reverts an interrupted in-place update on `path` if a rollback journal is present.
 pub fn restore(path: impl AsRef<Path>) -> Result<Restored> {
     let path = &resolved(path.as_ref());
     if !journal(path).exists() {
         return Ok(Restored::Nothing);
     }
     match std::fs::metadata(path) {
-        // Left by a change to a file since removed: a file made there later is not the one it is of.
+        // Orphaned journal whose target file was deleted; remove it before another file takes the name.
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let_go_journal(path).map(|()| Restored::NoFile)
         }
@@ -90,8 +89,7 @@ pub fn restore(path: impl AsRef<Path>) -> Result<Restored> {
     }
 }
 
-/// The file at `path` opened to be read and written; in a debug build, refused as on a read-only
-/// disk when `RVR_READ_ONLY_DISK` names it, so that a test meets one.
+/// Opens `path` for reading and writing; in debug builds, `RVR_READ_ONLY_DISK` simulates `ReadOnlyFilesystem`.
 fn opened_to_write(path: &Path) -> std::io::Result<File> {
     #[cfg(debug_assertions)]
     if let Some(named) = std::env::var_os("RVR_READ_ONLY_DISK") {
@@ -104,8 +102,7 @@ fn opened_to_write(path: &Path) -> std::io::Result<File> {
     File::options().read(true).write(true).open(path)
 }
 
-/// Remove the journal of the file at `path`, a file no longer there: one another command let go
-/// first is gone all the same.
+/// Removes an orphaned journal file, ignoring `NotFound` if another process removed it first.
 fn let_go_journal(path: &Path) -> Result<()> {
     match std::fs::remove_file(journal(path)) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(crate::about(&journal(path), e.into())),
@@ -116,12 +113,12 @@ fn let_go_journal(path: &Path) -> Result<()> {
     }
 }
 
-/// `restore`, its answer let go: what a writer does first with a file it reads.
+/// Runs `restore` and discards the `Restored` status.
 pub(crate) fn restored(path: &Path) -> Result<()> {
     restore(path).map(drop)
 }
 
-/// Why a change of the file at `path` may not be written, and why it would be written anew: one open and a moment's lock.
+/// Probes whether `path` can be written and locked in place, returning any write error and fallback reason.
 pub fn probe(path: impl AsRef<Path>) -> (Option<ErrorKind>, Option<String>) {
     let path = path.as_ref();
     if unheld_at(path).is_err() {
@@ -136,7 +133,7 @@ pub fn probe(path: impl AsRef<Path>) -> (Option<ErrorKind>, Option<String>) {
         }
         Ok(file) => file,
     };
-    // A file this program holds locked is not asked about.
+    // Skip probing files already locked by this process.
     let Ok(file) = unheld(file, path) else {
         return (None, None);
     };
@@ -152,33 +149,31 @@ pub fn probe(path: impl AsRef<Path>) -> (Option<ErrorKind>, Option<String>) {
     }
 }
 
-/// A file locked by its one writer, which no other changes while it is held (docs/SPEC.md §8.12).
-// Read and written through this one descriptor, shared, and no other opened while it is held:
-// where flock is POSIX locks (Linux NFS), closing any descriptor of a file lets the lock go.
+/// Exclusive writer handle for an `.rvr` file (docs/SPEC.md §8.12).
+// All reads and writes share this single file descriptor so closing another descriptor of the
+// same file cannot drop POSIX locks on filesystems like Linux NFS.
 #[derive(Debug)]
 pub struct Locked {
     path: PathBuf,
     file: Handle,
-    /// Why the filesystem gave no lock, when it gave none: a change is then written anew.
+    /// Reason the filesystem could not lock the file; triggers staged full-file replacement.
     lockless: Option<String>,
-    /// What opening it to be written met, when it may not be: a change of it is then written anew.
+    /// Error kind from opening for write when the file is read-only; triggers staged replacement.
     unwritable: Option<ErrorKind>,
     restored: Restored,
-    /// Whether a change wrote it anew and moved that over it since it was locked: then this is
-    /// the lock of a file no longer there.
+    /// Set once a staged replacement has renamed a new file over `path`, invalidating this handle.
     moved: AtomicBool,
-    /// How many changes it has been through since it was locked, finished or put back.
+    /// Number of completed or reverted `Change` operations performed under this lock.
     changes: std::sync::atomic::AtomicU64,
-    /// What it is held by among the files this program holds locked (0: not among them).
+    /// Process-local lock registry token (`0` for unregistered test handles).
     token: u64,
 }
 
-/// A locked file's tail as `Locked::inspect` read it: its length, where the tail starts, the
-/// tail, and the lock's token and changes then, so that a change begins from it while it holds.
+/// Cached tail snapshot from `Locked::inspect`: `(file_size, tail_start, tail_bytes, (token, changes))`.
 pub(crate) type Seen = (u64, u64, Vec<u8>, (u64, u64));
 
 impl Locked {
-    /// Lock the file `path` names, refused while another writer holds it, a change cut short put back.
+    /// Acquires an exclusive writer lock on `path` and recovers any interrupted journal.
     pub fn take(path: impl AsRef<Path>) -> Result<Self> {
         let path = resolved(path.as_ref());
         Self::taken(
@@ -194,7 +189,7 @@ impl Locked {
         )
     }
 
-    /// `take` of the file at `path`, opened by `open` (to be written, or only read), locked by `lock`.
+    /// Allocates a registry token and attempts to open, lock, and recover `path`.
     fn taken(
         path: &Path,
         open: impl Fn(bool) -> std::io::Result<File>,
@@ -209,19 +204,18 @@ impl Locked {
         taken
     }
 
-    /// `taken`, the file claimed for the lock `token` among those this program holds.
+    /// Opens and locks `path` under `token`, retrying briefly on transient contention or replacement.
     fn tried(
         path: &Path,
         token: u64,
         open: impl Fn(bool) -> std::io::Result<File>,
         lock: impl Fn(&File) -> std::result::Result<(), std::fs::TryLockError>,
     ) -> Result<Self> {
-        // A lock held for a moment (rvr status asking), or a file replaced as it was opened (a new
-        // one moved over it), is asked again; the last try says why it gave up.
+        // Retry briefly if another command holds a short lock or concurrently renames a new file over `path`.
         let mut busy = false;
         for _ in 0..5 {
-            // Claimed before it is opened, and again as it is opened: where flock is POSIX locks
-            // (Linux NFS), the system gives one file's lock to every thread of a process that asks.
+            // Claim in the process-local registry before and after open because POSIX locks
+            // (e.g. Linux NFS) are per-process rather than per-thread.
             if let Ok(there) = std::fs::metadata(path) {
                 claim(token, ids(&there), path)?;
             }
@@ -241,8 +235,8 @@ impl Locked {
                     std::thread::sleep(std::time::Duration::from_millis(20));
                     continue;
                 }
-                // Where an exclusive lock is a write lock (Linux NFS), a file only read is refused
-                // one: it is changed anew, without a lock, for it may not be written.
+                // On Linux NFS, an exclusive lock fails on a read-only descriptor; since the file
+                // is already unwritable, updates will stage a replacement regardless.
                 Err(std::fs::TryLockError::Error(_)) if unwritable.is_some() => None,
                 Err(std::fs::TryLockError::Error(e)) => Some(crate::described(&e)),
             };
@@ -262,13 +256,20 @@ impl Locked {
                 return Ok(locked);
             }
         }
-        Err(invalid(match busy {
-            true => format!("{} is locked by another process: wait for it to finish, then try again", path.display()),
-            false => format!("{} was replaced concurrently on open, indicating another active writer: wait for it to finish, then try again", path.display()),
+        Err(invalid(if busy {
+            format!(
+                "{} is locked by another process: wait for it to finish, then try again",
+                path.display()
+            )
+        } else {
+            format!(
+                "{} was replaced concurrently on open, indicating another active writer: wait for it to finish, then try again",
+                path.display()
+            )
         }))
     }
 
-    /// Why a change of the file is written anew and moved over it, when it cannot be made in place.
+    /// Returns the reason updates must stage a replacement file instead of editing in place, if any.
     pub fn anew(&self) -> Option<String> {
         match (&self.lockless, self.unwritable) {
             (Some(why), _) => Some(format!("its filesystem gives no lock: {why}")),
@@ -276,8 +277,7 @@ impl Locked {
         }
     }
 
-    /// Put the file back from the journal beside it, when there is one: under its lock, or, on a
-    /// filesystem that gives none, without it. Refused for a file it may not write.
+    /// Applies any existing rollback journal for this locked file, failing if the file is unwritable.
     fn put_back(&self) -> Result<Restored> {
         let shown = self.path.display();
         let can = || {
@@ -294,12 +294,12 @@ impl Locked {
         })
     }
 
-    /// What opening the file to be written met, when it may not be written (`ReadOnlyFilesystem` on a read-only disk).
+    /// Returns the I/O error kind if the file could only be opened read-only.
     pub fn unwritable(&self) -> Option<ErrorKind> {
         self.unwritable
     }
 
-    /// The file read through the descriptor that holds its lock, as `Reader::inspect` reads one.
+    /// Opens a `Reader` sharing this lock's descriptor and returns its header validation result.
     pub fn inspect(&self) -> Result<(crate::rvr::Reader, Result<()>)> {
         let (size, start, tail) = self.tail()?;
         let (mut reader, checked) = crate::rvr::Reader::locked(
@@ -317,13 +317,13 @@ impl Locked {
         Ok((reader, checked))
     }
 
-    /// `inspect`, refused when the header fails its checks, as `Reader::open` refuses it.
+    /// Opens a validated `Reader` sharing this lock's descriptor.
     pub fn reader(&self) -> Result<crate::rvr::Reader> {
         let (reader, checked) = self.inspect()?;
         checked.map(|()| reader)
     }
 
-    /// The file's header text, unchecked, read through the descriptor that holds the lock.
+    /// Reads the raw, unchecked JSON header bytes through the locked descriptor.
     pub fn header_text(&self) -> Result<Vec<u8>> {
         self.tail().map(|(_, _, mut tail)| {
             tail.truncate(tail.len().saturating_sub(12));
@@ -331,35 +331,34 @@ impl Locked {
         })
     }
 
-    /// The file's first bytes (up to 8), read through the descriptor that holds the lock.
+    /// Reads up to the first 8 bytes of the file through the locked descriptor.
     pub fn head(&self) -> Result<Vec<u8>> {
         let mut head = vec![0; self.file.metadata()?.len().min(8) as usize];
         read_at(&self.file, &mut head, 0)?;
         Ok(head)
     }
 
-    /// Refused when another program moved a file over the one locked since it was locked.
+    /// Checks that `self.path` still refers to the same inode as when the lock was acquired.
     pub fn there(&self) -> Result<()> {
         unreplaced(&self.file, &self.path)
     }
 
-    /// The path of the file locked.
+    /// Returns the resolved path of the locked file.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    /// What became of a change to it that was cut short, as it was locked.
+    /// Returns the journal recovery outcome recorded when this lock was acquired.
     pub fn restored(&self) -> Restored {
         self.restored
     }
 
-    /// Move the file at `staged` over the file locked, unless another program replaced it since.
+    /// Atomically replaces the locked file with `staged`, failing if another process replaced it first.
     pub fn replace(self, staged: &Path) -> Result<()> {
         moved_over(&self.file, staged, &self.path)
     }
 
-    /// The file's length, where its tail (its header, the header's length and the magic) begins,
-    /// and the tail, its frame checked.
+    /// Reads the file length, header start offset, and full footer tail (header + length + magic).
     pub(crate) fn tail(&self) -> Result<(u64, u64, Vec<u8>)> {
         if self.moved.load(Ordering::Relaxed) {
             return Err(invalid(format!(
@@ -378,30 +377,29 @@ impl Locked {
 impl Drop for Locked {
     fn drop(&mut self) {
         let _ = self.file.unlock();
-        // Its descriptor closed, or left to its readers, before another lock of this program can take the file.
+        // Release this handle before unregistering the token so another in-process lock waits for close.
         self.file.close();
         let_go(self.token);
     }
 }
 
-/// A lock this program holds: its token, the file's device and inode, the thread that took it, and
-/// the descriptors of the file its readers let go, closed when it lets go.
+/// Process-local lock record: `(token, (dev, ino), owner_thread, deferred_reader_fds)`.
 type Held = (u64, (u64, u64), std::thread::ThreadId, Vec<File>);
 
-/// The files this program holds locked (see `Locked`).
+/// Returns the process-local registry of currently locked files.
 fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
     static HELD: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
     crate::parallel::lock(&HELD)
 }
 
-/// Take the lock `token` out of the files this program holds, closing the descriptors it kept.
+/// Removes `token` from the lock registry and closes any deferred reader descriptors.
 fn let_go(token: u64) {
     held().retain(|(held, ..)| *held != token);
 }
 
-/// Close `file`, a descriptor its readers let go; one of a file this program holds locked is kept by
-/// that lock until it lets go, for where flock is POSIX locks (Linux NFS) closing it lets the lock go.
-// Closed under the registry's lock: a lock of the file taken later is claimed after it is closed.
+/// Closes a released file descriptor, deferring closure if this process currently holds a lock
+/// on the same inode (preventing POSIX lock release on Linux NFS).
+// Executed under the registry mutex so any subsequent lock claim sees the closed state.
 pub(crate) fn closed(file: File) {
     let Ok(id) = identity(&file) else {
         return;
@@ -413,17 +411,17 @@ pub(crate) fn closed(file: File) {
     }
 }
 
-/// A descriptor of a file, shared by the readers of it, closed as `closed` closes it once the last lets it go.
+/// Shared file handle that routes final descriptor closure through `closed`.
 #[derive(Debug)]
 pub(crate) struct Handle(Option<Arc<File>>);
 
 impl Handle {
-    /// `file`, to be shared.
+    /// Wraps `file` in a shared `Handle`.
     pub(crate) fn new(file: File) -> Self {
         Self(Some(Arc::new(file)))
     }
 
-    /// Let this share of the descriptor go, closing it when it was the last.
+    /// Drops this handle's reference, deferring descriptor close via `closed` if it was the last.
     fn close(&mut self) {
         if let Some(file) = self.0.take().and_then(Arc::into_inner) {
             closed(file);
@@ -452,8 +450,8 @@ impl Drop for Handle {
     }
 }
 
-/// Claim the file `id` (at `path`) for the lock `token` (0: only look), refused while another lock
-/// of this program holds it: by another thread, until it lets go; by this one, a bug (a debug build stops).
+/// Registers `(dev, ino)` under `token` (or checks availability when `token == 0`), rejecting
+/// conflicts with active in-process locks (panicking in debug builds on same-thread re-lock).
 fn claim(token: u64, id: (u64, u64), path: &Path) -> Result<()> {
     if cfg!(not(unix)) {
         return Ok(());
@@ -485,8 +483,7 @@ fn claim(token: u64, id: (u64, u64), path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// `file`, just opened at `path`, claimed for the lock `token` (0: only looked at); one this
-/// program holds locked is refused, its descriptor kept by that lock until it lets go (`closed`).
+/// Claims a newly opened descriptor under `token`, routing it to `closed` if already locked.
 fn claimed(token: u64, file: File, path: &Path) -> Result<File> {
     let id = identity(&file).map_err(|e| crate::about(path, e.into()))?;
     match claim(token, id, path) {
@@ -498,7 +495,7 @@ fn claimed(token: u64, file: File, path: &Path) -> Result<File> {
     }
 }
 
-/// Refuse the file at `path` when this program holds it locked, before a descriptor of it is opened.
+/// Rejects `path` before opening if another lock in this process already holds its inode.
 pub(crate) fn unheld_at(path: &Path) -> Result<()> {
     match std::fs::metadata(path) {
         Ok(there) => claim(0, ids(&there), path),
@@ -506,28 +503,26 @@ pub(crate) fn unheld_at(path: &Path) -> Result<()> {
     }
 }
 
-/// `file`, just opened at `path` to be read, refused when this program holds it locked: one
-/// replaced as it was opened, `unheld_at` having let it by.
+/// Verifies a newly opened reader descriptor is not locked by this process (catches rename races).
 pub(crate) fn unheld(file: File, path: &Path) -> Result<File> {
     claimed(0, file, path)
 }
 
-/// Refuse `path` when it no longer names `file`, the file opened there: another program moved a file over it.
+/// Fails if `path` no longer resolves to the same `(dev, ino)` as `file`.
 fn unreplaced(file: &File, path: &Path) -> Result<()> {
-    match std::fs::metadata(path).ok().map(|m| ids(&m))
-        == Some(identity(file).map_err(|e| crate::about(path, e.into()))?)
-    {
-        true => Ok(()),
-        false => Err(invalid(format!(
+    let same = std::fs::metadata(path).ok().map(|m| ids(&m))
+        == Some(identity(file).map_err(|e| crate::about(path, e.into()))?);
+    if same {
+        Ok(())
+    } else {
+        Err(invalid(format!(
             "{} was replaced by another program while rvr held it: run the command again",
             path.display()
-        ))),
+        )))
     }
 }
 
-/// Move the file at `staged` over `path`, with the permissions of `old`, the file there: refused
-/// when `path` names another file now (one moved over it, where a filesystem gives no lock or by a
-/// program that takes none), which is left as it is.
+/// Moves `staged` over `path` preserving `old`'s permissions, failing if `path` was already replaced.
 fn moved_over(old: &File, staged: &Path, path: &Path) -> Result<()> {
     let failed = |e: std::io::Error| crate::about(path, e.into());
     unreplaced(old, path)?;
@@ -541,7 +536,7 @@ fn moved_over(old: &File, staged: &Path, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The JSON object `text` holds, checked by the header's rules to be the tool key `key` (docs/FORMAT.md §1, §11).
+/// Validates a tool key name and parses its JSON object payload under docs/FORMAT.md §1 and §11.
 pub fn tool_data(key: &str, text: &[u8]) -> Result<Value> {
     crate::rvr::tool_key(key)?;
     let value = crate::json::strict_tool(text, key)?;
@@ -551,15 +546,14 @@ pub fn tool_data(key: &str, text: &[u8]) -> Result<Value> {
     Ok(value)
 }
 
-/// Make `value` (as `tool_data` gives it) the tool key `key` of the file `locked`, the new header checked (docs/SPEC.md §8.11).
+/// Sets tool key `key` to `value` on `locked` and commits the updated header (docs/SPEC.md §8.11).
 pub fn set_tool(locked: &Locked, key: &str, value: Value) -> Result<()> {
     let (change, header) = Change::setting(locked, key, value)?;
     change.finish(&header)
 }
 
-/// Refuse a header every reader would not open, or longer than the format holds, before it is
-/// written over the file at `path`: a fault under `given`, the tool key it was given, said as one to
-/// change, any other as the file's own.
+/// Validates that `header` fits within format limits and passes header checks before writing.
+/// Errors under `given` are attributed to the caller's tool input rather than existing file corruption.
 fn opens(header: &Value, path: &Path, advice: &str, given: Option<&str>) -> Result<()> {
     let text = serde_json::to_vec(header)?;
     crate::write::length(text.len(), advice).map_err(|e| crate::about(path, e))?;
@@ -576,8 +570,7 @@ fn opens(header: &Value, path: &Path, advice: &str, given: Option<&str>) -> Resu
     }
 }
 
-/// The tail `header` is written as (its text, length and magic), refused unless every reader opens
-/// it, with `advice` when it is too long.
+/// Serializes and validates `header`, appending its 4-byte little-endian length and 8-byte magic.
 fn opening(header: &Value, advice: &str) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(header)?;
     let length = crate::write::length(bytes.len(), advice)?;
@@ -588,12 +581,12 @@ fn opening(header: &Value, advice: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Whether the header `text` opens once the tool keys `keys` are taken out, whatever they hold.
+/// Returns whether `text` passes header validation once `keys` are stripped from the raw JSON.
 pub fn opens_without(text: &[u8], keys: &[&str]) -> bool {
     without(text, keys).is_ok_and(|(rest, ..)| crate::rvr::checked_header(&rest).is_ok())
 }
 
-/// Whether the header `text`, which does not open, would with its tool keys taken out: only they keep it from opening (docs/FORMAT.md §11).
+/// Returns whether invalid header `text` becomes valid once all tool keys are stripped (docs/FORMAT.md §11).
 pub fn shut_by_tools(text: &[u8]) -> bool {
     let names: Vec<String> = crate::rvr::tool_texts(text)
         .map(|keys| keys.into_iter().map(|(name, _)| name).collect())
@@ -603,7 +596,7 @@ pub fn shut_by_tools(text: &[u8]) -> bool {
         && opens_without(text, &names.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
-/// Drop the tool keys `keys` of the file `locked` in one change: each key's copies, as bytes.
+/// Drops the named tool `keys` from `locked` in a single atomic change, returning each removed value's raw bytes.
 pub fn drop_tool(locked: &Locked, keys: &[&str]) -> Result<Vec<Vec<Vec<u8>>>> {
     let change = Change::dropping(locked, keys)?;
     let dropped = change
@@ -616,17 +609,14 @@ pub fn drop_tool(locked: &Locked, keys: &[&str]) -> Result<Vec<Vec<Vec<u8>>>> {
     Ok(dropped)
 }
 
-/// Where each tool key's objects lie in a header: every copy of one held more than once.
+/// Byte ranges of removed tool key values (including duplicate occurrences) in the original header.
 type Cuts = Vec<Vec<std::ops::Range<usize>>>;
 
-/// A header's text with tool keys taken out, where their objects lay, and the first one's place.
+/// Result of `without`: `(blanked_header_bytes, removed_value_ranges, first_key_member_index)`.
 type Without = (Vec<u8>, Cuts, usize);
 
-/// The header `text` with every top-level member named one of `keys` blanked out, its newlines kept
-/// so that what is left lies at its lines and columns still; where each key's values lie, and the
-/// first key's place among the members; or the first key it does not hold (none: no object).
-// Its bytes are not parsed: a key holding what no parser reads (a lone surrogate, depth past
-// serde_json's 128) is dropped all the same.
+/// Blanks out every top-level member named in `keys` while preserving line/column positions.
+/// Operates directly on raw bytes so malformed tool payloads (e.g. lone surrogates or deep nesting) can still be dropped.
 fn without<'k>(text: &[u8], keys: &[&'k str]) -> std::result::Result<Without, Option<&'k str>> {
     let members = crate::json::members(text).ok_or(None)?;
     let names: Vec<String> = members
@@ -645,7 +635,7 @@ fn without<'k>(text: &[u8], keys: &[&'k str]) -> std::result::Result<Without, Op
     let place = |key: &&str| names.iter().position(|name| name == key);
     let at = keys.first().and_then(place).unwrap_or_default();
     let mut out = text.to_vec();
-    // Every comma goes, and one comes back after each member kept but the last.
+    // Clear all commas, then restore commas after every retained member except the last.
     let mut commas = Vec::new();
     for (member, name) in members.iter().zip(&names) {
         if let Some(comma) = member.comma {
@@ -668,37 +658,37 @@ fn without<'k>(text: &[u8], keys: &[&'k str]) -> std::result::Result<Without, Op
     Ok((out, cuts, at))
 }
 
-/// A change of a locked file, journaled in place or written anew, undone when dropped unfinished.
-// In place, the journal is written before the first byte changes, and the file put back from it
-// when dropped unfinished; written anew, the new file (`FILE.anew-PID-N`) is moved over it when finished.
+/// Transactional update on a `Locked` file, rolled back automatically if dropped before `finish`.
+// In-place updates write a rollback journal before modifying any byte; fallback updates copy into
+// a sibling `FILE.anew-PID-N` file and rename it into place on `finish`.
 pub struct Change<'a> {
     locked: &'a Locked,
     header: Value,
-    /// The file's length, where its old tail (the header on) began, and that tail.
+    /// Original file length, original tail start offset, and original tail bytes.
     size: u64,
     start: u64,
     tail: Vec<u8>,
-    /// Where the objects of the tool keys it drops lie in the old header (none for another change).
+    /// Byte ranges of dropped tool keys in `tail` (empty for other update types).
     cut: Cuts,
-    /// The end of the arrays, counted from byte 8 (docs/FORMAT.md §7): where new ones go.
+    /// End of array payload relative to byte 8 (docs/FORMAT.md §7); next appended column offset.
     end: u64,
-    /// Whether it is empty: its records name bytes it does not hold.
+    /// True if the file is an emptied (header-only) `.rvr` whose column spans refer to omitted arrays.
     empty: bool,
-    /// The new file it is written anew in, and its path, once begun.
+    /// Staged replacement path and file handle, populated once a fallback rewrite starts.
     staged: Option<(PathBuf, Arc<File>)>,
     prepared: bool,
     finished: bool,
 }
 
 impl<'a> Change<'a> {
-    /// Begin a change of the file `locked`: its header read and checked, nothing written.
+    /// Begins an update on `locked` by reading and strictly parsing its current header.
     pub fn begin(locked: &'a Locked) -> Result<Self> {
         Self::begun(locked, |text| Ok((crate::json::strict(text)?, Vec::new())))
     }
 
-    /// `begin`, the tool keys `keys` taken out unparsed, whatever they hold, and the header left checked to open (docs/SPEC.md §8.11).
+    /// Begins a tool-key removal change, stripping `keys` unparsed and checking the remaining header (docs/SPEC.md §8.11).
     pub fn dropping(locked: &'a Locked, keys: &[&str]) -> Result<Self> {
-        // A key misnamed (a slip of the format's own, or no tool key's name) is dropped too: it too keeps a file from opening.
+        // Allow dropping any non-reserved key name, including invalid names that prevent opening.
         keys.iter().try_for_each(|key| crate::rvr::not_own(key))?;
         if keys.is_empty() {
             return Err(invalid("no tool key was named to drop: name one or more"));
@@ -710,7 +700,7 @@ impl<'a> Change<'a> {
                 "{shown} has no tool key {missing}: rvr tool {} lists its tool keys",
                 crate::shell(&shown.to_string())
             ))),
-            // A header that is not one object is refused as it is.
+            // Report the underlying header parse error when the header is not a JSON object.
             Err(None) => Err(crate::rvr::checked_header(text)
                 .err()
                 .unwrap_or_else(|| invalid(format!("{shown}'s header is not one JSON object")))),
@@ -719,11 +709,11 @@ impl<'a> Change<'a> {
         Ok(change)
     }
 
-    /// `begin` without the tool key `key`, and the header with `value` that key, where it lay, checked to open (docs/SPEC.md §8.11).
+    /// Begins a tool-key update, inserting `value` at `key`'s existing position and validating the result (docs/SPEC.md §8.11).
     pub fn setting(locked: &'a Locked, key: &str, value: Value) -> Result<(Self, Value)> {
-        // The header's checks refuse every name a tool key cannot have but the format's own keys.
+        // Reject format-owned keys; other invalid key names are caught by `opens`.
         crate::rvr::not_own(key)?;
-        // Taken out unparsed, so that a key breaking docs/FORMAT.md §1 is replaced too, and every copy of one held twice.
+        // Strip existing copies unparsed so malformed or duplicate entries for `key` can be replaced.
         let mut place = None;
         let change = Self::begun(locked, |text| match without(text, &[key]) {
             Ok((rest, cuts, at)) => {
@@ -748,7 +738,7 @@ impl<'a> Change<'a> {
         Ok((change, header))
     }
 
-    /// `begin` from what `reader` (of `locked.inspect`) read, or read again if the file changed since.
+    /// Begins a change reusing the tail snapshot from `reader` if `locked` has not changed since.
     pub fn of(locked: &'a Locked, reader: &crate::rvr::Reader) -> Result<Self> {
         match &reader.seen {
             Some((size, start, tail, at))
@@ -767,7 +757,7 @@ impl<'a> Change<'a> {
         }
     }
 
-    /// `begin`, the header read from its text by `read`: its value, and where the objects of the tool keys it drops lie.
+    /// Reads the tail from `locked`, parses the header using `read`, and initializes a `Change`.
     fn begun(
         locked: &'a Locked,
         read: impl FnOnce(&[u8]) -> Result<(Value, Cuts)>,
@@ -779,8 +769,7 @@ impl<'a> Change<'a> {
         Self::from(locked, (size, start, tail), header, cut)
     }
 
-    /// The change of the file `locked` from its tail (its length, where the tail starts, and the
-    /// tail) and the header it holds, parsed; `cut`, the objects of the tool keys it drops.
+    /// Constructs a `Change` from an already-read tail snapshot, parsed header, and dropped key ranges.
     fn from(
         locked: &'a Locked,
         (size, start, tail): (u64, u64, Vec<u8>),
@@ -804,17 +793,17 @@ impl<'a> Change<'a> {
         })
     }
 
-    /// The file's header as it was when the change began, without the tool key it drops or sets.
+    /// Returns the parsed header from when the change began (excluding dropped or replaced tool keys).
     pub fn header(&self) -> &Value {
         &self.header
     }
 
-    /// The header's text as the file held it when the change began.
+    /// Returns the raw JSON header bytes from when the change began.
     pub fn text(&self) -> &[u8] {
         &self.tail[..self.tail.len() - 12]
     }
 
-    /// The bytes of each tool key the change takes out, every copy, as the header held them.
+    /// Returns the raw byte slices of every tool-key value removed by `dropping`.
     pub fn dropped(&self) -> Vec<Vec<&[u8]>> {
         self.cut
             .iter()
@@ -822,7 +811,7 @@ impl<'a> Change<'a> {
             .collect()
     }
 
-    /// The file written: the file itself, or the new one it is written anew in.
+    /// Returns the target file descriptor (the staged replacement if rewriting anew, else the locked file).
     fn file(&self) -> &Arc<File> {
         match &self.staged {
             Some((_, file)) => file,
@@ -830,28 +819,28 @@ impl<'a> Change<'a> {
         }
     }
 
-    /// Pack `columns` of the file's rows on `workers` threads after its arrays: their records.
+    /// Compresses and appends `columns` after the existing arrays using `workers` threads, returning their metadata records.
     pub fn pack(&mut self, columns: Vec<(String, Source)>, workers: usize) -> Result<Vec<Value>> {
         let path = &self.locked.path;
         if self.empty {
             return Err(invalid(format!("{} is empty: columns can only be added to a file that holds its arrays (run `rvr refill` to restore them)", path.display())));
         }
-        // No columns, no arrays: the change writes only a header, and its journal says so.
+        // Without new columns, this update is header-only and journals lazily in `finish`.
         if columns.is_empty() {
             return Ok(Vec::new());
         }
-        // Nor do a file of no rows' columns take a byte: its change too writes only a header, and
-        // is journaled as it finishes, with its new tail. Written anew, it is begun now.
+        // Zero-row columns write zero array bytes, so in-place updates stay header-only until `finish`;
+        // staged replacements still copy the prefix now.
         let rowless = self.header["data"]["rows"].as_u64() == Some(0);
         if !rowless || self.locked.anew().is_some() {
             self.prepare(u64::MAX, &[])?;
         }
-        // A failed read or write of the file written is told against it: the new one when written anew.
+        // Attribute I/O errors to the staged file when rewriting anew, or to `path` when editing in place.
         let written = self
             .staged
             .as_ref()
             .map_or_else(|| path.clone(), |(at, _)| at.clone());
-        // Unjournaled, the file is not handed over at all: what its columns would take is only counted.
+        // Pass `None` when not yet prepared so zero-row packing only validates and measures without writing.
         let into = self.prepared.then(|| self.file().clone());
         let (records, end) = crate::write::added(
             into,
@@ -869,7 +858,7 @@ impl<'a> Change<'a> {
         Ok(records)
     }
 
-    /// The records of `derived` under `header`, from the arrays packed so far (one the file has is kept).
+    /// Computes derived column metadata records under `header` against the arrays written so far.
     pub fn derived(&self, header: &Value, derived: &[(String, String)]) -> Result<Vec<Value>> {
         let before = crate::rvr::items(&self.header["derived"]["columns"]);
         let file = crate::rvr::Reader::laid(
@@ -881,35 +870,31 @@ impl<'a> Change<'a> {
         crate::rvr::derived::records(&file, derived, before)
     }
 
-    /// Finish the change with `header` after the arrays, synced, the journal let go or the file moved over.
+    /// Writes and syncs the new `header`, then removes the journal or atomically renames the staged file.
     pub fn finish(mut self, header: &Value) -> Result<()> {
         let path = self.locked.path.clone();
-        // A header every reader opens, or none: refused, the file put back.
+        // Reject any header that readers cannot open before touching the file.
         let shown = path.display();
         let bytes = opening(header, crate::write::FEWER).map_err(|e| invalid(format!("{shown} is unchanged: the new header cannot be parsed ({e}), so it was not written")))?;
-        // Its records lay out exactly the arrays written (an empty file's, what its records did), or
-        // the change is a bug: refused, the file is reverted.
+        // Verify the header's byte spans match the arrays actually written (or preserved for empty files).
         let bug = |why: String| {
             invalid(format!("{}: internal error in rowver: the new header layout disagrees with written arrays ({why}), so the file has been reverted; please report this issue", path.display()))
         };
         let (end, spans) = crate::rvr::spans(header).map_err(|e| bug(e.to_string()))?;
-        match self.empty {
-            true if spans
-                != crate::rvr::spans(&self.header)
-                    .map_err(|e| bug(e.to_string()))?
-                    .1 =>
-            {
+        if self.empty {
+            let old_spans = crate::rvr::spans(&self.header)
+                .map_err(|e| bug(e.to_string()))?
+                .1;
+            if spans != old_spans {
                 return Err(bug(
                     "an empty file's records lay out the arrays they did".into()
-                ))
+                ));
             }
-            false if end != self.end => {
-                return Err(bug(format!(
-                    "its arrays end at byte {end} after byte 8, and those written at {}",
-                    self.end
-                )))
-            }
-            _ => {}
+        } else if end != self.end {
+            return Err(bug(format!(
+                "its arrays end at byte {end} after byte 8, and those written at {}",
+                self.end
+            )));
         }
         self.prepare(8 + self.end + bytes.len() as u64, &bytes)?;
         let (file, at) = (self.file(), 8 + self.end);
@@ -924,10 +909,9 @@ impl<'a> Change<'a> {
                 self.locked.moved.store(true, Ordering::Relaxed);
             }
             None => {
-                // A journal that cannot go would put the change back as the file is next opened
-                // (one that adds arrays is never known finished): put back now, and said.
+                // If the journal cannot be deleted, revert now so a future open won't unexpectedly roll back.
                 let journaled = journal(&path);
-                // One gone already (a delete NFS retried) is removed.
+                // Treat `NotFound` as already removed (e.g. retried NFS unlink).
                 std::fs::remove_file(&journaled).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) }).map_err(|e| invalid(format!("{} is unchanged: the update succeeded, but its journal {} could not be removed ({}), so the update has been reverted: make the directory writable, then try again", path.display(), journaled.display(), crate::described(&e))))?;
                 synced(&path);
             }
@@ -936,10 +920,8 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    /// Before the first byte is written: the journal written beside the file (its length `after`
-    /// the change and its `new` tail when it writes only a header, or 2^64 - 1 when it adds arrays),
-    /// or, when it cannot be changed in place, the new file begun with its magic and arrays, copied
-    /// byte for byte.
+    /// Prepares the update once before the first write: creates either the rollback journal
+    /// (`after = u64::MAX` when appending arrays) or a staged copy of the existing file prefix.
     fn prepare(&mut self, after: u64, new: &[u8]) -> Result<()> {
         if self.prepared {
             return Ok(());
@@ -962,8 +944,7 @@ impl<'a> Change<'a> {
         Ok(())
     }
 
-    /// Write the journal beside the file, before its first byte changes, with its length `after`
-    /// the change and its `new` tail; one that cannot be written whole goes.
+    /// Writes and fsyncs the rollback journal beside the file before modifying any bytes in place.
     fn journal(&mut self, after: u64, new: &[u8]) -> Result<()> {
         let mut kept = MAGIC.to_vec();
         for number in [self.size, self.start, after] {
@@ -978,7 +959,7 @@ impl<'a> Change<'a> {
         let sum = Sha256::digest(&kept);
         kept.extend(sum);
         let at = journal(&self.locked.path);
-        // A file in the way at the journal's place is said, not the folder.
+        // Report permission errors against an existing journal file rather than the parent folder.
         let there = at.symlink_metadata().is_ok();
         let made = private(
             File::options().write(true).create(true).truncate(true),
@@ -1006,7 +987,7 @@ impl<'a> Change<'a> {
     }
 }
 
-/// `staging` beside the file `locked`, its mode from the file locked, refused as one that cannot be changed where nothing may be written beside it.
+/// Creates a unique staging file beside `locked` with matching permissions, reporting read-only folder errors clearly.
 pub(crate) fn staged(locked: &Locked, suffix: &str) -> Result<(PathBuf, File)> {
     let path = locked.path();
     staging(path, suffix, locked.file.metadata().ok()).map_err(|e| match e.kind() {
@@ -1016,7 +997,7 @@ pub(crate) fn staged(locked: &Locked, suffix: &str) -> Result<(PathBuf, File)> {
     })
 }
 
-/// Why the file at `path` cannot be changed when its folder may not be written, where `what` goes first.
+/// Formats an error explaining that `path`'s parent directory is not writable for `what`.
 fn shut(path: &Path, what: &str) -> String {
     format!("{} cannot be changed: its folder may not be written, and {what} is written there first: give yourself the right to write it (chmod u+w {}, if it is yours), or copy the file to a folder you may write, and change the copy", path.display(), folder(path).display())
 }
@@ -1033,7 +1014,7 @@ impl Drop for Change<'_> {
     }
 }
 
-/// `options` making a file no wider open than the file `like` (only its owner's without one): a staged file or a journal holds a copy of it.
+/// Restricts file creation mode to be no more permissive than `like` (always readable/writable by owner).
 fn private(
     options: &mut std::fs::OpenOptions,
     like: Option<std::fs::Metadata>,
@@ -1050,11 +1031,10 @@ fn private(
     options
 }
 
-/// How many files this program has staged: the N of `FILE.anew-PID-N` and `FILE.empty-PID-N`.
+/// Monotonic per-process counter for unique staging filenames (`FILE.anew-PID-N`, `FILE.empty-PID-N`).
 static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// A new file beside `path` that no other writer shares, `FILE{suffix}-PID-N`, and its path; a name
-/// taken (left by a crash of a program of this process ID) is passed over, never written over.
+/// Creates a new staging file `FILE{suffix}-PID-N` beside `path` using `create_new`, skipping any colliding names.
 pub(crate) fn staging(
     path: &Path,
     suffix: &str,
@@ -1082,12 +1062,9 @@ pub(crate) fn staging(
     }
 }
 
-/// Put the file back from the journal beside it, when there is one and `can` lets it be written:
-/// its old tail written back and the file cut to its old length. A journal that does not check out
-/// was cut short before the file was touched, and is let go; one of a change that finished is let
-/// go once the file is synced, the file untouched; one of another file is refused. A change of
-/// this program's that did not finish (`unfinished`) is put back even when its new tail is
-/// written, as it may not be kept. What became of it.
+/// Recovers `path` from its rollback journal if one exists.
+/// Discards invalid journals, cleans up journals of completed header-only updates (unless
+/// `unfinished` forces rollback for an aborted in-process `Change`), and otherwise restores the old tail.
 fn put_back(
     file: &File,
     path: &Path,
@@ -1109,9 +1086,10 @@ fn put_back(
                     .map_err(|e| crate::about(path, e.into()))?;
             }
             file.sync_all().map_err(|e| crate::about(path, e.into()))?;
-            match finished {
-                true => Restored::Finished,
-                false => Restored::PutBack,
+            if finished {
+                Restored::Finished
+            } else {
+                Restored::PutBack
             }
         }
         None => Restored::LetGo,
@@ -1121,8 +1099,7 @@ fn put_back(
     Ok(restored)
 }
 
-/// Whether the change `journaled` is of had finished, all but letting its journal go, rather than
-/// been cut short; refused when the file at `path` (`file`) is not the one it is of.
+/// Checks that `journaled` matches `file` and returns whether a header-only update had already completed.
 fn finished(file: &File, path: &Path, journaled: &Journaled) -> Result<bool> {
     let Journaled {
         name,
@@ -1136,8 +1113,8 @@ fn finished(file: &File, path: &Path, journaled: &Journaled) -> Result<bool> {
     let refused = || {
         invalid(format!("{} is not of this {shown} ({shown} was replaced since a change to it was cut short): remove {} if {shown} is the file you want", beside.display(), beside.display()))
     };
-    // A change that writes only a header leaves the file between its two lengths; one that adds
-    // arrays leaves the bytes before its tail at least, and its length after, 2^64 - 1, bounds nothing.
+    // Header-only updates keep length within `[min(size, after), max(size, after)]`;
+    // array-appending updates keep length >= `start` (with `after == u64::MAX`).
     let shortest = if new.is_some() {
         size.min(after)
     } else {
@@ -1152,34 +1129,34 @@ fn finished(file: &File, path: &Path, journaled: &Journaled) -> Result<bool> {
     };
     let mut now = vec![0; (length - start) as usize];
     read_at(file, &mut now, start).map_err(|e| crate::about(path, e.into()))?;
-    // Cut short, each byte of its tail is the old tail's, the new one's, or 0 past the shorter
-    // length (a page a crash did not keep, as the change or its putting back grew the file).
+    // A torn write leaves each tail byte matching the old tail, the new tail, or a zero-filled extended page.
     let torn = now.iter().enumerate().all(|(at, byte)| {
         tail.get(at) == Some(byte)
             || new.get(at) == Some(byte)
             || (*byte == 0 && start + at as u64 >= shortest)
     });
-    match torn {
-        true => Ok(now == new),
-        false => Err(refused()),
+    if torn {
+        Ok(now == new)
+    } else {
+        Err(refused())
     }
 }
 
-/// A journal read.
+/// Parsed contents of a validated rollback journal.
 struct Journaled<'a> {
-    /// The SHA-256 of the bytes before its file's tail, which name the file.
+    /// SHA-256 of up to `NAMED` pre-tail bytes identifying the target file.
     name: &'a [u8],
-    /// The file's length before the change, and where its tail began.
+    /// File length before the update and byte offset where the old tail began.
     size: u64,
     start: u64,
-    /// Its length after the change: 2^64 - 1 when the change adds arrays.
+    /// Target file length after the update (`u64::MAX` for array-appending updates).
     after: u64,
-    /// The tail before the change, and the one after it when the change writes only a header.
+    /// Original tail bytes, plus new tail bytes for header-only updates.
     tail: &'a [u8],
     new: Option<&'a [u8]>,
 }
 
-/// What a journal holds, when it checks out.
+/// Parses and checksum-verifies raw journal bytes, returning `None` if truncated or corrupt.
 fn parsed(kept: &[u8]) -> Option<Journaled<'_>> {
     let n = kept.len().checked_sub(32).filter(|n| *n >= 64)?;
     let (body, sum) = kept.split_at(n);
@@ -1190,9 +1167,10 @@ fn parsed(kept: &[u8]) -> Option<Journaled<'_>> {
     let (size, start, after, tails) = (number(8), number(16), number(24), &body[64..]);
     let only_header = after != u64::MAX;
     let old = usize::try_from(size.checked_sub(start)?).ok()?;
-    let new = match only_header {
-        true => usize::try_from(after.checked_sub(start)?).ok()?,
-        false => 0,
+    let new = if only_header {
+        usize::try_from(after.checked_sub(start)?).ok()?
+    } else {
+        0
     };
     if tails.len() != old.checked_add(new)? {
         return None;
@@ -1208,8 +1186,7 @@ fn parsed(kept: &[u8]) -> Option<Journaled<'_>> {
     })
 }
 
-/// The SHA-256 of the up to 65,536 bytes of `file` before `start`, its tail's first byte: bytes a
-/// change never touches, so they name the file across reboots, remounts and copies.
+/// Hashes up to `NAMED` bytes immediately before `start` to fingerprint the target file across reboots or copies.
 fn named(file: &File, start: u64) -> std::io::Result<[u8; 32]> {
     let from = start.saturating_sub(NAMED);
     let mut bytes = vec![0; (start - from) as usize];
@@ -1217,12 +1194,12 @@ fn named(file: &File, start: u64) -> std::io::Result<[u8; 32]> {
     Ok(Sha256::digest(&bytes).into())
 }
 
-/// The device and inode of an open file: which file it is.
+/// Returns the `(dev, ino)` identity of an open file descriptor.
 fn identity(file: &File) -> std::io::Result<(u64, u64)> {
     file.metadata().map(|m| ids(&m))
 }
 
-/// The device and inode a file's metadata names (none where the system has no inodes).
+/// Extracts `(dev, ino)` from file metadata (`(0, 0)` on non-Unix platforms).
 pub(crate) fn ids(held: &std::fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
     return (
@@ -1236,20 +1213,20 @@ pub(crate) fn ids(held: &std::fs::Metadata) -> (u64, u64) {
     }
 }
 
-/// The folder `path` is in: `.` for a name alone.
+/// Returns the parent directory of `path`, or `.` when `path` has no parent component.
+#[doc(hidden)]
 pub fn folder(path: &Path) -> &Path {
     path.parent()
         .filter(|folder| !folder.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
 }
 
-/// Make the entries of the folder `path` is in durable, as far as the system lets it.
+/// Best-effort fsync of `path`'s parent directory to persist rename and unlink operations.
 pub(crate) fn synced(path: &Path) {
     let _ = File::open(folder(path)).and_then(|f| f.sync_all());
 }
 
-/// In a debug build, stop the process after step `step` of a change when `RVR_STOP_CHANGE` asks,
-/// leaving what a change cut short there leaves (docs/SPEC.md §8.12).
+/// Debug-only fault-injection hook: exits with status 99 at `step` when `RVR_STOP_CHANGE` matches (docs/SPEC.md §8.12).
 fn stop(step: u8) {
     #[cfg(debug_assertions)]
     if std::env::var("RVR_STOP_CHANGE")

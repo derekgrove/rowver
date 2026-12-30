@@ -1,7 +1,6 @@
-//! Reading one file of a Plan (docs/SPEC.md §4.2, §7.2): opened and checked against the lock, then
-//! read a run of entries at a time: the cuts and totals over its chosen entries, the stored
-//! columns over its kept events, which go to the spool. A file that cannot be read is a hole; a
-//! value the recipe cannot take in a chosen or kept event stops the press (a data error).
+//! Per-file event reading during a press (docs/SPEC.md §4.2, §7.2): verifies each ROOT file
+//! against `samples.lock`, reads chosen entries in chunks, evaluates cuts, totals, and stored
+//! columns, and spools kept rows. Unreadable files become holes; recipe data errors abort the press.
 
 use crate::gather::{
     add_to, derived_tried, gather, held_lengths, kept, put_back, spooled, stored, summed, Gathered,
@@ -24,10 +23,10 @@ use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
-/// How many entries of a file are read and held at a time.
+/// Default number of entries processed per chunk.
 pub(crate) const CHUNK: u64 = 50_000;
 
-/// `CHUNK`; in a debug build, `RVR_RUN` when set (and said, once), so the tests can press in runs of any size.
+/// Returns `CHUNK`, or `RVR_RUN` in debug builds (logged once) so tests can exercise custom chunk sizes.
 fn chunk() -> u64 {
     #[cfg(debug_assertions)]
     if let Some(n) = std::env::var("RVR_RUN")
@@ -42,61 +41,59 @@ fn chunk() -> u64 {
     CHUNK
 }
 
-/// How many bytes of kept values a file gathers before they go to the spool on disk.
+/// Memory threshold (16 MiB) before flushing buffered kept column values to the on-disk spool.
 const SPOOLED: usize = 16 << 20;
 
-/// In a local file, chosen entries further apart than this are read as runs of their own, so a
-/// sparse random choice reads the baskets near its entries rather than every basket. A remote
-/// file is cut only at a gap of a whole `CHUNK`: one more request costs about what 10 MB of
-/// baskets do (measured on CMS Open Data, 2026-10-18).
+/// Maximum entry gap bridged within one local read chunk for sparse random sampling.
+/// Remote files bridge up to a full `CHUNK` because an extra HTTP request costs ~10 MB of baskets
+/// (measured on CMS Open Data, 2026-10-18).
 const GAP: u64 = 2_000;
 
-/// What every file of one press shares.
+/// Immutable context and shared handles passed to every worker reading input files.
 pub(crate) struct Shared<'a> {
-    /// The recipe evaluated, and the stored columns read, each with its kind.
+    /// Recipe evaluated by this press.
     pub recipe: &'a Recipe,
-    /// The stored columns read, each with its kind.
+    /// Stored columns to evaluate, each paired with its resolved shape.
     pub outputs: Vec<Output<'a>>,
-    /// Each derived column's kind, for the trial.
+    /// Resolved shapes of derived columns for trial evaluation.
     pub derived: &'a [Shape],
-    /// Where its files are read from.
+    /// Local/remote file-opening context and counters.
     pub reach: Reach<'a>,
-    /// Every name the recipe mentions, to choose the branches fetched ahead.
+    /// All identifiers mentioned by the recipe, used for remote basket prefetching.
     pub mentions: &'a BTreeSet<String>,
-    /// By sample, the branches of its list its files must have as they are there.
+    /// Per-sample map of branches whose types must match `samples.lock` on open.
     pub checked: &'a [HashMap<String, Branch>],
-    /// Where each file's kept values go as they are gathered, by output and file.
+    /// Shared on-disk spool receiving kept column chunks.
     pub spool: &'a write::Spool,
-    /// Where each file finished is noted; not written for a press that is not carried on.
+    /// Checkpoint journal for resumable presses.
     pub journal: &'a crate::journal::Journal,
-    /// Whether the journal is kept.
+    /// Whether completed inputs are recorded in the journal.
     pub carries: bool,
-    /// What the bars show.
+    /// Shared progress bar counters.
     pub counts: &'a crate::progress::Counts,
-    /// The samples whose derived columns were tried over a run of theirs.
+    /// Sample indices whose derived columns have already been trial-evaluated on kept rows.
     pub tried: Mutex<BTreeSet<usize>>,
-    /// For the tests of picking up (a debug build): stop as a crash would once this many files are noted.
+    /// Debug-only crash-injection hook: abort after checkpointing this many inputs.
     #[cfg(debug_assertions)]
     pub stop_after: Option<usize>,
 }
 
-/// What one file gave; its values are in the spool.
+/// Summary of one processed input file (its kept values have already been flushed to the spool).
 pub(crate) struct Taken {
-    /// How many events it kept.
+    /// Number of kept rows.
     pub(crate) rows: usize,
-    /// Its record in `made.files`, its holes included.
+    /// File entry recorded under `made.files` (including totals and any holes).
     pub(crate) record: Value,
-    /// Entries read, before any cut.
+    /// Number of chosen entries actually read (excluding holes).
     pub(crate) entries: u64,
-    /// The entries chosen that lie in its holes.
+    /// Number of chosen entries skipped due to holes.
     pub(crate) missing: u64,
-    /// The events still kept after each cut.
+    /// Cumulative surviving event counts after each cut.
     pub(crate) cutflow: Vec<u64>,
 }
 
-/// The runs of entries a press reads of entries `[from, to)` of a file, as [first, last): every
-/// `chunk` entries, or around the entries `chosen` (those in the range), cut where two are `gap`
-/// or more apart, each at most `chunk`.
+/// Splits entry range `[from, to)` into `[first, last)` chunks of at most `chunk` entries, breaking
+/// sparse `chosen` lists wherever consecutive entries are at least `gap` apart.
 fn runs(from: u64, to: u64, chosen: Option<&[u64]>, gap: u64, chunk: u64) -> Vec<(u64, u64)> {
     let Some(chosen) = chosen else {
         let starts = (from..to).step_by(chunk as usize);
@@ -112,8 +109,8 @@ fn runs(from: u64, to: u64, chosen: Option<&[u64]>, gap: u64, chunk: u64) -> Vec
     runs
 }
 
-/// Whether reading `input` (to `entries`) reads its other trees for their totals: a read of the
-/// whole file, or of a file whose record has none yet; never building on an earlier file.
+/// Returns whether processing `input` should also sum secondary-tree `[totals]` (true on full reads
+/// or unsummed fills, never when adding columns to an earlier file).
 pub(crate) fn whole(input: &Input, entries: u64) -> bool {
     input.kept.is_none()
         && (input.unsummed
@@ -123,14 +120,14 @@ pub(crate) fn whole(input: &Input, entries: u64) -> bool {
                 .is_none_or(|r| matches!(r[..], [(0, to, _)] if to >= entries)))
 }
 
-/// Those of `entries`, which ascend, in `[first, last)`.
+/// Returns the subslice of sorted `entries` falling within `[first, last)`.
 fn within(entries: &[u64], first: u64, last: u64) -> &[u64] {
     let from = entries.partition_point(|entry| *entry < first);
     let to = entries.partition_point(|entry| *entry < last);
     &entries[from..to.max(from)]
 }
 
-/// How many entries of `[first, last)` an input's choice chose: all, or a random choice's.
+/// Counts how many selected entries of `input` fall within `[first, last)`.
 pub(crate) fn chosen_in(input: &Input, first: u64, last: u64) -> u64 {
     match &input.chosen {
         Some(chosen) => within(chosen, first, last).len() as u64,
@@ -138,7 +135,7 @@ pub(crate) fn chosen_in(input: &Input, first: u64, last: u64) -> u64 {
     }
 }
 
-/// How many entries an input's choice chose in `holes`, each `[first, last)`.
+/// Counts how many selected entries of `input` fall within the given `[first, last)` `holes`.
 pub(crate) fn missed(input: &Input, holes: &[(u64, u64)]) -> u64 {
     holes
         .iter()
@@ -146,12 +143,12 @@ pub(crate) fn missed(input: &Input, holes: &[(u64, u64)]) -> u64 {
         .sum()
 }
 
-/// The entries the choice reads of an input's file, by the lock: below `stop`, or all.
+/// Returns the exclusive entry limit for `input` (`stop` if set, otherwise total entries).
 fn limit(input: &Input) -> u64 {
     input.file.stop.unwrap_or(input.file.entries)
 }
 
-/// How many entries an input reads: of what its choice reads, or for a fill of the holes asked.
+/// Counts total selected entries `input` is scheduled to read (either its fill ranges or `0..limit`).
 pub(crate) fn chosen_of(input: &Input) -> u64 {
     match &input.ranges {
         Some(ranges) => ranges
@@ -162,7 +159,7 @@ pub(crate) fn chosen_of(input: &Input) -> u64 {
     }
 }
 
-/// An input's record as the lock gives it: its tree, UUID and entries, and what the choice reads of it.
+/// Builds the base `made.files` JSON object for `input` from its lock metadata and event selection.
 fn planned(input: &Input) -> Value {
     let mut record =
         json!({"tree": input.tree, "uuid": input.file.uuid, "entries": input.file.entries});
@@ -175,8 +172,8 @@ fn planned(input: &Input) -> Value {
     record
 }
 
-/// A failure as a hole, or what ends the press: one that is no kind of hole, or any building on an
-/// earlier file (whose own holes are its only ones).
+/// Classifies `failed` as a recordable hole (`Ok`) or a fatal press error (`Err`).
+/// When adding columns to an earlier file, any read error is fatal so no new holes are introduced.
 fn hole_or_end(mut failed: Failed, input: &Input) -> Result<Failed, Failed> {
     if failed.fault.kind().is_some() && input.kept.is_some() {
         failed.why += " Building on the earlier file, a file that cannot be read stops the press (rvr press --full starts over, and makes holes of it).";
@@ -188,31 +185,32 @@ fn hole_or_end(mut failed: Failed, input: &Input) -> Result<Failed, Failed> {
     }
 }
 
-/// A hole as a file records it.
+/// Serializes one `(first, last, failed)` hole into its `.rvr` header JSON representation.
 fn hole((first, last, failed): &(u64, u64, Failed)) -> Value {
     json!({"entries": [first, last], "kind": failed.fault.kind(), "why": failed.why})
 }
 
-/// A hole's entries, as `[first, last)`.
+/// Extracts `(first, last)` entry bounds from a serialized hole object.
 pub(crate) fn range(hole: &Value) -> (u64, u64) {
     let entry = |at: usize| hole["entries"][at].as_u64().unwrap_or(0);
     (entry(0), entry(1))
 }
 
-/// The holes a file's record holds, as `[first, last)`.
+/// Extracts all `(first, last)` hole ranges from a `made.files` file record.
 pub(crate) fn ranges(record: &Value) -> Vec<(u64, u64)> {
     items(&record["holes"]).iter().map(range).collect()
 }
 
-/// `text` ending as a sentence does.
+/// Appends a trailing period to `text` unless it already ends with sentence punctuation.
 pub(crate) fn sentence(text: &str) -> String {
-    match text.ends_with(['.', '?', '!']) {
-        true => text.to_string(),
-        false => format!("{text}."),
+    if text.ends_with(['.', '?', '!']) {
+        text.to_string()
+    } else {
+        format!("{text}.")
     }
 }
 
-/// What a file gave when none of it was read: its record, and the entries chosen in its holes.
+/// Constructs an empty `Taken` summary for an unread or zero-kept file.
 fn nothing(recipe: &Recipe, record: Value, missing: u64) -> Taken {
     Taken {
         rows: 0,
@@ -223,8 +221,8 @@ fn nothing(recipe: &Recipe, record: Value, missing: u64) -> Taken {
     }
 }
 
-/// A file that cannot be opened: one hole of every entry chosen of what it reads. One of no
-/// entries, which holds the totals once read, has none to make a hole of, and ends the press.
+/// Turns an open/totals failure into file-level holes, or aborts with `Fault::Needed` if a
+/// zero-entry file required for `[totals]` cannot be represented as a hole.
 fn unread(
     shared: &Shared,
     input: &Input,
@@ -256,8 +254,7 @@ fn unread(
     Ok(nothing(shared.recipe, record, chosen))
 }
 
-/// An input opened, its tree, and the entries its choice reads of it: checked against the lock
-/// (its entries, and the branches the recipe reads as its sample's list gives them).
+/// Opens `input`, resolves its tree, and verifies its entry count and referenced branch schemas against `samples.lock`.
 fn opened(shared: &Shared, input: &Input) -> Result<(RootFile<Held>, Tree, u64), Failed> {
     let at = &input.file.at;
     let then = if input.kept.is_some() {
@@ -279,12 +276,12 @@ fn opened(shared: &Shared, input: &Input) -> Result<(RootFile<Held>, Tree, u64),
     if input.file.entries != total {
         return Err(Failed::new(Fault::Changed, format!("{at}: its tree {} has {total} entries, not the {} samples.lock recorded. Run rvr samples resolve samples.toml and review the new lock.", input.tree, input.file.entries)));
     }
-    // Every branch the recipe reads has here the kind and shape it has in the sample's list; the
-    // others may differ (a run's trigger menu adds HLT_ branches).
+    // Verify only the branches this recipe reads; unreferenced branches (e.g. run-specific HLT triggers) may vary.
     let want = &shared.checked[input.sample];
-    let have = match want.is_empty() {
-        true => Vec::new(),
-        false => resolve::branches_named(&tree, |name| want.contains_key(name)),
+    let have = if want.is_empty() {
+        Vec::new()
+    } else {
+        resolve::branches_named(&tree, |name| want.contains_key(name))
     };
     let differ = resolve::differ(want.values(), have.iter());
     if !differ.is_empty() {
@@ -294,9 +291,8 @@ fn opened(shared: &Shared, input: &Input) -> Result<(RootFile<Held>, Tree, u64),
     Ok((file, tree, entries))
 }
 
-/// Each total over another tree of the file, summed over every entry of that tree. A file without
-/// that tree, or without a branch it reads, or with one of a type rvr cannot read, stops the
-/// press (a data error); a failure reading its bytes is the file's, a hole.
+/// Evaluates `[totals]` defined over secondary trees in `file`. Missing trees/branches or
+/// unsupported branch types abort the press (`Fault::Data`); byte-read failures become holes.
 fn other_totals(
     shared: &Shared,
     input: &Input,
@@ -330,7 +326,7 @@ fn other_totals(
                 (Some(e), ..) => Failed::new(fault_of(&e, seen()), format!("{at}: tree {name:?}, {}: {}", located(&why, 0, &part), why.0)),
                 (None, Some(branch), _) => Failed::new(Fault::Data, format!("{place}: its tree {name:?} has no branch {branch}: total a branch every file has, or name the files that have it in a sample of their own")),
                 (None, None, Some(_)) => Failed::new(Fault::Data, format!("{at}: tree {name:?}, {}: {}", located(&why, 0, &part), why.0)),
-                // That tree's branches are not in samples.lock, so its total is first typed here.
+                // Secondary trees are not recorded in `samples.lock`, so type mismatches surface here.
                 (None, None, None) => Failed::new(Fault::Data, format!("{at}: tree {name:?}: {}. A total over another tree is evaluated as each file is read: change it to return one number per entry of that tree", why.0.trim_end_matches('.'))),
             });
         }
@@ -339,8 +335,7 @@ fn other_totals(
     Ok(sums)
 }
 
-/// Each stored column read, worked out over the events of `scope` and gathered; when one cannot be,
-/// none is.
+/// Evaluates and gathers all scheduled stored columns for `scope`, rolling back all buffers if any fails.
 fn columns(
     shared: &Shared,
     scope: &Scope,
@@ -359,22 +354,23 @@ fn columns(
     done
 }
 
-/// An error over picked rows as one over the run's rows: its event, and the rows of its part.
+/// Translates a recipe error and sub-range from picked-row coordinates back to chunk-row coordinates.
 pub(crate) fn unpicked(
     positions: &[usize],
 ) -> impl Fn((rvr_recipe::Error, Range<usize>)) -> (rvr_recipe::Error, Range<usize>) + '_ {
     move |(error, part)| {
         let event = error.1.map(|row| positions[row]);
         let error = error.of_event(event);
-        let part = match part.is_empty() {
-            true => 0..0,
-            false => positions[part.start]..positions[part.end - 1] + 1,
+        let part = if part.is_empty() {
+            0..0
+        } else {
+            positions[part.start]..positions[part.end - 1] + 1
         };
         (error, part)
     }
 }
 
-/// What a file's runs gave: its rows, its holes, its cutflow and its totals over the events read.
+/// Accumulated row count, holes, cutflow, and main-tree totals from reading one input file.
 struct Read {
     rows: usize,
     holes: Vec<(u64, u64, Failed)>,
@@ -382,24 +378,24 @@ struct Read {
     totals: Vec<f64>,
 }
 
-/// One file as its events are read: where they come from, and what is kept of them.
+/// Stateful per-file reader accumulating buffered stored columns and entry indices between spool flushes.
 struct Reading<'a> {
     shared: &'a Shared<'a>,
     input: &'a Input,
-    /// Its sample's fields, and `file`, its path.
+    /// Sample metadata constants (including `file`).
     sample: &'a BTreeMap<String, Constant>,
     file: &'a RootFile<Held>,
     tree: &'a Tree,
-    /// Of a remote file, the branches fetched ahead; none of a local one.
+    /// Branches to prefetch per chunk for remote files (`None` for local files).
     ahead: Option<Vec<&'a hep_root::Branch>>,
-    /// The stored columns of the events kept, and those events' entries, since they last went to the spool.
+    /// Buffered stored columns and source entry numbers awaiting the next spool flush.
     gathered: Vec<Gathered>,
     entry: Vec<i64>,
     read: Read,
 }
 
 impl<'a> Reading<'a> {
-    /// The file `file` of `input`, nothing read of its `tree` yet.
+    /// Initializes an empty `Reading` state for `input`'s open `file` and `tree`.
     fn new(
         shared: &'a Shared<'a>,
         input: &'a Input,
@@ -438,9 +434,7 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// Read the ranges `to_read` of the file's `entries` a run at a time, keeping the events the
-    /// cuts pass and sending their values to the spool, and counting each run's entries in
-    /// `progressed` as the bars are told of it.
+    /// Processes each `(from, to, order)` range in chunks, spooling kept rows and advancing `progressed`.
     fn ranges(
         mut self,
         entries: u64,
@@ -449,7 +443,7 @@ impl<'a> Reading<'a> {
     ) -> Result<Read, Failed> {
         let input = self.input;
         let gap = if self.ahead.is_some() { chunk() } else { GAP };
-        // Building on an earlier file, the events it kept and no others, without the cuts.
+        // When adding columns to an earlier file, read only its previously kept entries directly.
         let picks = input.kept.as_deref().or(input.chosen.as_deref());
         'ranges: for (at, &(from, to, order)) in to_read.iter().enumerate() {
             let (to, mut piece) = (to.min(entries), 0);
@@ -462,12 +456,12 @@ impl<'a> Reading<'a> {
                     Ok(kept) => kept,
                     Err(failed) => {
                         let failed = hole_or_end(failed, input)?;
-                        // Only a damaged basket leaves the rest of the file worth reading.
+                        // Continue with subsequent chunks only for localized basket corruption.
                         if failed.fault.local() {
                             self.read.holes.push((first, last, failed));
                             continue;
                         }
-                        // The rest of this range, and every range after it, is a hole.
+                        // Non-local failure turns the remainder of this range and all later ranges into holes.
                         self.read.holes.push((first, to, failed.clone()));
                         for &(from, to, _) in &to_read[at + 1..] {
                             let to = to.min(entries);
@@ -503,8 +497,8 @@ impl<'a> Reading<'a> {
         }
     }
 
-    /// Read entries `[first, last)`, those among `picks` when there are any, and gather the events
-    /// kept: how many. A run is kept whole or not at all.
+    /// Evaluates one chunk `[first, last)` (restricted to `picks` if any), returning the number of kept rows.
+    /// Rolls back gathered columns if the chunk fails.
     fn run(&mut self, first: u64, last: u64, picks: Option<&[u64]>) -> Result<usize, Failed> {
         let count = (last - first) as usize;
         let chosen: Vec<usize> = match picks {
@@ -518,8 +512,8 @@ impl<'a> Reading<'a> {
             return Ok(0);
         }
         if let Some(ahead) = &self.ahead {
-            // Fetching ahead only saves round trips; a branch that cannot be fetched is said
-            // when an expression asks for it. What failed before the run's reads says nothing.
+            // Prefetch is best-effort; ignore prefetch errors so actual reads report failures cleanly,
+            // and clear stale remote failure state before evaluating the chunk.
             let source = self.file.source().inner();
             let _ = source.hold(spans(ahead, first as i64, last as i64));
             if let Some(seen) = source.seen() {
@@ -535,8 +529,7 @@ impl<'a> Reading<'a> {
                 return Err(self.failed(branches.failure(), &error, first, &part));
             }
         };
-        // The derived columns are worked out over the events one run of each sample kept, so that
-        // a value one cannot take stops the press now, not once every file is read.
+        // Trial-evaluate derived columns on the first non-empty kept chunk per sample to fail fast on bad data.
         let (shared, input) = (self.shared, self.input);
         if !shared.recipe.derived.is_empty()
             && !kept_rows.is_empty()
@@ -561,8 +554,7 @@ impl<'a> Reading<'a> {
         Ok(kept_rows.len())
     }
 
-    /// Why a run from entry `first` was not read: the `error` met in its `part`, and what kept a
-    /// branch from being read, when one was not.
+    /// Classifies and formats a chunk evaluation error (combining any underlying `hep-root` read error).
     fn failed(
         &self,
         unread: Option<hep_root::Error>,
@@ -571,14 +563,13 @@ impl<'a> Reading<'a> {
         part: &Range<usize>,
     ) -> Failed {
         let at = &self.input.file.at;
-        // A branch that could not be read is the file's; a value one cannot take is the data's.
+        // Distinguish underlying file read failures from per-event data errors and internal bugs.
         let mut fault = match unread {
             Some(e) => fault_of(&e, self.file.source().inner().seen()),
             None if error.1.is_some() => Fault::Data,
             None => Fault::Bug,
         };
-        // A local file that cannot be opened now at all (a mount gone) is not the file's fault; one
-        // that can, but not read there, is damaged there.
+        // For local files, probe reopening to distinguish a dropped mount (`Save`) from file corruption (`Damaged`).
         if self.ahead.is_none() && matches!(fault, Fault::Damaged | Fault::Save) {
             let opens = resolve::local(at, self.shared.reach.dir)
                 .is_ok_and(|path| std::fs::File::open(path).is_ok());
@@ -596,8 +587,7 @@ impl<'a> Reading<'a> {
         Failed::new(fault, why)
     }
 
-    /// One run's `chosen` entries (of its `rows`) through the totals and the cuts, and the stored
-    /// columns of the events kept gathered: the rows kept.
+    /// Evaluates totals, cuts, and stored columns over `chosen` rows in `branches`, returning kept chunk-row indices.
     fn evaluated(
         &mut self,
         branches: &dyn Columns,
@@ -608,7 +598,7 @@ impl<'a> Reading<'a> {
         let (gathered, read) = (&mut self.gathered, &mut self.read);
         let mut sums = read.totals.clone();
         let picked = Picked::new(branches, chosen, rows);
-        // With no cuts every chosen entry is kept: totals and columns are worked out in one pass.
+        // Without cuts, every chosen row is kept so totals and stored columns run in a single pass.
         if recipe.keep.is_empty() {
             let mut work = |run: &dyn Columns, from: usize, to: usize| {
                 let scope = Scope::new(run, sample, &recipe.defines);
@@ -623,7 +613,7 @@ impl<'a> Reading<'a> {
             return Ok(chosen.to_vec());
         }
         let mut counted = vec![0_u64; recipe.keep.len()];
-        // The defined names the cuts worked out over every chosen entry at once, for the columns.
+        // Cache `[define]` values evaluated over all chosen rows during cuts so stored columns can reuse them.
         let mut known = Vec::new();
         let mut work = |run: &dyn Columns, from: usize, to: usize| {
             let scope = Scope::new(run, sample, &recipe.defines);
@@ -640,8 +630,7 @@ impl<'a> Reading<'a> {
         let keep = rvr_recipe::over_runs(&picked, chosen.len(), &mut work)
             .map_err(unpicked(chosen))?
             .concat();
-        // The kept events, by place among the chosen ones: each branch, and each defined name the
-        // cuts worked out, is picked down to them from what the cuts had, not worked out again.
+        // Gather indices of surviving rows and slice cached `[define]` values down to them to avoid recomputation.
         let kept_at: Vec<usize> = (0..keep.len()).filter(|at| keep[*at]).collect();
         let kept_rows: Vec<usize> = kept_at.iter().map(|at| chosen[*at]).collect();
         if !kept_rows.is_empty() {
@@ -653,9 +642,10 @@ impl<'a> Reading<'a> {
             let mut work = |run: &dyn Columns, from: usize, to: usize| {
                 let whole = (from, to) == (0, kept_at.len());
                 let seeded = known.iter().map(|(name, array)| {
-                    let array = match whole {
-                        true => array.clone(),
-                        false => array.rows(from, to),
+                    let array = if whole {
+                        array.clone()
+                    } else {
+                        array.rows(from, to)
                     };
                     (name.clone(), array)
                 });
@@ -670,7 +660,7 @@ impl<'a> Reading<'a> {
         Ok(kept_rows)
     }
 
-    /// How many bytes are gathered and not yet in the spool.
+    /// Returns the total buffered byte size awaiting flush to the spool.
     fn held(&self) -> usize {
         let columns = self.gathered.iter();
         let bytes: usize = columns
@@ -679,8 +669,7 @@ impl<'a> Reading<'a> {
         bytes + self.entry.len() * 8
     }
 
-    /// Send what is gathered, if anything, to the spool as its piece `order`, after checking,
-    /// building on an earlier file, that its entries are the ones that file kept.
+    /// Flushes buffered kept columns to the spool at `order`, verifying entry alignment when adding columns.
     fn spool(&mut self, order: write::Order) -> Result<(), Failed> {
         let (at, rows) = (&self.input.file.at, self.entry.len());
         if rows == 0 {
@@ -708,16 +697,15 @@ impl<'a> Reading<'a> {
     }
 }
 
-/// Add each of `more` to its total.
+/// Elementwise adds `more` into `totals`.
 pub(crate) fn add(totals: &mut [u64], more: &[u64]) {
     for (total, more) in totals.iter_mut().zip(more) {
         *total += more;
     }
 }
 
-/// Read one file a run of entries at a time, keeping the events the cuts pass. A file that cannot
-/// be opened, and a run of it that cannot be read, are holes; the error is what ends the press (a
-/// data error, a failure that is not the file's own, or another file's).
+/// Reads and evaluates one `input` file in chunks, returning its `Taken` summary (including holes)
+/// or a fatal `Failed` error that aborts the press.
 pub(crate) fn take(
     shared: &Shared,
     sample: &BTreeMap<String, Constant>,
@@ -725,14 +713,14 @@ pub(crate) fn take(
     progressed: &mut u64,
 ) -> Result<Taken, Failed> {
     let recipe = shared.recipe;
-    // A file a random choice takes nothing from is recorded from the lock, not opened.
+    // Skip opening files from which random sampling selected zero entries.
     if input.chosen.as_ref().is_some_and(Vec::is_empty) {
         return Ok(nothing(recipe, planned(input), 0));
     }
-    // Building on an earlier file, the holes that file has in it are this file's too.
+    // Inherit holes from the earlier file when performing incremental column addition.
     let limit = limit(input);
     let carried = input.before.as_ref().map(ranges).unwrap_or_default();
-    // A file the earlier one could not open, chose nothing of, or kept no event of, is not opened again.
+    // Skip reopening files that had zero kept rows or were completely covered by holes in the earlier file.
     let none_kept = input.kept.as_ref().is_some_and(Vec::is_empty);
     let carried_missed = missed(input, &carried);
     if let (Some(before), true) = (
@@ -754,20 +742,20 @@ pub(crate) fn take(
     };
     let mut sample = sample.clone();
     sample.insert("file".into(), Constant::Text(input.file.at.clone()));
-    // Totals over another tree, read before its events (so that one that fails makes the whole
-    // file a hole), when it is read whole or for the first time.
-    let others = match whole(input, entries) {
-        true => match other_totals(shared, input, &file, &sample) {
+    // Sum secondary-tree totals before reading events so any read failure marks the entire file as a hole.
+    let others = if whole(input, entries) {
+        match other_totals(shared, input, &file, &sample) {
             Ok(others) => others,
             Err(failed) => return unread(shared, input, &to_read, failed),
-        },
-        false => Vec::new(),
+        }
+    } else {
+        Vec::new()
     };
     let read =
         Reading::new(shared, input, &sample, &file, &tree).ranges(entries, &to_read, progressed)?;
     let mut record = planned(input);
     let chosen = chosen_of(input);
-    // Building on an earlier file, its holes are this file's: what it kept was read around them.
+    // Preserve carried holes when adding columns to an earlier file; otherwise record new holes from this read.
     let missing = match input.before.as_ref().filter(|_| !carried.is_empty()) {
         Some(before) => {
             record["holes"] = before["holes"].clone();
@@ -783,8 +771,7 @@ pub(crate) fn take(
                 .sum()
         }
     };
-    // Its totals, when it was read: over its events read, and over every entry of another tree of
-    // it; building on an earlier file, which reads only the events it kept, the earlier file's.
+    // Preserve totals from the earlier file when only adding columns; otherwise record newly summed totals.
     let earlier = input
         .before
         .as_ref()

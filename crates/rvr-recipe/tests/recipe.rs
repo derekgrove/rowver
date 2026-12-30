@@ -91,14 +91,14 @@ fn fixture() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// Columns, a sample's metadata and defined names: what a scope is made of.
+/// Fixture columns, sample metadata, and `[define]` expressions bundled for a [`Scope`].
 type Scoped = (
     Held,
     BTreeMap<String, Constant>,
     BTreeMap<String, rvr_recipe::Expression>,
 );
 
-/// The fixture's columns, metadata and defined names.
+/// Load columns, sample metadata, and parsed `[define]` expressions from the JSON fixture.
 fn recorded(fixture: &Value) -> Scoped {
     let columns = fixture["columns"].as_object().unwrap();
     let held = Held(
@@ -1073,7 +1073,7 @@ fn hep_columns_11_kernels_normalize_sliced_offsets_and_match_scalar_broadcast() 
     assert_eq!(masses.number(1), 0.0);
 }
 
-/// Every whole number and decimal written in `text`, each replaced in turn by `number`.
+/// Return variants of `text` with each numeric literal replaced one at a time by `number`.
 fn with_numbers_replaced(text: &str, number: &str) -> Vec<String> {
     let part_of_a_number = |c: char| c.is_ascii_digit() || c == '.';
     let mut texts = Vec::new();

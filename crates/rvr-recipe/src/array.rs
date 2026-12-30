@@ -1,54 +1,56 @@
-//! Columns of numbers, one per event or a list per event, and the arithmetic between them.
+//! Columnar numeric buffers (scalar per event or jagged list per event) and elementwise arithmetic.
 //!
-//! Floats are held in 64 bits and rounded to their kind after every operation, which gives exactly
-//! the 32-bit result for `+ - * /`. Whole numbers are held in 64 bits (a `u8` by its bits) and
-//! wrapped to their kind. The README's "Kinds" and "Numbers, exactly" sections state every rule.
+//! Floating-point values are stored as `f64` and rounded to their target [`Kind`] after each
+//! operation (matching 32-bit `f32` results for `+ - * /`). Integers are stored as `i64` (with `u8`
+//! held as raw bits) and wrapped to their target [`Kind`]. See the README's "Kinds" and "Numbers,
+//! exactly" sections for the full specification.
 
 use crate::kind::Kind;
 use crate::{data, problem, Error, Result};
 use std::sync::Arc;
 
-/// The numbers of one column, all of one kind.
+/// Flat buffer of numeric values sharing a single [`Kind`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Values {
     pub kind: Kind,
     pub store: Store,
 }
 
-/// How numbers are held while they are worked on, shared so that using a column again copies nothing.
+/// Shared backing storage for [`Values`], wrapped in `Arc` so reusing a column avoids copying.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Store {
-    /// Whole numbers and truth values; a `u8` is held by its bits.
+    /// Integers and booleans (`Kind::U8` values are stored as their raw 64-bit representation).
     Whole(Arc<Vec<i64>>),
     Float(Arc<Vec<f64>>),
 }
 
-/// A value written in an expression or taken from a sample's metadata.
+/// Scalar literal from an expression or sample metadata field.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Constant {
     Whole(i64),
     Float(f64),
     Truth(bool),
     Text(String),
-    /// A sample field the sample does not have, by its key.
+    /// Metadata key requested via `sample.<key>` that is absent on the current sample.
     Missing(String),
 }
 
-/// What a sample field the sample does not have is refused with, where it is used as `what`.
+/// Build an error for accessing missing sample metadata `key` where `what` is required.
 pub(crate) fn lacking(key: &str, what: &str) -> crate::Error {
-    let why = match crate::ADDED.contains(&key) {
-        true => recorded(key),
-        false => format!("this sample has no {key}: give it one in samples.toml, or give every sample one under [defaults]"),
+    let why = if crate::ADDED.contains(&key) {
+        recorded(key)
+    } else {
+        format!("this sample has no {key}: give it one in samples.toml, or give every sample one under [defaults]")
     };
     problem(format!("sample.{key} is used as {what}, but {why}"))
 }
 
-/// The words for `key`, a count a press records of each sample, which no expression reads.
+/// Error explanation for referencing press-generated sample count `key` inside an expression.
 pub(crate) fn recorded(key: &str) -> String {
     format!("{key} is a count rvr press records of each sample, which no expression can read")
 }
 
-/// What `operator` refuses text with, when it is not `==` or `!=`.
+/// Error message when applying a non-equality `operator` to text values.
 pub(crate) fn text_refused(operator: Operator) -> String {
     match operator {
         _ if operator.arithmetic() => format!(
@@ -65,20 +67,20 @@ pub(crate) fn text_refused(operator: Operator) -> String {
     }
 }
 
-/// What an expression works on.
+/// Value produced or consumed by recipe expression evaluation.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Array {
     Constant(Constant),
-    /// One number per event.
+    /// One scalar value per event.
     Event(Values),
-    /// A list of numbers per event; list `e` is `values[offsets[e]..offsets[e + 1]]`.
+    /// One jagged list of values per event; event `e` occupies `values[offsets[e]..offsets[e + 1]]`.
     Object {
         offsets: Arc<Vec<usize>>,
         values: Values,
     },
 }
 
-/// The arithmetic, comparison and truth operators of an expression.
+/// Binary arithmetic, comparison, and boolean operators.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Operator {
     Add,
@@ -98,13 +100,13 @@ pub enum Operator {
 }
 
 impl Operator {
-    /// Whether it computes a number: `+ - * / % **`.
+    /// Return true for numeric arithmetic operators (`+ - * / % **`).
     pub fn arithmetic(self) -> bool {
         use Operator::*;
         matches!(self, Add | Subtract | Multiply | Divide | Remainder | Power)
     }
 
-    /// The word or symbol an expression writes it with.
+    /// Return the operator's source spelling.
     pub fn word(self) -> &'static str {
         use Operator::*;
         match self {
@@ -126,40 +128,42 @@ impl Operator {
     }
 }
 
-/// The bits of the one NaN a worked-out `f8` value is written as: quiet and positive, its payload zero.
+/// Canonical quiet positive NaN bit pattern (zero payload) for computed `f8` columns.
 pub const QUIET_NAN_F8: u64 = 0x7ff8_0000_0000_0000;
-/// The bits of the same NaN in an `f4`.
+/// Canonical quiet positive NaN bit pattern (zero payload) for computed `f4` columns.
 pub const QUIET_NAN_F4: u32 = 0x7fc0_0000;
 const QUIET_NAN: f64 = f64::from_bits(QUIET_NAN_F8);
 
-/// An `f4` value as a double, a NaN's sign and payload kept bit for bit, as no machine's conversion need keep them.
+/// Widen an `f32` to `f64`, preserving NaN sign and payload bits across architectures.
 fn widened(value: f32) -> f64 {
     let bits = value.to_bits();
-    match value.is_nan() {
-        true => f64::from_bits(
+    if value.is_nan() {
+        f64::from_bits(
             u64::from(bits >> 31) << 63 | 0x7ff << 52 | u64::from(bits & 0x007f_ffff) << 29,
-        ),
-        false => f64::from(value),
+        )
+    } else {
+        f64::from(value)
     }
 }
 
-/// A double held for an `f4` as its `f4`: a NaN's sign and payload as `widened` made them.
+/// Narrow an `f64` back to `f32`, restoring NaN sign and payload bits preserved by [`widened`].
 fn narrowed(value: f64) -> f32 {
     let bits = value.to_bits();
     let payload = (bits >> 29) as u32 & 0x007f_ffff;
-    match value.is_nan() {
-        // A payload below what an f4 holds keeps it a NaN as the quiet one.
-        true => f32::from_bits(
+    if value.is_nan() {
+        // Ensure a zeroed payload after truncation remains a quiet NaN rather than becoming infinity.
+        f32::from_bits(
             ((bits >> 63) as u32) << 31
                 | 0xff << 23
                 | if payload == 0 { 0x0040_0000 } else { payload },
-        ),
-        false => value as f32,
+        )
+    } else {
+        value as f32
     }
 }
 
 impl Values {
-    /// The same values, each NaN among them made `QUIET_NAN`.
+    /// Canonicalize every NaN in a float buffer to [`QUIET_NAN`].
     fn settled(mut self) -> Values {
         if let Store::Float(values) = &mut self.store {
             if let Some(first) = values.iter().position(|v| v.is_nan()) {
@@ -172,7 +176,7 @@ impl Values {
         self
     }
 
-    /// Hold whole numbers of a kind.
+    /// Construct integer/boolean values of the given [`Kind`].
     pub fn whole(kind: Kind, values: Vec<i64>) -> Self {
         Self {
             kind,
@@ -180,7 +184,7 @@ impl Values {
         }
     }
 
-    /// Hold floats of a kind.
+    /// Construct floating-point values of the given [`Kind`].
     pub fn float(kind: Kind, values: Vec<f64>) -> Self {
         Self {
             kind,
@@ -188,9 +192,9 @@ impl Values {
         }
     }
 
-    /// Read a column from the little-endian bytes of its kind.
+    /// Decode little-endian bytes into [`Values`] of `kind`.
     pub fn from_bytes(kind: Kind, bytes: &[u8]) -> Self {
-        /// Every value of one fixed-width type, `widen`ed.
+        /// Decode every fixed-width little-endian element and apply `$widen`.
         macro_rules! read {
             ($type:ty, $widen:expr) => {{
                 let (parts, _) = bytes.as_chunks::<{ size_of::<$type>() }>();
@@ -436,25 +440,30 @@ impl Constant {
         }
     }
 
-    /// The column a lone constant becomes: a whole number is `i8`, a float `f8`, a truth `b1`.
+    /// Convert a standalone constant into a column of length `count` (`i8`, `f8`, or `b1`).
     pub fn alone(&self, count: usize) -> Result<Values> {
-        // Beside true-or-false values, every constant keeps its own kind.
-        self.repeat(self.beside(Kind::B1)?, count)
+        match self {
+            Constant::Float(_) => self.repeat(Kind::F8, count),
+            Constant::Whole(_) => self.repeat(Kind::I8, count),
+            Constant::Truth(_) => self.repeat(Kind::B1, count),
+            Constant::Text(text) => Err(problem(format!("\"{text}\" is text, not a number"))),
+            Constant::Missing(key) => Err(lacking(key, "a number")),
+        }
     }
 }
 
-/// A constant as a column beside `beside`, in the kind it takes there.
+/// Broadcast `constant` to a column matching `beside`'s length, using its weak-scalar promoted kind.
 pub(crate) fn adopt(constant: &Constant, beside: &Values) -> Result<Values> {
     constant.repeat(constant.beside(beside.kind)?, beside.len())
 }
 
-/// Bring two columns of equal length to the kind they combine in.
+/// Promote two equal-length columns to their common combined [`Kind`].
 pub(crate) fn together(left: &Values, right: &Values) -> Result<(Values, Values)> {
     let kind = left.kind.with(right.kind);
     Ok((left.convert(kind)?, right.convert(kind)?))
 }
 
-/// Python's remainder, which takes the sign of the divisor (a zero too), from libm's exact `fmod`.
+/// Python-style modulo (result takes the sign of `right`, including signed zero) via `libm::fmod`.
 fn remainder(left: f64, right: f64) -> f64 {
     let rest = libm::fmod(left, right);
     if rest == 0.0 {
@@ -575,12 +584,12 @@ fn apply(operator: Operator, left: &Values, right: &Values) -> Result<Values> {
     }
 }
 
-/// The first event whose list has another length in `a` than in `b`, offsets over the same events.
+/// Find the first event index where jagged offsets `a` and `b` have different list lengths.
 pub(crate) fn differs(a: &[usize], b: &[usize]) -> Option<usize> {
     (0..a.len().min(b.len()).saturating_sub(1)).find(|&e| a[e + 1] - a[e] != b[e + 1] - b[e])
 }
 
-/// Refuse two lists `what` needs alike, at the first event where their lengths differ.
+/// Build an error for two jagged columns with mismatched list lengths (`what` describes the operation).
 pub(crate) fn unlike(a: &[usize], b: &[usize], what: &str) -> Error {
     match differs(a, b) {
         Some(e) => data(
@@ -599,7 +608,7 @@ pub(crate) fn unlike(a: &[usize], b: &[usize], what: &str) -> Error {
     }
 }
 
-/// The lists `offsets` lays out over `values`, a data error among the members being of their event.
+/// Wrap `values` in `Array::Object` with `offsets`, mapping any element-level data error index back to its event index.
 fn listed(offsets: &Arc<Vec<usize>>, values: Result<Values>) -> Result<Array> {
     match values {
         Ok(values) => Ok(Array::Object {
@@ -615,7 +624,7 @@ fn listed(offsets: &Arc<Vec<usize>>, values: Result<Values>) -> Result<Array> {
 }
 
 impl Array {
-    /// One list per event: list `e` is `values[offsets[e]..offsets[e + 1]]`.
+    /// Construct a jagged per-event list array: event `e` occupies `values[offsets[e]..offsets[e + 1]]`.
     pub(crate) fn of_lists(offsets: Vec<usize>, values: Values) -> Array {
         Array::Object {
             offsets: Arc::new(offsets),
@@ -623,7 +632,7 @@ impl Array {
         }
     }
 
-    /// `values` in lists that `offsets` lay out, or one per event without them.
+    /// Construct a jagged array if `offsets` is `Some`, or a flat per-event array if `None`.
     pub(crate) fn laid_out(offsets: Option<&Arc<Vec<usize>>>, values: Values) -> Array {
         match offsets {
             Some(offsets) => Array::Object {
@@ -634,7 +643,7 @@ impl Array {
         }
     }
 
-    /// Its values, unless it is a constant.
+    /// Borrow the underlying [`Values`] buffer, or `None` for a scalar constant.
     pub(crate) fn values(&self) -> Option<&Values> {
         match self {
             Array::Constant(_) => None,
@@ -642,7 +651,7 @@ impl Array {
         }
     }
 
-    /// Where each event's list begins and ends, when it holds lists.
+    /// Borrow the jagged offsets buffer, or `None` for flat arrays and constants.
     pub(crate) fn offsets(&self) -> Option<&Arc<Vec<usize>>> {
         match self {
             Array::Object { offsets, .. } => Some(offsets),
@@ -650,7 +659,7 @@ impl Array {
         }
     }
 
-    /// The same array, each NaN it holds made `QUIET_NAN`: what a machine makes of 0/0 is not the same everywhere.
+    /// Canonicalize all NaNs to `QUIET_NAN` so computed results are bit-identical across CPUs.
     pub fn settled(self) -> Array {
         match self {
             Array::Event(values) => Array::Event(values.settled()),
@@ -662,7 +671,7 @@ impl Array {
         }
     }
 
-    /// The number of events an array covers, when it is not a constant.
+    /// Return the number of events covered by this array, or `None` for a scalar constant.
     pub fn events(&self) -> Option<usize> {
         match self {
             Array::Constant(_) => None,
@@ -671,12 +680,12 @@ impl Array {
         }
     }
 
-    /// Its kind, and whether it holds a list per event; `None` for a fixed value.
+    /// Return `(kind, is_jagged)`, or `None` for a scalar constant.
     pub fn shape(&self) -> Option<(Kind, bool)> {
         Some((self.values()?.kind, self.offsets().is_some()))
     }
 
-    /// Build a list-per-event array, checking that the lists hold exactly the values.
+    /// Build a jagged array from per-event element `counts` and flat `values`, checking total length.
     pub fn object(counts: &[usize], values: Values) -> Result<Array> {
         let mut offsets = vec![0];
         for count in counts {
@@ -690,7 +699,7 @@ impl Array {
         Ok(Array::of_lists(offsets, values))
     }
 
-    /// Give each event's value to every member of that event's list.
+    /// Broadcast per-event scalar `values` to match the jagged element layout defined by `offsets`.
     pub(crate) fn spread(values: &Values, offsets: &[usize]) -> Values {
         let mut positions = Vec::with_capacity(offsets[offsets.len() - 1]);
         for event in 0..offsets.len() - 1 {
@@ -702,7 +711,7 @@ impl Array {
         values.take(&positions)
     }
 
-    /// This array's values `map`ped in its shape; a constant is `fixed`'s.
+    /// Transform `self`'s values while preserving its shape (`fixed` handles constants, `map` handles columns).
     pub(crate) fn map_values(
         &self,
         fixed: impl FnOnce(&Constant) -> Result<Array>,
@@ -715,7 +724,7 @@ impl Array {
         }
     }
 
-    /// An operator between two arrays, a comparison with a field the sample lacks false.
+    /// Apply binary `operator` to `self` and `other`; comparisons with missing sample fields yield `false`.
     pub(crate) fn combine(&self, operator: Operator, other: &Array) -> Result<Array> {
         let compares = !matches!(operator, Operator::And | Operator::Or) && !operator.arithmetic();
         match (self, other) {
@@ -725,7 +734,7 @@ impl Array {
             {
                 return Ok(beside.all(false));
             }
-            // Text beside a column of numbers: never equal, and nothing else.
+            // Text compared to a numeric column is never equal; all other operators are rejected.
             (Array::Constant(Constant::Text(_)), beside)
             | (beside, Array::Constant(Constant::Text(_)))
                 if beside.events().is_some() =>
@@ -746,7 +755,7 @@ impl Array {
         )
     }
 
-    /// One truth value in the shape of this array: one per event, or per member of each list.
+    /// Fill an array matching `self`'s shape with constant boolean `truth`.
     fn all(&self, truth: bool) -> Array {
         let Some(values) = self.values() else {
             return Array::Constant(Constant::Truth(truth));
@@ -755,7 +764,7 @@ impl Array {
         Array::laid_out(self.offsets(), every)
     }
 
-    /// Events `from..to` of this array; a fixed value is the same for all.
+    /// Slice events `from..to` from this array (constants are returned unchanged).
     pub fn rows(&self, from: usize, to: usize) -> Array {
         match self {
             Array::Constant(_) => self.clone(),
@@ -768,7 +777,7 @@ impl Array {
         }
     }
 
-    /// The events at `positions` of this array, in that order; a fixed value is the same for all.
+    /// Gather events at `positions` in order (constants are returned unchanged).
     pub fn picked(&self, positions: &[usize]) -> Array {
         match self {
             Array::Constant(_) => self.clone(),
@@ -786,7 +795,7 @@ impl Array {
         }
     }
 
-    /// The events of every one of `runs`, one after another, of one kind and shape; one run as it is.
+    /// Concatenate event batches `runs` of identical kind and shape into one [`Array`].
     pub fn joined(mut runs: Vec<Array>) -> Result<Array> {
         match runs.len() {
             0 => return Err(problem("There are no runs of events to join")),
@@ -818,23 +827,24 @@ impl Array {
             return Err(differ());
         }
         let values = parts.iter().map(|(values, _)| values);
-        let values = match kind.float() {
-            true => Values::float(
+        let values = if kind.float() {
+            Values::float(
                 kind,
                 values
                     .filter_map(Values::floats)
                     .flatten()
                     .copied()
                     .collect(),
-            ),
-            false => Values::whole(
+            )
+        } else {
+            Values::whole(
                 kind,
                 values
                     .filter_map(Values::wholes)
                     .flatten()
                     .copied()
                     .collect(),
-            ),
+            )
         };
         if !listed {
             return Ok(Array::Event(values));
@@ -847,7 +857,7 @@ impl Array {
         Ok(Array::of_lists(offsets, values))
     }
 
-    /// Every value converted to `kind` (`Values::convert`), a data error naming its event.
+    /// Convert all elements to `kind` (`Values::convert`), attributing any data error to its event index.
     pub fn convert(&self, kind: Kind) -> Result<Array> {
         self.map_values(
             |_| Err(problem("stored needs a column, not a fixed value")),
@@ -855,7 +865,7 @@ impl Array {
         )
     }
 
-    /// Two arrays value by value: `adopt` makes a constant a column, `both` takes two constants, `apply` two columns.
+    /// Combine two arrays elementwise (`adopt` broadcasts constants, `both` combines constants, `apply` combines columns).
     pub(crate) fn zip(
         &self,
         other: &Array,

@@ -1,5 +1,5 @@
-//! `rvr empty` and `rvr refill`: let a pressed file's columns go, keeping the file as the shell of
-//! its study (its header, byte for byte), and press them again from that shell.
+//! `rvr empty` and `rvr refill`: strip column arrays while preserving the header verbatim, and
+//! re-press them later from the embedded study snapshot.
 
 use crate::options::Options;
 use crate::plan::{Asked, At, Choose, On, Place};
@@ -19,7 +19,7 @@ pub(crate) const USAGE: &str = "usage:
       re-press an emptied file's columns from its embedded study and verify checksums;
       relative lock paths resolve from FOLDER (default: FILE's directory)";
 
-/// `rvr empty` with its options: the exit status, the worst of its files'.
+/// Runs `rvr empty` across all specified files and returns the highest exit code.
 pub fn empty_main(options: &Options) -> u8 {
     let force = options.has("--force");
     if !force && !crate::at_terminal() {
@@ -37,7 +37,7 @@ pub fn empty_main(options: &Options) -> u8 {
     code
 }
 
-/// `rvr refill` with its options: the exit status.
+/// Runs `rvr refill` and returns its exit code.
 pub fn refill_main(options: &Options) -> u8 {
     let workers = match crate::options::workers(options) {
         Ok(workers) => workers,
@@ -48,12 +48,10 @@ pub fn refill_main(options: &Options) -> u8 {
     crate::report("refill", refilled.map(|()| 0))
 }
 
-/// Empty `file`, unless it has holes or, without `anyway`, an input differs from its lock; asked
-/// first unless `force`.
+/// Strips column arrays from `file` after checking holes, input agreement (unless `anyway`), and confirmation.
 fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result<(), String> {
     let shown = file.display();
-    // No other writer changes it from before it is read until it is emptied, the question too
-    // (SPEC §8.9, §8.12): the file it names, through a link. Its lock first, as every writer.
+    // Hold the exclusive file lock across inspection, prompt, and replacement (SPEC §8.9, §8.12).
     let locked = crate::locked(file)?;
     crate::hold();
     let reader = locked.reader().map_err(|e| rowver::plain(file, &e))?;
@@ -66,11 +64,11 @@ fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result
         println!("{shown} has no rows, so its arrays hold no bytes: there is nothing to empty.");
         return Ok(());
     }
-    // Emptying lets data go: only of a file you may write (a change that loses nothing is written anew).
+    // Emptying discards array data, so require write permission on the target file itself.
     if let Some(kind) = locked.unwritable() {
         return Err(unwritable(file, kind));
     }
-    // Staged only once it is to be emptied: a file that is not says so, wherever it lies.
+    // Acquire staging lock only after confirming the file is writable and non-empty.
     let held = crate::journal::Staged::lock(locked.path())?;
     let by = reader.header()["made"]["by"]
         .as_str()
@@ -98,7 +96,7 @@ fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result
             return Err(format!("{shown} was not emptied: rvr refill must re-read the inputs, and {} the lock record:{lines}\nPass --anyway to empty it anyway (refill will require restoring the original inputs).", some(changed.len(), "file does not match", "files do not match")));
         }
     }
-    // Written anew and moved over it, the file gives its bytes back only once no other link holds them.
+    // Warn if additional hard links will keep the old array blocks allocated on disk after rename.
     let others = links(locked.path()).saturating_sub(1);
     let (linked, until) = match others {
         0 => (String::new(), String::new()),
@@ -127,15 +125,16 @@ fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result
     let freed = rowver::write::empty(locked).map_err(|e| rowver::plain(file, &e))?;
     drop(held);
     let kept = std::fs::metadata(file).map_or(0, |m| m.len());
-    let signature = match signed {
-        true => ", every checksum and its signature",
-        false => " and every checksum (it is not signed)",
+    let signature = if signed {
+        ", every checksum and its signature"
+    } else {
+        " and every checksum (it is not signed)"
     };
     println!("Emptied {shown}: {} given back{until}; its header ({}) keeps its study{signature}. rvr refill {shown} presses its columns again.", amount(freed), amount(kept));
     Ok(())
 }
 
-/// How many hard links the file at `path` has (1 where that cannot be told).
+/// Returns the hard-link count of `path` (`1` on platforms without `nlink` metadata).
 fn links(path: &Path) -> u64 {
     #[cfg(unix)]
     return std::fs::metadata(path).map_or(1, |m| std::os::unix::fs::MetadataExt::nlink(&m));
@@ -143,7 +142,7 @@ fn links(path: &Path) -> u64 {
     1
 }
 
-/// Why `rvr empty` refuses the file at `file`, which opening to be written met `kind`.
+/// Formats an unwritable-file refusal message for `rvr empty`.
 fn unwritable(file: &Path, kind: std::io::ErrorKind) -> String {
     let (is, fix) = rowver::change::unwritable_said(kind, file);
     format!(
@@ -152,7 +151,7 @@ fn unwritable(file: &Path, kind: std::io::ErrorKind) -> String {
     )
 }
 
-/// A number of bytes as a person reads it.
+/// Formats a byte count using decimal SI units (`bytes`, `kB`, `MB`, `GB`).
 fn amount(bytes: u64) -> String {
     match bytes as f64 {
         b if b >= 1e9 => format!("{:.1} GB", b / 1e9),
@@ -162,15 +161,14 @@ fn amount(bytes: u64) -> String {
     }
 }
 
-/// Press the empty `file`'s columns again from its study, and put them in it when they are what
-/// it records.
+/// Re-presses column arrays for emptied `file` from its embedded study and installs them once verified.
 fn refill(file: &Path, study: Option<&Path>, workers: usize) -> Result<(), String> {
     let shown = file.display();
-    // No other writer writes it while it is refilled (SPEC §7.5.2, §8.12): its lock first.
+    // Hold both the file lock and staging lock for the entire refill (SPEC §7.5.2, §8.12).
     let locked = crate::locked(file)?;
     crate::hold();
     let _held = crate::journal::Staged::lock(locked.path())?;
-    // Beside the file it names, through a link, so that it is moved over it.
+    // Stage sibling files beside the resolved target path so the final rename stays on the same filesystem.
     let real = locked.path().to_path_buf();
     let shell = locked.reader().map_err(|e| rowver::plain(file, &e))?;
     if !shell.empty() {
@@ -195,7 +193,7 @@ fn refill(file: &Path, study: Option<&Path>, workers: usize) -> Result<(), Strin
         staged.display()
     );
     let place = Place::unlocked(base, name, staged.clone(), At::Missing);
-    // The copy pressed beside it is not signed: only its arrays are kept.
+    // Skip signing the temporary press because only its column arrays are copied into `out`.
     let asked = Asked {
         choose: Choose::Recorded(shell.header()["made"]["files"].clone()),
         on: On::Once,
@@ -209,8 +207,7 @@ fn refill(file: &Path, study: Option<&Path>, workers: usize) -> Result<(), Strin
         let _ = std::fs::remove_file(&out);
         format!("{why}\n{shown} is still empty.")
     })?;
-    // The file refilled is checked: when it cannot be put in place it stays, to be moved by hand;
-    // but not over a file another program moved there, which it would replace.
+    // Sync and atomically replace `file`; keep `out` on I/O rename errors, but delete if another writer replaced `file`.
     let synced = std::fs::File::open(&out)
         .and_then(|f| f.sync_all())
         .map_err(rowver::Error::from);
@@ -229,7 +226,7 @@ fn refill(file: &Path, study: Option<&Path>, workers: usize) -> Result<(), Strin
     Ok(())
 }
 
-/// Write at `out` the file refilled with the arrays pressed into `staged`, when their values are what it records, checked; what was done, in words.
+/// Verifies `staged` matches `shell`'s checksums, writes the refilled file to `out`, and validates it.
 fn settle(
     file: &Path,
     (locked, shell): (&rowver::change::Locked, &Reader),
@@ -245,7 +242,7 @@ fn settle(
     let was_signed = was_signed.map(|s| s["key"].as_str().unwrap_or_default());
     let pressed = Reader::open(staged).map_err(|e| rowver::plain(staged, &e))?;
     let (was, now) = (&shell.header()["data"], &pressed.header()["data"]);
-    // The same bytes, wherever this press laid them: each is put back where the file records it.
+    // Exact byte-size and checksum match: restore arrays at their original offsets, preserving the header/signature verbatim.
     let said = if without(was, &["at"]) == without(now, &["at"]) {
         rowver::write::refilled(locked, staged, out).map_err(|e| e.to_string())?;
         match was_signed.map(crate::key::whose) {
@@ -253,7 +250,7 @@ fn settle(
             None => "every column is back, byte for byte as it was; it is not signed".into(),
         }
     } else if placeless(was) == placeless(now) {
-        // The same values compressed otherwise, as by another rvr's zstd: placed anew, signed again.
+        // Identical values but different compressed sizes (e.g. different zstd): rewrite header offsets and re-sign.
         let mut header = shell.header().clone();
         header["data"] = now.clone();
         if let Some(root) = header.as_object_mut() {
@@ -283,12 +280,12 @@ fn settle(
     Ok(said)
 }
 
-/// A data section without where its arrays lie: what two presses of the same values share.
+/// Strips `at` and `size` fields recursively so two `data` objects can be compared by content checksums alone.
 fn placeless(value: &Value) -> Value {
     without(value, &["at", "size"])
 }
 
-/// `value` without the fields named `keys`, at any depth.
+/// Recursively clones `value` omitting any object fields named in `keys`.
 fn without(value: &Value, keys: &[&str]) -> Value {
     match value {
         Value::Object(fields) => fields
@@ -301,7 +298,7 @@ fn without(value: &Value, keys: &[&str]) -> Value {
     }
 }
 
-/// What differs between two data sections, by name: their rows, samples, files, arrays or columns.
+/// Lists which fields or columns differ between `was` and `now` (ignoring `at`/`size`) for diagnostics.
 fn differing(was: &Value, now: &Value) -> Vec<String> {
     let mut names: Vec<String> = ["rows", "samples", "files", "sample", "entry", "sample_cols"]
         .into_iter()

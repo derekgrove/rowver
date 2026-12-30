@@ -1,6 +1,5 @@
-//! What a press works out over one run of a file's entries: the cuts and totals over its chosen
-//! entries, the stored columns over its kept events, gathered by column on their way to the spool,
-//! and the derived columns tried over them (docs/SPEC.md §4.2-§4.6).
+//! Per-chunk evaluation during a press: applies cuts and totals, gathers stored columns for
+//! spooling, and trial-evaluates derived columns over kept events (docs/SPEC.md §4.2-§4.6).
 
 use crate::holes::{Failed, Fault};
 use rowver::write;
@@ -10,20 +9,20 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// One stored column gathered over the kept events of a file, of the kind the Plan gives it.
+/// Buffered values for one stored column across a file's kept events.
 pub(crate) struct Gathered {
-    /// The column's name.
+    /// Column name.
     pub(crate) name: String,
-    /// Its kind, as the Plan gives it.
+    /// Column element type determined by the plan.
     pub(crate) kind: Kind,
-    /// Its values gathered so far, as little-endian bytes.
+    /// Accumulated little-endian element bytes.
     pub(crate) bytes: Vec<u8>,
-    /// For a list column, how many members each kept event holds.
+    /// Per-event element counts for list (jagged) columns.
     pub(crate) counts: Option<Vec<usize>>,
 }
 
 impl Gathered {
-    /// Nothing yet of a column of `kind`, a list per event when `listed`.
+    /// Creates an empty column buffer of type `kind`, storing per-event counts when `listed` is true.
     pub(crate) fn new(name: &str, (kind, listed): (Kind, bool)) -> Self {
         Gathered {
             name: name.to_owned(),
@@ -34,7 +33,7 @@ impl Gathered {
     }
 }
 
-/// Which events one cut lets through: those it does not apply to, and those that pass it.
+/// Evaluates one cut and returns a mask of events that pass (events where `when` is false pass automatically).
 fn lets_through(
     cut: &rvr_recipe::Cut,
     scope: &Scope,
@@ -61,7 +60,7 @@ fn lets_through(
     Ok(pass)
 }
 
-/// Apply the cuts to one run of a file's events, counting what each leaves.
+/// Applies all recipe cuts to one chunk of events, updating cumulative `cutflow` counts.
 pub(crate) fn kept(
     recipe: &Recipe,
     scope: &Scope,
@@ -78,8 +77,7 @@ pub(crate) fn kept(
     Ok(keep)
 }
 
-/// Add every event of `scope` to each total of `[totals]` over the tree read, one at a time in
-/// entry order, so a file's sum does not depend on its runs.
+/// Accumulates all main-tree `[totals]` expressions over `scope` in entry order so sums are independent of chunking.
 pub(crate) fn summed(
     recipe: &Recipe,
     scope: &Scope,
@@ -99,8 +97,7 @@ pub(crate) fn summed(
     Ok(())
 }
 
-/// Add to `sum` every value, in order: one number per entry, and a sum that stays finite (a data
-/// error at the entry whose value makes it not).
+/// Adds each event value from `array` to `sum` in order, returning a data error at the first entry that makes the sum non-finite.
 pub(crate) fn add_to(
     sum: &mut f64,
     name: &str,
@@ -115,15 +112,16 @@ pub(crate) fn add_to(
         let value = values.number(index);
         *sum += value;
         if !sum.is_finite() {
-            let (why, mend) = match value.is_finite() {
-                true => (
+            let (why, mend) = if value.is_finite() {
+                (
                     ", the values adding up past what a double holds",
                     format!("mend [totals] {name} so that its events give smaller values"),
-                ),
-                false => (
+                )
+            } else {
+                (
                     "",
                     "give such events a finite value, as if(isfinite(x), x, 0)".to_owned(),
-                ),
+                )
             };
             return Err(rvr_recipe::data(index, format!("{place}: its sum is not a finite number once this entry's value, {value:?}, is added{why}, and a file holds only finite totals: {mend}")));
         }
@@ -131,19 +129,20 @@ pub(crate) fn add_to(
     Ok(())
 }
 
-/// A stored column over the events of `scope`: worked out, then given the kind the recipe asks it
-/// to be stored as, by the recipe reference's conversion rule.
+/// Evaluates one stored column over `scope`, converts it to its recipe storage type, and canonicalizes bits unless preserved.
 pub(crate) fn stored(
     recipe: &Recipe,
     scope: &Scope,
     (column, expression): &(String, rvr_recipe::Expression),
     events: usize,
 ) -> rvr_recipe::Result<Array> {
-    // An error that begins with the column's name already (a branch of that name that could not be
-    // read) is not named again.
-    let named = |e: rvr_recipe::Error| match e.0.starts_with(&format!("{column}: ")) {
-        true => e,
-        false => e.at(&format!("[columns] {column}")),
+    // Do not repeat the column name if the error already begins with it (e.g., an unreadable branch of the same name).
+    let named = |e: rvr_recipe::Error| {
+        if e.0.starts_with(&format!("{column}: ")) {
+            e
+        } else {
+            e.at(&format!("[columns] {column}"))
+        }
     };
     let array = scope
         .evaluate(expression)
@@ -162,7 +161,7 @@ pub(crate) fn stored(
     })
 }
 
-/// Add every event of a column's values to what the file has gathered; one of another kind than the Plan's is a bug.
+/// Appends one chunk of evaluated column values to `held`, returning an error on a type or shape mismatch.
 pub(crate) fn gather(held: &mut Gathered, column: Array) -> Result<(), String> {
     let (values, offsets) = match &column {
         Array::Event(values) => (values, None),
@@ -196,7 +195,7 @@ pub(crate) fn gather(held: &mut Gathered, column: Array) -> Result<(), String> {
     Ok(())
 }
 
-/// How much each column has gathered: its bytes and its lists.
+/// Records the current `(byte_len, count_len)` checkpoint for each gathered column.
 pub(crate) fn held_lengths(gathered: &[Gathered]) -> Vec<(usize, usize)> {
     gathered
         .iter()
@@ -204,7 +203,7 @@ pub(crate) fn held_lengths(gathered: &[Gathered]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Put each column back to what it had gathered at `before`.
+/// Truncates each gathered column back to its saved `(byte_len, count_len)` checkpoint.
 pub(crate) fn put_back(gathered: &mut [Gathered], before: &[(usize, usize)]) {
     for (held, (bytes, counts)) in gathered.iter_mut().zip(before) {
         held.bytes.truncate(*bytes);
@@ -214,7 +213,7 @@ pub(crate) fn put_back(gathered: &mut [Gathered], before: &[(usize, usize)]) {
     }
 }
 
-/// One run's kept events as an expression reads them: its stored columns, and the derived ones so far.
+/// Column scope over one chunk's kept events (stored columns plus already-evaluated derived columns).
 struct Run(RefCell<BTreeMap<String, Array>>);
 
 impl Columns for Run {
@@ -227,8 +226,8 @@ impl Columns for Run {
     }
 }
 
-/// Work the derived columns out over the events a run kept (`entries`, the file's entries of them),
-/// gathered since `before`: a value one cannot take stops the press naming its entry.
+/// Trial-evaluates derived columns over the chunk's kept events (added since `before`) to catch
+/// data errors with the exact source entry index before flushing to the spool.
 pub(crate) fn derived_tried(
     recipe: &Recipe,
     kinds: &[(Kind, bool)],
@@ -256,7 +255,7 @@ pub(crate) fn derived_tried(
         held.insert(column.name.clone(), array);
     }
     let run = Run(RefCell::new(held));
-    // A total is known only once every event is read: the trial gives it a stand-in.
+    // Totals are only finalized after all events are read, so use placeholder values during trial evaluation.
     let mut sample = sample.clone();
     rowver::rvr::derived::standing_in(&mut sample, recipe);
     for ((name, expression), want) in recipe.derived.iter().zip(kinds) {
@@ -297,8 +296,7 @@ pub(crate) fn derived_tried(
     Ok(())
 }
 
-/// Send what a file has gathered since it last did to the spool, keeping each column's kind:
-/// its columns, then its entry numbers.
+/// Flushes buffered column values and source entry numbers to `spool` at the given `order`.
 pub(crate) fn spooled(
     spool: &write::Spool,
     gathered: &mut [Gathered],

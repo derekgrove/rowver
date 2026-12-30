@@ -1,4 +1,4 @@
-//! Read and check `.rvr` files: a header on opening, the whole file in full validation.
+//! Reading and validation of `.rvr` files: header checks on open, and full file verification.
 
 use crate::write::data_checksum;
 use crate::{invalid, Error, Result, VERSION};
@@ -23,44 +23,45 @@ pub use reader::{Held, Reader};
 pub use snapshot::{study_name, toolchain};
 pub use texts::{derived_kinds, kinds};
 
-/// The eight bytes every `.rvr` file starts and ends with.
+/// Leading and trailing 8-byte magic sequence for `.rvr` files.
 pub const MAGIC: &[u8; 8] = b"\x89RVR\r\n\x1a\n";
 
-/// The kinds of hole a file records (docs/FORMAT.md, "Holes"); a reader refuses any other.
+/// Allowed hole kind strings in file metadata (docs/FORMAT.md §6.2).
 pub const HOLE_KINDS: [&str; 5] = ["unreachable", "damaged", "gone", "changed", "refused"];
 
-/// Standard suggestion for files that fail format validation.
+/// Standard remediation hint for format validation failures.
 pub(crate) const MEND: &str =
     "re-press the study with rvr press so the file conforms to docs/FORMAT.md";
 
-/// Suggestion when a file's `[derived]` block fails validation.
+/// Standard remediation hint for `[derived]` validation failures.
 pub(crate) const DERIVED_MEND: &str =
     "Fix [derived] in the study's recipe.toml and re-press the study.";
 
-/// Entries `[first, last)` of one file's tree that a press chose but could not read.
+/// Entry range `[first, last)` in a source tree that was selected during pressing but unreadable.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Hole {
-    /// The sample the file is of.
+    /// Sample name containing the file.
     pub sample: String,
-    /// The file, as `data.files` names it.
+    /// Source file path as recorded in `data.files`.
     pub file: String,
-    /// The first entry of the hole.
+    /// Inclusive starting entry index of the hole.
     pub first: u64,
-    /// The entry after its last.
+    /// Exclusive ending entry index of the hole.
     pub last: u64,
-    /// One of `HOLE_KINDS`.
+    /// Failure category (one of `HOLE_KINDS`).
     pub kind: String,
-    /// What failed, for a person.
+    /// Human-readable error message from the failed read.
     pub why: String,
 }
 
-/// Whether a press read a file of `chosen` entries, `in_holes` of them lost, and so it holds the totals (FORMAT.md §6).
+/// Returns whether a source file with `chosen` selected entries (`in_holes` lost) was actually
+/// read and therefore contributes `[totals]` (docs/FORMAT.md §6).
 pub fn read_file(chosen: u64, in_holes: u64, random: bool) -> bool {
-    // Choosing none, all or the first N opens a file of no entries; a random choice opens none.
+    // Non-random modes still open zero-entry files; random sampling skips files with zero chosen entries.
     chosen > in_holes || (chosen == 0 && !random)
 }
 
-/// Every hole a checked header records, in the order of `data.files`, then of entries.
+/// Collects all holes recorded in a validated header, ordered by `data.files` then entry range.
 pub fn holes(header: &Value) -> Vec<Hole> {
     let files = header["data"]["files"].as_array().into_iter().flatten();
     files
@@ -86,22 +87,22 @@ pub fn holes(header: &Value) -> Vec<Hole> {
         .collect()
 }
 
-/// What full validation found of a valid file.
+/// Summary returned by full file validation (`validate_file`).
 #[derive(Debug, Clone, Serialize)]
 pub struct Validated {
-    /// How many rows it has.
+    /// Total row count in the file.
     pub rows: usize,
-    /// How many stored columns it has.
+    /// Number of stored data columns.
     pub columns: usize,
-    /// How many derived columns it has, each worked out and checked (over no rows when empty).
+    /// Number of derived columns evaluated and verified (over zero rows if empty).
     pub derived: usize,
-    /// Whether the file is empty: its header alone, every fact of which is checked.
+    /// True if column arrays have been stripped (header-only file).
     pub empty: bool,
-    /// Its header.
+    /// Parsed and validated header JSON.
     pub header: Value,
 }
 
-/// Validate a file in full (docs/FORMAT.md §12), one column at a time, its derived columns worked out.
+/// Performs full `.rvr` validation (docs/FORMAT.md §12), verifying header, arrays, and derived columns.
 pub fn validate_file(path: impl AsRef<Path>) -> Result<Validated> {
     let path = path.as_ref();
     let (file, size, text, seen) = head(path)?;
@@ -111,7 +112,7 @@ pub fn validate_file(path: impl AsRef<Path>) -> Result<Validated> {
     let empty = length == 0 && end > 0;
     let reads = identity::choices(&header)?;
     let worked = texts::validate(&header, &reads)?;
-    // The arrays and derived columns are read through the handle the file was checked through.
+    // Reuse the validated handle for all array and derived-column reads.
     let file = Reader::of(path, file, seen, header.clone(), 8, length as u64);
     if !empty {
         read_body(&file, &reads, &worked)?;
@@ -131,10 +132,9 @@ pub fn validate_file(path: impl AsRef<Path>) -> Result<Validated> {
     })
 }
 
-/// The file at `path` opened to read, its length, and its length and time of change; a folder is
-/// refused as `IsADirectory`.
+/// Opens `path` for reading, rejecting directories and files currently locked by this process.
 pub(crate) fn opened(path: &Path) -> Result<(crate::change::Handle, usize, reader::Stamp)> {
-    // Looked for before it is opened, so that a refusal leaves no descriptor behind.
+    // Check lock registry before opening so a rejection does not open an extra file descriptor.
     crate::change::unheld_at(path)?;
     let file = crate::change::Handle::new(crate::change::unheld(std::fs::File::open(path)?, path)?);
     if file.metadata()?.is_dir() {
@@ -145,30 +145,29 @@ pub(crate) fn opened(path: &Path) -> Result<(crate::change::Handle, usize, reade
     Ok((file, size, seen))
 }
 
-/// How many derived columns a checked header records.
+/// Returns the number of derived columns listed in a validated header.
 fn listed_derived(header: &Value) -> usize {
     items(&header["derived"]["columns"]).len()
 }
 
-/// A file's header as the file holds it: the JSON text between its arrays and its length, unchecked.
+/// Reads the raw, unchecked JSON header bytes from `path`.
 pub fn header_text(path: impl AsRef<Path>) -> Result<Vec<u8>> {
     head(path.as_ref()).map(|(_, _, text, _)| text)
 }
 
-/// The file at `path` opened and its header read: the file, its length, the header's text, and the
-/// file's length and time of change as it was opened.
+/// Opens `path` and consistently reads its raw JSON header bytes along with its initial file stamp.
 pub(crate) fn head(path: &Path) -> Result<(crate::change::Handle, usize, Vec<u8>, reader::Stamp)> {
     let (file, size, seen) = opened(path)?;
     let text = headed(path, &file, size, &seen)?;
     Ok((file, size, text, seen))
 }
 
-/// The header's text of the file at `path`, opened as `file` (`size` bytes, `seen`), as `agreed` reads it.
+/// Reads the raw header bytes of an open file with concurrent-modification detection via `agreed`.
 fn headed(path: &Path, file: &std::fs::File, size: usize, seen: &reader::Stamp) -> Result<Vec<u8>> {
     agreed(path, file, seen, || framed_text(file, size))
 }
 
-/// The header's text of `file`, `size` bytes long, its frame checked.
+/// Verifies outer `.rvr` framing and reads the raw JSON header bytes from `file`.
 fn framed_text(file: &std::fs::File, size: usize) -> Result<Vec<u8>> {
     let start = frame(file, size)?;
     let mut text = vec![0; size - 12 - start];
@@ -176,10 +175,8 @@ fn framed_text(file: &std::fs::File, size: usize) -> Result<Vec<u8>> {
     Ok(text)
 }
 
-/// What `read` reads of the file at `path` (opened as `file`, `seen`), taken when two reads in a
-/// row agree, no journal beside it between them (docs/SPEC.md §8.12): a read torn by a change
-/// cannot agree with one made after it, and while it is made its journal is there. Read three
-/// times at most: the file changed while it was read when no two agree.
+/// Runs `read` until two consecutive reads agree without any intervening journal or file change
+/// (docs/SPEC.md §8.12). Retries at most twice before reporting concurrent modification.
 fn agreed<T: PartialEq>(
     path: &Path,
     file: &std::fs::File,
@@ -203,15 +200,14 @@ fn agreed<T: PartialEq>(
     Err(reader::changed(path))
 }
 
-/// The file at `path` opened and its frame checked (docs/FORMAT.md §1), as `agreed` reads it: the
-/// file, its length, and where its header starts.
+/// Opens `path` and returns its handle, byte length, and validated header start offset.
 pub(crate) fn framed(path: &Path) -> Result<(crate::change::Handle, usize, usize)> {
     let (file, size, seen) = opened(path)?;
     let start = agreed(path, &file, &seen, || frame(&file, size))?;
     Ok((file, size, start))
 }
 
-/// Message when a reader encounters a file actively locked by a writer.
+/// Error when a reader encounters a file actively locked by a writer.
 fn busy(path: &Path) -> crate::Error {
     invalid(format!(
         "{} is locked by another writer: wait for it to finish, then reopen it",
@@ -219,7 +215,7 @@ fn busy(path: &Path) -> crate::Error {
     ))
 }
 
-/// Verify the file at `path` was not modified concurrently and has no leftover journal.
+/// Verifies `path` was not modified concurrently and has no active or leftover rollback journal.
 fn settled(path: &Path, file: &std::fs::File, seen: &reader::Stamp) -> Result<()> {
     let journal = crate::change::journal(&crate::change::resolved(path));
     if journal.exists() {
@@ -233,9 +229,10 @@ fn settled(path: &Path, file: &std::fs::File, seen: &reader::Stamp) -> Result<()
             )),
         });
     }
-    match reader::stamp(file).ok().as_ref() == Some(seen) {
-        true => Ok(()),
-        false => Err(reader::changed(path)),
+    if reader::stamp(file).ok().as_ref() == Some(seen) {
+        Ok(())
+    } else {
+        Err(reader::changed(path))
     }
 }
 
@@ -273,7 +270,7 @@ const EMPTY: &str = "file is empty (column arrays stripped by rvr empty): run rv
 /// Message when a file lacks the leading `.rvr` magic bytes.
 const NOT_RVR: &str = "not an .rvr file (missing leading .rvr magic bytes)";
 
-/// Refuse a header of another version, saying what to do.
+/// Validates that `header["rowver"]` equals `VERSION`.
 fn version(header: &Value) -> Result<()> {
     match header.get("rowver").and_then(Value::as_u64) {
         Some(VERSION) => Ok(()),
@@ -284,10 +281,10 @@ fn version(header: &Value) -> Result<()> {
     }
 }
 
-/// The top level's own keys; any other is a tool's.
+/// Format-reserved top-level header keys; all other top-level keys are tool keys.
 pub(crate) const TOP: [&str; 5] = ["rowver", "data", "made", "derived", "signature"];
 
-/// A whole number with its thousands apart by commas: `50,000`.
+/// Formats an integer with ASCII comma thousands separators (e.g. `50,000`).
 pub fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
@@ -300,7 +297,7 @@ pub fn grouped(n: u64) -> String {
     out
 }
 
-/// Entries `[first, last)` in words, as every tool here writes a run: `entries 50,000 to 99,999`, or `entry 7`.
+/// Formats a half-open entry range `[first, last)` for user output (`entry 7` or `entries 50,000 to 99,999`).
 pub fn span(first: u64, last: u64) -> String {
     match last.saturating_sub(first) {
         1 => format!("entry {}", grouped(first)),
@@ -312,7 +309,7 @@ pub fn span(first: u64, last: u64) -> String {
     }
 }
 
-/// Each tool key a header's text holds, by name, and where its object's bytes lie there, unparsed (docs/FORMAT.md §11).
+/// Scans raw header JSON bytes for top-level tool keys and returns their names and value byte ranges (docs/FORMAT.md §11).
 pub fn tool_texts(text: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>> {
     let members = crate::json::members(text).ok_or_else(|| invalid("header is not a JSON object (docs/FORMAT.md §1): the file is corrupt; re-copy or re-press it"))?;
     let named = members
@@ -323,7 +320,7 @@ pub fn tool_texts(text: &[u8]) -> Result<Vec<(String, std::ops::Range<usize>)>> 
         .collect())
 }
 
-/// The names of a header's tool keys (docs/FORMAT.md §11), in its order, nothing cloned.
+/// Iterates over the top-level tool key names in `header` in header order (docs/FORMAT.md §11).
 pub fn tool_names(header: &Value) -> impl Iterator<Item = &str> {
     header
         .as_object()
@@ -333,15 +330,14 @@ pub fn tool_names(header: &Value) -> impl Iterator<Item = &str> {
         .filter(|key| !TOP.contains(key))
 }
 
-/// The tool keys of a header (docs/FORMAT.md §11): every top-level key that is not the format's.
+/// Clones all top-level tool keys from `header` into a map (docs/FORMAT.md §11).
 pub fn tool_keys(header: &Value) -> Map<String, Value> {
     tool_names(header)
         .map(|key| (key.to_owned(), header[key].clone()))
         .collect()
 }
 
-/// The format's key that `key`, not one of them, is a slip of (docs/FORMAT.md §11): ignoring
-/// case, at most one edit from it, a swap of two neighbours counting as one.
+/// Returns the reserved key if `key` is within Damerau-Levenshtein distance 1 (case-insensitive) of one (docs/FORMAT.md §11).
 fn slip(key: &str) -> Option<&'static str> {
     let lower = key.to_lowercase();
     TOP.iter()
@@ -349,7 +345,7 @@ fn slip(key: &str) -> Option<&'static str> {
         .copied()
 }
 
-/// Whether `name` is a tool key's name: one or more ASCII letters, digits, `_`, `-` and `.`.
+/// Returns whether `name` contains only valid tool key characters (ASCII alphanumeric, `_`, `-`, `.`).
 fn tool_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -357,16 +353,14 @@ fn tool_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Where the arrays a header lays out end, checked to fill the `length` bytes from byte 8 to the
-/// header (or none: an empty file): what a change in place writes after.
+/// Validates array layout and checks that arrays fill `length` bytes (or `0` for an empty file).
 pub(crate) fn placed(header: &Value, length: usize) -> Result<u64> {
     let end = arrays::layout(&header["data"])?;
     arrays::fill(end, length)?;
     Ok(end)
 }
 
-/// Where the arrays a header lays out end, after byte 8, and each one's `at` and `size`, in the
-/// order of its records.
+/// Returns the total array end offset and `(at, size)` spans of all arrays in record order.
 pub(crate) fn spans(header: &Value) -> Result<(u64, Vec<(u64, u64)>)> {
     let end = arrays::layout(&header["data"])?;
     let spans = arrays::records(&header["data"])
@@ -381,7 +375,7 @@ pub(crate) fn spans(header: &Value) -> Result<(u64, Vec<(u64, u64)>)> {
     Ok((end, spans))
 }
 
-/// Refuse `key` as a tool key's name, saying why, when it is not one (docs/FORMAT.md §11).
+/// Validates that `key` is a legal tool key name (docs/FORMAT.md §11).
 pub fn tool_key(key: &str) -> Result<()> {
     not_own(key)?;
     if let Some(near) = slip(key) {
@@ -393,26 +387,26 @@ pub fn tool_key(key: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuse `key`, saying why, when it is one of the format's own keys (docs/FORMAT.md §2, §11).
+/// Rejects `key` if it is one of the format-reserved top-level keys (docs/FORMAT.md §2, §11).
 pub(crate) fn not_own(key: &str) -> Result<()> {
-    match TOP.contains(&key) {
-        true => Err(invalid(format!("{key:?} is a reserved format key, not a tool key (docs/FORMAT.md §2, §11): choose a distinct tool key name"))),
-        false => Ok(()),
+    if TOP.contains(&key) {
+        Err(invalid(format!("{key:?} is a reserved format key, not a tool key (docs/FORMAT.md §2, §11): choose a distinct tool key name")))
+    } else {
+        Ok(())
     }
 }
 
-/// Parse a header's text and check every fact docs/FORMAT.md §12 checks "On opening" but that the arrays fill the file.
+/// Strictly parses and validates header JSON per docs/FORMAT.md §12 ("On opening"), excluding file-size array fill.
 pub fn checked_header(text: &[u8]) -> Result<Value> {
     checked(text).map(|(header, _)| header)
 }
 
-/// `checked_header` of a header about to be written, saying what in what it was given to change:
-/// where the arrays its records lay out end.
+/// Validates a candidate header before writing and returns the byte offset where its arrays end.
 pub fn checked_to_write(text: &[u8]) -> Result<u64> {
     checked(text).map(|(_, end)| end).map_err(to_write)
 }
 
-/// What `checked` refuses in a header about to be written, said as what in what it was given to change.
+/// Rewrites header validation errors for newly constructed headers to point at the writer's input.
 pub(crate) fn to_write(e: Error) -> Error {
     match e {
         Error::Breaks { fact, under: Some(key), .. } if !TOP.contains(&key.as_str()) => invalid(format!("new header violates docs/FORMAT.md §1: {fact}, under tool key {key:?}: update that tool key's data to conform to §1")),
@@ -422,14 +416,14 @@ pub(crate) fn to_write(e: Error) -> Error {
     }
 }
 
-/// `checked_header`, and where the arrays its records lay out end.
+/// Strictly parses and validates header JSON, returning `(header, arrays_end)`.
 fn checked(text: &[u8]) -> Result<(Value, u64)> {
     let header = crate::json::strict(text)?;
     let end = checks(&header)?;
     Ok((header, end))
 }
 
-/// How a header error caused by a tool key can be resolved for `path`.
+/// Formats remediation advice for inspecting or dropping an invalid tool key on `path`.
 pub(crate) fn dropping(path: Option<&std::path::Path>) -> String {
     let on = crate::in_command(path);
     format!(
@@ -437,7 +431,7 @@ pub(crate) fn dropping(path: Option<&std::path::Path>) -> String {
     )
 }
 
-/// Validate a parsed JSON header (`json::strict`) and return the byte offset where arrays end.
+/// Validates a parsed JSON header (`json::strict`) and returns the byte offset where arrays end.
 fn checks(header: &Value) -> Result<u64> {
     let root = header
         .as_object()
@@ -458,11 +452,12 @@ fn checks(header: &Value) -> Result<u64> {
             return Err(tool(format!("top-level key {key:?} is neither a format field nor a valid tool key name (ASCII letters, digits, _, -, .; docs/FORMAT.md §11)")));
         }
         if key != "rowver" && !value.is_object() {
-            return Err(match TOP.contains(&key.as_str()) {
-                true => invalid(format!(
+            return Err(if TOP.contains(&key.as_str()) {
+                invalid(format!(
                     "{key} must be an object (docs/FORMAT.md §2, §11): {MEND}"
-                )),
-                false => tool(format!("{key} must be an object (docs/FORMAT.md §2, §11)")),
+                ))
+            } else {
+                tool(format!("{key} must be an object (docs/FORMAT.md §2, §11)"))
             });
         }
     }
@@ -505,18 +500,16 @@ fn checks(header: &Value) -> Result<u64> {
     Ok(end)
 }
 
-/// What the chunks of a column's array by row are put into as they are read.
+/// Per-column accumulator used while streaming chunks during full validation.
 enum Body {
-    /// A flat column's facts, made again from its values.
+    /// Recomputed statistics for a flat column.
     Flat(crate::write::facts::Facts),
-    /// A list column's offsets, put together but not kept.
+    /// Stitched chunk lengths for a jagged column's offsets array.
     Lists(reader::Stitched),
 }
 
-/// Check every array of a checked file a chunk at a time (docs/FORMAT.md §12): each chunk against
-/// its table, the sample index and entries against the samples and files, list offsets, `b1`
-/// values, and every flat column's facts made again from its values; every array but the list
-/// columns' content in one pool of threads, then the content, whose chunks' members the offsets give.
+/// Streams and verifies every array chunk (docs/FORMAT.md §12): chunk tables, sample/entry
+/// ordering, jagged offsets, `b1` bounds, canonical NaNs on computed columns, and flat column stats.
 fn read_body(file: &Reader, reads: &identity::Reads, worked: &[bool]) -> Result<()> {
     let header = file.header();
     let data = &header["data"];
@@ -526,9 +519,7 @@ fn read_body(file: &Reader, reads: &identity::Reads, worked: &[bool]) -> Result<
     let mut check = identity::Rows::new(header, reads)?;
     let row = |key: &str, kind| (&data[key], kind, format!("data.{key}"), (&per[..]).into());
     let mut arrays: Vec<reader::Whole> = vec![row("sample", "i4"), row("entry", "i8")];
-    // Each column with its place among `arrays`, and what each array after the first two is put
-    // into, with the first column it holds: list columns that share one offsets array
-    // (docs/FORMAT.md §7) check it once.
+    // Map each column to its index in `arrays`; jagged columns sharing an offsets array check it once.
     let mut columns = Vec::new();
     let mut bodies: Vec<(usize, Body)> = Vec::new();
     for (c, record) in list(data, "data", "cols")?.iter().enumerate() {
@@ -580,14 +571,15 @@ fn read_body(file: &Reader, reads: &identity::Reads, worked: &[bool]) -> Result<
     file.each_chunks(&contents, None, &mut |a, _, values, _| {
         let (_, kind, place, _) = &contents[a];
         truth(&values, kind, place)?;
-        match quieted[a] {
-            true => quiet(&values, kind, place),
-            false => Ok(()),
+        if quieted[a] {
+            quiet(&values, kind, place)
+        } else {
+            Ok(())
         }
     })
 }
 
-/// Refuse a NaN other than the one quiet NaN in a worked-out float column.
+/// Rejects any non-canonical NaN bit pattern in a computed floating-point column.
 fn quiet(values: &[u8], kind: &str, place: &str) -> Result<()> {
     let Some((w, one)) = crate::numeric::quiet_nan(kind) else {
         return Ok(());
@@ -612,7 +604,7 @@ fn quiet(values: &[u8], kind: &str, place: &str) -> Result<()> {
     }
 }
 
-/// Refuse a `b1` value that is not 0 or 1.
+/// Rejects any `b1` byte value other than `0` or `1`.
 fn truth(values: &[u8], kind: &str, place: &str) -> Result<()> {
     match crate::numeric::untrue(kind, values) {
         Some(byte) => Err(invalid(format!(
@@ -622,12 +614,12 @@ fn truth(values: &[u8], kind: &str, place: &str) -> Result<()> {
     }
 }
 
-/// A record's member `key`, refused when missing; `place` is where the record is.
+/// Returns required field `key` from object `value` at diagnostic path `place`.
 fn field<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a Value> {
     value.get(key).ok_or_else(|| missing(place, key))
 }
 
-/// The refusal of a record at `place` without its member `key`.
+/// Builds a missing-field error for `place.key`.
 fn missing(place: &str, key: &str) -> Error {
     invalid(format!(
         "{} is missing (docs/FORMAT.md): {MEND}",
@@ -635,19 +627,21 @@ fn missing(place: &str, key: &str) -> Error {
     ))
 }
 
-/// The members of a list, or none when `value` is no list.
+/// Returns the elements of a JSON array, or an empty slice if `value` is not an array.
+#[doc(hidden)]
 pub fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-/// The names of the records of a header list, in order.
+/// Iterates over the `"name"` strings of objects in a JSON array, in order.
+#[doc(hidden)]
 pub fn names(list: &Value) -> impl Iterator<Item = &str> {
     items(list)
         .iter()
         .filter_map(|record| record["name"].as_str())
 }
 
-/// `place.key`, or `key` at the top level.
+/// Formats `place.key`, or bare `key` at the top level.
 fn at(place: &str, key: &str) -> String {
     match place {
         "" => key.into(),
@@ -655,33 +649,34 @@ fn at(place: &str, key: &str) -> String {
     }
 }
 
-/// A member that must be an object.
+/// Returns required JSON object field `key` under `place`.
 fn object<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a Value> {
     let member = field(value, place, key)?;
-    match member.is_object() {
-        true => Ok(member),
-        false => Err(invalid(format!(
+    if member.is_object() {
+        Ok(member)
+    } else {
+        Err(invalid(format!(
             "{} must be an object: {MEND}",
             at(place, key)
-        ))),
+        )))
     }
 }
 
-/// A member that must be a list.
+/// Returns required JSON array field `key` under `place`.
 fn list<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a Vec<Value>> {
     field(value, place, key)?
         .as_array()
         .ok_or_else(|| invalid(format!("{} must be a list: {MEND}", at(place, key))))
 }
 
-/// A member that must be text.
+/// Returns required JSON string field `key` under `place`.
 fn text<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a str> {
     field(value, place, key)?
         .as_str()
         .ok_or_else(|| invalid(format!("{} must be text: {MEND}", at(place, key))))
 }
 
-/// A member that must be nonempty text.
+/// Returns required non-empty JSON string field `key` under `place`.
 fn nonempty<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a str> {
     match text(value, place, key)? {
         "" => Err(invalid(format!(
@@ -692,31 +687,32 @@ fn nonempty<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a str> {
     }
 }
 
-/// A count, as every count of the format is: a whole number written as one, from 0 to 2^63 − 1.
+/// Extracts an integer count in `0..=i64::MAX`, written without decimal point or exponent.
 fn whole_count(value: &Value) -> Option<u64> {
     crate::json::natural(value).filter(|n| *n <= i64::MAX as u64)
 }
 
-/// A member that must be a count.
+/// Returns required integer count field `key` under `place`.
 fn count(value: &Value, place: &str, key: &str) -> Result<usize> {
     whole_count(field(value, place, key)?)
         .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| invalid(format!("{} must be a whole number from 0 to 2^63 − 1, written without a fraction or an exponent (docs/FORMAT.md §1): {MEND}", at(place, key))))
 }
 
-/// A record's `sha256`: 64 lowercase hexadecimal characters.
+/// Validates and returns the 64-character lowercase hex `sha256` field of `value`.
 fn checksum<'a>(value: &'a Value, place: &str) -> Result<&'a str> {
     let hash = text(value, place, "sha256")?;
-    match crate::study::hex(hash, 64) {
-        true => Ok(hash),
-        false => Err(invalid(format!(
+    if crate::study::hex(hash, 64) {
+        Ok(hash)
+    } else {
+        Err(invalid(format!(
             "{} must be 64 lowercase hexadecimal characters (docs/FORMAT.md §8): {MEND}",
             at(place, "sha256")
-        ))),
+        )))
     }
 }
 
-/// Require a record to hold exactly these fields, of which `optional` may be left out.
+/// Validates that JSON object `value` has no unknown keys and contains every non-optional key in `keys`.
 fn exactly(value: &Value, place: &str, keys: &[&str], optional: &[&str]) -> Result<()> {
     let held = value
         .as_object()

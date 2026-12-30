@@ -1,7 +1,6 @@
-//! What a press shows while it reads. On a terminal, one bar per sample (its entries read of those
-//! chosen), redrawn at most 5 times a second by a thread of its own from counters the readers add
-//! to once per run of entries, with what was said meanwhile (a wait, a hole) printed above the
-//! bars; elsewhere (a log, a batch job), one line per file read, as it finishes, with its holes.
+//! Press progress display. On a terminal, a background thread redraws per-sample progress bars
+//! at up to 5 Hz from atomic counters updated per chunk, printing retry/hole messages above the
+//! bars; when stdout is not a terminal, prints one summary line per completed file instead.
 
 use rowver::parallel::lock;
 use std::io::{IsTerminal, Write};
@@ -10,50 +9,47 @@ use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// How often the bars are redrawn, and the terminal's size asked again; how wide a line and a bar
-/// may be (a long name takes room from the bar, so every line fits in 80 columns); and how many
-/// samples get a bar of their own.
+/// Redraw interval, resize-poll cadence, max line width, `(min, max)` bar width, and max visible bars.
 const EVERY: Duration = Duration::from_millis(200);
 const RESIZED: u32 = 10;
 const LINE: usize = 79;
 const WIDE: (usize, usize) = (10, 20);
 const SHOWN: usize = 10;
 
-/// What the readers of one press count, for the bars.
+/// Shared atomic progress counters updated by worker threads during a press.
 pub struct Counts {
-    /// Each sample's name, and the entries chosen of it.
+    /// `(name, chosen_entries)` for each sample.
     samples: Vec<(String, u64)>,
-    /// Each sample's entries read, or found to be in holes, and whether a file of it has begun.
+    /// Per-sample processed entry counts (read or accounted for by holes) and started flags.
     done: Vec<AtomicU64>,
     begun: Vec<AtomicBool>,
     kept: AtomicU64,
-    /// The bytes read from every file, which each file adds to as it reads.
+    /// Total bytes read across all input files.
     pub bytes: Arc<AtomicU64>,
     holes: AtomicUsize,
-    /// Whether these are drawn as bars.
+    /// Whether live terminal progress bars are currently active.
     drawn: AtomicBool,
 }
 
 impl Counts {
-    /// `entries` of sample `sample` read (or found in holes), keeping `kept`.
+    /// Records `entries` processed (read or holed) and `kept` events retained for `sample`.
     pub fn ran(&self, sample: usize, entries: u64, kept: u64) {
         self.done[sample].fetch_add(entries, Ordering::Relaxed);
         self.kept.fetch_add(kept, Ordering::Relaxed);
     }
 
-    /// A hole found.
+    /// Increments the total hole count.
     pub fn holed(&self) {
         self.holes.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// A file of sample `sample` begun.
+    /// Marks `sample` as having started reading at least one file.
     pub fn begin(&self, sample: usize) {
         self.begun[sample].store(true, Ordering::Relaxed);
     }
 }
 
-/// The bars on the terminal: what they show, since when, how big the terminal is (rows, columns),
-/// and how wide each line they took is.
+/// Active terminal bar state: counters, start time, terminal `(rows, cols)`, and last rendered line widths.
 struct Drawn {
     counts: Arc<Counts>,
     started: Instant,
@@ -61,17 +57,17 @@ struct Drawn {
     lines: Vec<usize>,
 }
 
-/// The bars of the press under way, when there are bars.
+/// Global handle to the active terminal progress bars, if any.
 static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
 
-/// A file read, as one line: said unless these counts are drawn as bars, which show it instead.
+/// Prints a per-file completion line when live progress bars are not active.
 pub fn file(counts: &Counts, line: &str) {
     if !counts.drawn.load(Ordering::Relaxed) {
         say(line);
     }
 }
 
-/// Print a line above the bars while there are bars, panicking as `println!` does on a closed pipe.
+/// Prints `line` cleanly above any active progress bars (panicking on broken stdout like `println!`).
 pub fn say(line: &str) {
     let mut drawn = lock(&DRAWN);
     let mut out = std::io::stdout().lock();
@@ -87,8 +83,7 @@ pub fn say(line: &str) {
     }
 }
 
-/// What moves up over the lines last drawn (each as many rows as it takes at the terminal's width
-/// now) and clears them and what follows.
+/// Builds ANSI escape sequences to move up over the last drawn frame and clear to end of screen.
 fn clear(drawn: &Drawn) -> String {
     let columns = drawn.size.1.max(1);
     let rows: usize = drawn
@@ -102,7 +97,7 @@ fn clear(drawn: &Drawn) -> String {
     }
 }
 
-/// How wide the names and the bars of these samples (name, chosen) are drawn, to fit in `line`.
+/// Computes `(name_width, bar_width)` so every sample bar fits within `line` columns.
 fn widths(samples: &[(&str, u64)], line: usize) -> (usize, usize) {
     let numbers = samples
         .iter()
@@ -115,12 +110,15 @@ fn widths(samples: &[(&str, u64)], line: usize) -> (usize, usize) {
     (name, room.saturating_sub(name).clamp(WIDE.0, WIDE.1))
 }
 
-/// `done` of `chosen` as a bar `wide` across and a percent: full, and 100, only when all are done.
+/// Renders a progress bar of width `wide` and percentage for `done` of `chosen`, reaching full/100% only when complete.
 pub fn cells(done: u64, chosen: u64, wide: usize) -> (String, f64) {
     let (full, percent) = if done < chosen {
         let part = done as f64 / chosen as f64;
         let full = (part * wide as f64).floor() as usize;
-        (full.min(wide - 1), (part * 100.0).floor().min(99.0))
+        (
+            full.min(wide.saturating_sub(1)),
+            (part * 100.0).floor().min(99.0),
+        )
     } else {
         (wide, 100.0)
     };
@@ -128,7 +126,7 @@ pub fn cells(done: u64, chosen: u64, wide: usize) -> (String, f64) {
     (cells, percent)
 }
 
-/// One sample's bar, `wide` across: its name (in `width`), the percent, its entries done of chosen.
+/// Formats one sample's progress line with truncated name, bar, percentage, and entry counts.
 fn bar(name: &str, done: u64, chosen: u64, (width, wide): (usize, usize)) -> String {
     let (cells, percent) = cells(done, chosen, wide);
     let mut name = name.to_string();
@@ -143,20 +141,19 @@ fn bar(name: &str, done: u64, chosen: u64, (width, wide): (usize, usize)) -> Str
     format!("  {name:width$}  {cells} {percent:>3.0}%  {done} / {chosen}")
 }
 
-/// The bars and the line under them, each cut to the terminal's width, as many bars as fit in its
-/// height; noted in `drawn` (each line's width), to be cleared before the next.
+/// Renders the current progress frame and records each line's display width for subsequent clearing.
 fn draw(drawn: &mut Drawn) -> String {
     let frame = frame(drawn);
     drawn.lines = frame.lines().map(|line| line.chars().count()).collect();
     frame
 }
 
-/// How far one sample is.
+/// Snapshot of one sample's progress for rendering a frame.
 struct Sample<'a> {
     name: &'a str,
     done: u64,
     chosen: u64,
-    /// Whether a file of it has begun.
+    /// True once any file of this sample has started reading.
     begun: bool,
 }
 
@@ -166,14 +163,14 @@ impl Sample<'_> {
     }
 }
 
-/// The text of the bars and the line under them.
+/// Formats all visible progress bars and the summary footer line.
 fn frame(drawn: &Drawn) -> String {
     let counts = &drawn.counts;
     let seconds = drawn.started.elapsed().as_secs_f64();
     let (rows, columns) = drawn.size;
     let line = LINE.min(columns.saturating_sub(1));
     let fits = |text: String| -> String { text.chars().take(line).collect() };
-    // A sample this press reads nothing of has no bar.
+    // Omit samples with zero selected entries.
     let samples: Vec<Sample> = counts
         .samples
         .iter()
@@ -189,16 +186,15 @@ fn frame(drawn: &Drawn) -> String {
             }
         })
         .collect();
-    // With more samples than fit, those under way get a bar, then the next to come, and the rest
-    // a line; the widths are of every sample, so they hold as samples come and go.
+    // When more samples exist than fit on screen, show active samples first, then pending ones,
+    // and summarize the rest on one line; compute column widths over all samples so bars stay aligned.
     let room = SHOWN.min(rows.saturating_sub(5)).max(1);
-    let shown: Vec<&Sample> = match samples.len() > room {
-        true => {
-            let under_way = samples.iter().filter(|sample| sample.under_way());
-            let to_come = samples.iter().filter(|sample| !sample.begun);
-            under_way.chain(to_come).take(room - 1).collect()
-        }
-        false => samples.iter().collect(),
+    let shown: Vec<&Sample> = if samples.len() > room {
+        let under_way = samples.iter().filter(|sample| sample.under_way());
+        let to_come = samples.iter().filter(|sample| !sample.begun);
+        under_way.chain(to_come).take(room - 1).collect()
+    } else {
+        samples.iter().collect()
     };
     let named: Vec<(&str, u64)> = samples.iter().map(|s| (s.name, s.chosen)).collect();
     let fit = widths(&named, line);
@@ -220,9 +216,10 @@ fn frame(drawn: &Drawn) -> String {
         text.push('\n');
     }
     let bytes = counts.bytes.load(Ordering::Relaxed) as f64;
-    let rate = match seconds > 1.0 {
-        true => format!(" · {:.0} MB/s", bytes / 1e6 / seconds),
-        false => String::new(),
+    let rate = if seconds > 1.0 {
+        format!(" · {:.0} MB/s", bytes / 1e6 / seconds)
+    } else {
+        String::new()
     };
     let holes = match counts.holes.load(Ordering::Relaxed) {
         0 => String::new(),
@@ -238,7 +235,7 @@ fn frame(drawn: &Drawn) -> String {
     )
 }
 
-/// How big the terminal is, as (rows, columns): what `stty` says, or `LINES` and `COLUMNS`, or 24 by 80.
+/// Queries terminal `(rows, columns)` via `stty size`, falling back to `LINES`/`COLUMNS` or `(24, 80)`.
 fn size() -> (usize, usize) {
     let asked = || -> Option<(usize, usize)> {
         let tty = std::fs::File::open("/dev/tty").ok()?;
@@ -263,7 +260,7 @@ fn size() -> (usize, usize) {
     asked().unwrap_or_else(|| (given("LINES", 24), given("COLUMNS", 80)))
 }
 
-/// A time in words: `14.2 s`, `2 min 14 s`.
+/// Formats an elapsed duration in seconds (e.g., `14.2 s` or `2 min 14 s`).
 pub fn elapsed(seconds: f64) -> String {
     match seconds.round() as u64 {
         0..60 => format!("{seconds:.1} s"),
@@ -271,16 +268,16 @@ pub fn elapsed(seconds: f64) -> String {
     }
 }
 
-/// The display of one press: bars on a terminal, redrawn until it is dropped.
+/// Guard owning a press's progress counters and optional background terminal-redraw thread.
 pub struct Display {
-    /// What its readers count.
+    /// Shared counters updated by workers.
     pub counts: Arc<Counts>,
-    /// The drawer, and what wakes it to stop.
+    /// Background redraw thread and shutdown channel.
     drawer: Option<(std::thread::JoinHandle<()>, Sender<()>)>,
 }
 
 impl Display {
-    /// Show bars on a terminal for these samples (name, entries chosen, entries done), `kept` and `holes` so far.
+    /// Starts progress tracking (and live bars on capable terminals) for `(name, chosen, done)` samples.
     pub fn start(samples: Vec<(String, u64, u64)>, kept: u64, holes: usize) -> Self {
         let counts = Arc::new(Counts {
             done: samples
@@ -297,8 +294,7 @@ impl Display {
             holes: AtomicUsize::new(holes),
             drawn: AtomicBool::new(false),
         });
-        // Bars on a terminal that draws, one press's at a time, not while requests are traced
-        // below them, and only when the terminal has room for them.
+        // Enable live bars only on interactive non-dumb terminals with enough room when `RVR_TRACE` is unset.
         let quiet = std::env::var_os("RVR_TRACE").is_none()
             && std::env::var("TERM").map_or(true, |t| t != "dumb");
         let mut drawn = lock(&DRAWN);
@@ -328,8 +324,7 @@ impl Display {
     }
 }
 
-/// Draw the bars again in place, in one write, at the terminal's new `size` when it was asked
-/// again (every `RESIZED` times, outside the lock), so a window resized is cleared and drawn to it.
+/// Clears and redraws the progress bars in one write, updating terminal dimensions when `size` is `Some`.
 fn redraw(size: Option<(usize, usize)>) {
     let mut drawn = lock(&DRAWN);
     if let Some(drawn) = drawn.as_mut() {
@@ -343,7 +338,7 @@ fn redraw(size: Option<(usize, usize)>) {
 }
 
 impl Drop for Display {
-    /// The bars drawn a last time, as they end, and left on the terminal.
+    /// Stops the redraw thread, draws a final frame, and leaves it visible on the terminal.
     fn drop(&mut self) {
         if let Some((drawer, stop)) = self.drawer.take() {
             drop(stop);
@@ -369,7 +364,7 @@ mod tests {
         );
         let most = bar("DY", 99_999, 100_000, fit);
         assert!(most.contains("99%") && most.contains('░'), "{most}");
-        // A long name takes room from the bar, and only one too long for the line is cut.
+        // Long names shrink the bar width before truncating the name itself.
         let named = "DYJetsToLL_M-50_amcatnloFXFX";
         let fit = widths(&[(named, 195_510_810)], LINE);
         let long = bar(named, 195_510_810, 195_510_810, fit);
@@ -423,8 +418,7 @@ mod tests {
         };
         let (text, lines) = drawn((50, 120));
         assert_eq!(text.lines().count(), lines, "{text}");
-        // sample_0 reads nothing: no bar. Of the other 12, the one under way gets a bar, then the
-        // next to come.
+        // `sample_0` has 0 chosen entries (omitted); among the remaining 12, active then pending samples are shown.
         assert!(
             !text.contains("sample_0 ") && text.contains("sample_3") && text.contains("sample_11"),
             "{text}"
@@ -435,7 +429,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("7 kept so far · 1 hole"), "{text}");
-        // A narrow terminal: no line wider; a short one: no more lines than it has rows.
+        // Respect both narrow column widths and short terminal heights.
         let (narrow, lines) = drawn((50, 40));
         assert_eq!(narrow.lines().count(), lines, "{narrow}");
         assert!(

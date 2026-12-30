@@ -1,13 +1,13 @@
-"""Read .rvr files: columns as NumPy arrays, list columns as Awkward arrays, and whole files as
-Arrow tables, pandas data frames or Parquet. `rvr`, the command that makes them, comes with it.
+"""Read `.rvr` files into NumPy arrays, Awkward arrays (for jagged columns), Arrow tables,
+pandas DataFrames, or Parquet. The `rvr` CLI is bundled with this package.
 
     import rowver
     f = rowver.open("study.rvr")
-    f["MET"]                 # a NumPy array, one value per row
-    f["Jet_pt"]              # an Awkward array, a list per row
-    f.to_pandas()            # every column, with each row's sample and entry
-    f.blocks(["MET"])        # the file a block of rows at a time, for one too large to hold
-    f.show()                 # every name f[name] reads, and its kind
+    f["MET"]                 # NumPy array, one value per row
+    f["Jet_pt"]              # Awkward array, one list per row
+    f.to_pandas()            # all columns, with sample and entry columns first
+    f.blocks(["MET"])        # iterate row blocks for files too large to hold in RAM
+    f.show()                 # print every readable column name and its kind
 """
 
 import decimal as _decimal
@@ -29,20 +29,20 @@ from ._rowver import validate as _validate
 
 __all__ = ["__version__", "Error", "File", "open", "validate", "set_tool", "drop_tool"]
 
-# The NumPy type of each .rvr kind; a file holds its values little-endian.
+# NumPy dtype for each .rvr scalar kind (values are stored little-endian).
 _KINDS = {
     "b1": _np.dtype("?"), "i1": _np.dtype("i1"), "i2": _np.dtype("<i2"), "i4": _np.dtype("<i4"),
     "i8": _np.dtype("<i8"), "u1": _np.dtype("u1"), "u2": _np.dtype("<u2"), "u4": _np.dtype("<u4"),
     "u8": _np.dtype("<u8"), "f4": _np.dtype("<f4"), "f8": _np.dtype("<f8"),
 }
 
-# The columns every file has besides its own: each row's sample index, and entry number.
+# Built-in per-row columns present in every .rvr file: sample index and source tree entry number.
 _ROW = ("sample", "entry")
 
 
 def _typed(raw, kind):
-    """The bytes Rust handed over, seen as values of their kind without a copy (copied only if
-    they are not aligned for it, as an empty buffer is not), and kept from being changed."""
+    """View raw little-endian bytes from Rust as a read-only NumPy array of `kind`,
+    copying only when the buffer is not properly aligned (e.g., an empty buffer)."""
     values = raw.view(_KINDS[kind])
     if not values.flags.aligned:
         values = values.copy()
@@ -51,25 +51,26 @@ def _typed(raw, kind):
 
 
 def _read(kind, raw, offsets):
-    """A column as Rust handed it over: its values typed, and a list column's offsets, both read-only."""
+    """Convert raw column arrays returned by Rust into read-only `(values, offsets)`."""
     if offsets is not None:
         offsets.flags.writeable = False
     return _typed(raw, kind), offsets
 
 
 def _owner(values):
-    """The array that holds a column's bytes: what any view of the column, a slice too, keeps alive."""
+    """Return the underlying buffer-owning array that slices of `values` keep alive."""
     base = values.base
     return base if isinstance(base, _np.ndarray) and base.nbytes == values.nbytes else values
 
 
 def _before(rows, row):
-    """How many of `rows`, a rising range, come before `row`."""
+    """Count elements in ascending range `rows` that are strictly less than `row`."""
+    # Equivalent to clamp(ceil((row - rows.start) / rows.step), 0, len(rows)).
     return min(len(rows), max(0, -((rows.start - row) // rows.step)))
 
 
 def _names(names, every):
-    """Column names asked for: all of `every` when none, one name given alone, or a list."""
+    """Normalize a column selector: `None` -> all of `every`, a string -> `[name]`, or an iterable of strings."""
     if names is None:
         return list(every)
     if isinstance(names, str):
@@ -84,7 +85,7 @@ def _names(names, every):
 
 
 def _listed(values, offsets):
-    """One column as `f[name]` gives it: its values, or for a list column an Awkward array."""
+    """Format a column for `f[name]`: return `values` directly, or wrap jagged columns as an Awkward array."""
     if offsets is None:
         return values
     ak = _needs("awkward", "a list column")
@@ -92,7 +93,7 @@ def _listed(values, offsets):
 
 
 def _records(values, offsets):
-    """One column as a field of an Awkward record array: text (objects) as strings, None where there is none."""
+    """Format a column as a field in an Awkward record array, converting object-dtype text columns to Awkward strings."""
     if offsets is None and values.dtype == object:
         import awkward as ak
 
@@ -101,19 +102,19 @@ def _records(values, offsets):
 
 
 def _kind(record):
-    """A column's kind in words, as `rvr dump` says it: `f4`, or `jagged f4` for a list column."""
+    """Return a column's type string matching `rvr dump` (e.g., `f4` or `jagged f4`)."""
     return f"jagged {record['content']['kind']}" if record["kind"] == "jagged" else record["kind"]
 
 
 def _arrow(values, offsets):
-    """One column as Arrow: its values, or for a list column a list (64-bit offsets)."""
+    """Convert a column to a pyarrow array (or LargeListArray with 64-bit offsets for jagged columns)."""
     import pyarrow as pa
 
     return pa.array(values) if offsets is None else pa.LargeListArray.from_arrays(offsets, values)
 
 
 def _needs(module, what):
-    """Import an optional package, or say how to install it."""
+    """Import an optional dependency, raising ImportError with install instructions if unavailable."""
     try:
         return __import__(module)
     except ImportError:
@@ -121,7 +122,7 @@ def _needs(module, what):
 
 
 def _whole(text):
-    """A whole number of JSON text: an int, or a Decimal past the digits Python turns into an int."""
+    """Parse a JSON integer as `int`, falling back to `Decimal` if it exceeds Python's int digit limit."""
     try:
         return int(text)
     except ValueError:
@@ -129,8 +130,7 @@ def _whole(text):
 
 
 def _real(text):
-    """A JSON number with a fraction or exponent: a float, or a Decimal where the float would be
-    infinite, or 0 for a number that is not 0."""
+    """Parse a JSON floating-point literal as `float`, falling back to `Decimal` on overflow or underflow to zero."""
     value = float(text)
     digits = text.lower().split("e")[0]
     not_zero = digits.strip("-0.") != ""
@@ -140,7 +140,7 @@ def _real(text):
 
 
 def _once(pairs):
-    """A JSON object's members as a dict, refused when it holds a name twice (a dict keeps one)."""
+    """Build a dict from JSON object key-value pairs, raising ValueError if any key is duplicated."""
     held = dict(pairs)
     if len(held) != len(pairs):
         raise ValueError("a member is held twice")
@@ -148,8 +148,8 @@ def _once(pairs):
 
 
 class _HandedOut:
-    """A column's arrays as `File.read` gave them, held by weak references: they live for as long
-    as someone holds them, or a slice of them."""
+    """Weak-reference cache entry for a column returned by `File.read`.
+    Stays alive as long as the caller holds either the array or any slice of it."""
 
     def __init__(self, values, offsets):
         self.values = _weakref.ref(values)
@@ -158,7 +158,7 @@ class _HandedOut:
         self.offsets = None if offsets is None else _weakref.ref(offsets)
 
     def arrays(self):
-        """The same (values, offsets) again, or None once their memory is gone."""
+        """Return the cached `(values, offsets)`, or `None` if the underlying buffers have been collected."""
         owner = self.owner()
         offsets = None if self.offsets is None else self.offsets()
         offsets_gone = self.offsets is not None and offsets is None
@@ -166,7 +166,7 @@ class _HandedOut:
             return None
         values = self.values()
         if values is None:
-            # Only a slice of the column is still held: the same bytes, seen whole again.
+            # Only a slice of the column is still referenced: recreate a read-only full view over the same bytes.
             values = owner.view(self.dtype)
             values.flags.writeable = False
             self.values = _weakref.ref(values)
@@ -174,37 +174,40 @@ class _HandedOut:
 
 
 class _Block(dict):
-    """One block of `File.blocks`: its columns by name, and `rows`, the slice of the file's rows it holds."""
+    """One row block yielded by `File.blocks`: maps column names to arrays, with `.rows` holding the file row slice."""
 
 
 class File:
-    """An open .rvr file. Its header is read and checked when it opens; each column, stored or
-    derived, is read when it is asked for, and is the same array for as long as anything still
-    holds it: the file itself keeps none in memory. It pickles as its path, and opens again."""
+    """An open `.rvr` file. The header is validated on open; columns (stored and derived) are loaded
+    on demand and weakly cached while callers retain references to them. Pickles by absolute path."""
 
     def __init__(self, path):
         self.path = str(path)
         self._file = _File(self.path)
-        # A tool key may hold a whole number past the digits Python turns into an int, or a number past a float.
+        # Tool keys may contain arbitrary-precision JSON integers or floats outside float64 range.
         self.header = _json.loads(self._file.header_text, parse_int=_whole, parse_float=_real)
-        # What the header says, kept so that it still reads once the file is closed.
-        self._empty, self._holes, self._tools = self._file.empty, self._file.holes(), self._file.tools()
+        # Snapshot header-derived properties so they remain accessible after close().
+        self._empty = self._file.empty
+        self._holes = self._file.holes()
+        self._tools = self._file.tools()
         self._derived = self.header.get("derived", {}).get("columns", [])
-        # What never changes, worked out once: the names f[name] reads, and each sample's rows.
+        # Precompute readable column keys and per-sample row slices.
         self._keys = dict.fromkeys((*_ROW, *self.columns, *self.derived))
-        # The sample columns f[name] gives a value per row of, and with them every name it reads.
         self._per_sample = {c["name"]: c for c in self.header["data"].get("sample_cols", []) if c["name"] not in self._keys}
         self._keys.update(dict.fromkeys(self._per_sample))
-        self._slices, start = {}, 0
+        self._slices = {}
+        start = 0
         for sample in self.header["data"]["samples"]:
             self._slices[sample["name"]] = slice(start, start + sample["rows"])
             start += sample["rows"]
-        # Each column handed out, by name: a _HandedOut.
+        # Weakly cached columns returned by read(): name -> _HandedOut.
         self._held = {}
-        # List columns of the same lists share one offsets array in the file (docs/FORMAT.md §4),
-        # and here: each such array by where it lies, while a column read still holds it.
-        self._shared = {c["name"]: (c["offsets"]["at"], c["offsets"]["size"])
-                        for c in self.header["data"]["cols"] if c["kind"] == "jagged" and c["offsets"]["size"]}
+        # Jagged columns sharing one on-disk offsets array (docs/FORMAT.md §4) also share one NumPy offsets array here.
+        self._shared = {
+            c["name"]: (c["offsets"]["at"], c["offsets"]["size"])
+            for c in self.header["data"]["cols"]
+            if c["kind"] == "jagged" and c["offsets"]["size"]
+        }
         self._offsets = _weakref.WeakValueDictionary()
 
     def __reduce__(self):
@@ -220,108 +223,113 @@ class File:
         self.close()
 
     def close(self):
-        """Let go of the open file; arrays handed out, and the header, stay."""
-        self._file, self._held = None, {}
+        """Close the underlying file handle; previously returned arrays and the header remain usable."""
+        self._file = None
+        self._held = {}
 
     def _open(self):
-        """The open file, or Error once it is closed."""
-        file = self._file  # read once: another thread may close it meanwhile
+        """Return the underlying Rust file handle, or raise `Error` if the file has been closed."""
+        file = self._file  # snapshot once in case another thread calls close()
         if file is None:
             raise Error(f"{self.path} is closed: open it again with rowver.open to read its columns")
         return file
 
     @property
     def rows(self):
-        """How many rows (kept events) the file holds."""
+        """Number of rows (kept events) stored in the file."""
         return self.header["data"]["rows"]
 
     @property
     def samples(self):
-        """The samples' names, in the order their rows come."""
+        """Sample names in row order."""
         return [s["name"] for s in self.header["data"]["samples"]]
 
     @property
     def columns(self):
-        """The names of the row columns, in the file's order."""
+        """Stored per-row column names in file order."""
         return [c["name"] for c in self.header["data"]["cols"]]
 
     @property
     def derived(self):
-        """Names of the derived columns: evaluated lazily on first access and cached like stored columns."""
+        """Derived column names, evaluated lazily on first access and cached like stored columns."""
         return [c["name"] for c in self._derived]
 
     @property
     def sample_columns(self):
-        """Each sample column (one value per sample, from its metadata): name -> values."""
+        """Per-sample metadata columns as `{name: values}` (one value per sample)."""
         return {c["name"]: c["values"] for c in self.header["data"].get("sample_cols", [])}
 
     @property
     def labels(self):
-        """The samples' labels, what a plot shows, in the order of `samples`."""
+        """Display labels for each sample, aligned with `samples`."""
         return [s["label"] for s in self.header["data"]["samples"]]
 
     @property
     def recipe(self):
-        """The text of the recipe.toml that made the file."""
+        """Text of the `recipe.toml` recorded in the file header."""
         return self.header["made"]["recipe"]["text"]
 
     @property
     def study(self):
-        """The study the file was pressed from, as the texts of its three files, by file name:
-        recipe.toml, samples.toml and samples.lock."""
+        """Recorded study source texts as `{"recipe.toml": ..., "samples.toml": ..., "samples.lock": ...}`."""
         made = self.header["made"]
-        return {"recipe.toml": made["recipe"]["text"], "samples.toml": made["samples"]["text"],
-                "samples.lock": made["lock"]["text"]}
+        return {
+            "recipe.toml": made["recipe"]["text"],
+            "samples.toml": made["samples"]["text"],
+            "samples.lock": made["lock"]["text"],
+        }
 
     @property
     def signed_by(self):
-        """The public key that signed the file (checked when it opened), or None."""
+        """Hex public key that signed the file (verified on open), or `None` if unsigned."""
         return self.header.get("signature", {}).get("key")
 
     @property
     def holes(self):
-        """What the press chose but could not read, per hole: {sample, file, entries, kind, why},
-        `entries` as the file records them, (first, last) with `last` not among them."""
-        return [{"sample": sample, "file": file, "entries": (first, last), "kind": kind, "why": why}
-                for sample, file, first, last, kind, why in self._holes]
+        """Unread entry ranges recorded during pressing as dicts `{sample, file, entries, kind, why}`,
+        where `entries` is a half-open `(first, last)` tuple."""
+        return [
+            {"sample": sample, "file": file, "entries": (first, last), "kind": kind, "why": why}
+            for sample, file, first, last, kind, why in self._holes
+        ]
 
     @property
     def tools(self):
-        """Each tool key of the file (docs/FORMAT.md §11), by name: its object."""
+        """Custom top-level tool keys from the header (docs/FORMAT.md §11) as `{key: object}`."""
         return {key: self.header[key] for key in self._tools}
 
     @property
     def complete(self):
-        """Whether the file holds every entry its press chose: it has no holes, and is not empty."""
+        """True if the file contains all selected entries (no holes and not emptied)."""
         return not self.holes and not self.empty
 
     @property
     def empty(self):
-        """Whether the file is empty: header only, column data stripped by `rvr empty`
-        (restorable with `rvr refill`). Header metadata works; reading columns raises Error."""
+        """True if column data was stripped by `rvr empty` (restorable with `rvr refill`).
+        Header metadata remains readable; reading column data raises `Error`."""
         return self._empty
 
     def rows_of(self, sample):
-        """The rows of the sample of this name, as a slice: a sample's rows come together."""
+        """Return the contiguous row slice belonging to `sample`."""
         if not isinstance(sample, str) or sample not in self._slices:
             raise KeyError(f"{sample}: not a sample of {self.path}; it has {', '.join(self.samples)}")
         return self._slices[sample]
 
     def keys(self):
-        """The names `f[name]` reads: sample and entry, the stored columns, the derived, then the
-        sample columns (one value per sample, given per row)."""
+        """All column names readable via `f[name]`: `sample`, `entry`, stored columns, derived columns,
+        and per-sample columns broadcast to rows."""
         return list(self._keys)
 
     @property
     def kinds(self):
-        """The kind of each name `f[name]` reads, as `rvr dump` says it: `f4`, `jagged f4`, `text`."""
+        """Type string for each readable name, matching `rvr dump` (e.g., `f4`, `jagged f4`, `text`)."""
         kinds = {"sample": "i4", "entry": "i8"}
         kinds.update((c["name"], _kind(c)) for c in [*self.header["data"]["cols"], *self._derived])
         kinds.update((name, c["kind"]) for name, c in self._per_sample.items())
         return kinds
 
     def show(self):
-        """Print every name `f[name]` reads: its kind, and what it is."""
+        """Print every readable name along with its kind and origin."""
         what = {"sample": "each row's index into samples", "entry": "each row's entry in its file's tree"}
         what.update((c["name"], f"= {c['expression']}") for c in self._derived)
         what.update(dict.fromkeys(self._per_sample, "one value per sample"))
@@ -332,15 +340,14 @@ class File:
             print(f"{name:{wide}}  {kind:10}  {what.get(name, '')}".rstrip())
 
     def _unknown(self, names):
-        """What a name that is no column raises: the nearest names, or all of them."""
+        """Build a `KeyError` for unknown column names, suggesting close matches or listing valid keys."""
         near = [m for n in names for m in _difflib.get_close_matches(str(n), list(self._keys), 3)]
         has = f"did you mean {' or '.join(dict.fromkeys(near))}? f.keys() lists every one" if near else f"it has {', '.join(self._keys)}"
         return KeyError(f"{', '.join(map(str, names))}: not a column of {self.path}; {has}")
 
     def _per_row(self, name, codes):
-        """A sample column's value for each row of these sample indices: text as objects, and
-        whole numbers as int64 and truth values as bool, or, as any other number, as float64 when
-        a sample has none, NaN for that sample."""
+        """Broadcast a per-sample column to rows using sample index array `codes`.
+        Uses `object` for text, `int64`/`bool` for complete `i8`/`b1` columns, and `float64` (with NaN for missing values) otherwise."""
         column = self._per_sample[name]
         values = column["values"]
         if column["kind"] == "text":
@@ -354,8 +361,7 @@ class File:
         return rows
 
     def _known(self, names):
-        """The column names asked for (every stored and derived one when none is), or KeyError
-        naming those it has no column of."""
+        """Validate requested column names (defaulting to all stored and derived columns) or raise `KeyError`."""
         names = _names(names, self.columns + self.derived)
         unknown = [n for n in names if n not in self._keys]
         if unknown:
@@ -363,10 +369,10 @@ class File:
         return names
 
     def _parts(self, names, start, stop):
-        """Rows `start` to `stop` of these columns, read together from the chunks that hold them:
-        name -> (values, offsets)."""
-        file, asked = self._open(), list(dict.fromkeys(names))
-        # A sample column is no column of the file's: asked for by its name all the same, so that rows refused name it.
+        """Read rows `[start, stop)` of `names` from only the overlapping chunks; returns `{name: (values, offsets)}`."""
+        file = self._open()
+        asked = list(dict.fromkeys(names))
+        # Pass per-sample names through too so Rust validates row bounds and names them in any range error.
         got = {n: _read(*column) for n, column in zip(asked, file.rows(asked, start, stop)) if column is not None}
         if any(n in self._per_sample for n in asked):
             codes = got["sample"][0] if "sample" in got else _read(*file.rows(["sample"], start, stop)[0])[0]
@@ -374,11 +380,10 @@ class File:
         return {n: got[n] for n in names}
 
     def _part(self, name, start, stop):
-        """Rows `start` to `stop` of one column: (values, offsets)."""
+        """Read rows `[start, stop)` of a single column as `(values, offsets)`."""
         return self._parts([name], start, stop)[name]
 
-    # Not iterable: len(f) is its rows, which list(f) would take for the number of names to make
-    # room for. f.keys() names the columns.
+    # Disallow iteration: len(f) is the row count, so list(f) would preallocate by row count instead of keys.
     __iter__ = __reversed__ = None
 
     def __len__(self):
@@ -394,24 +399,22 @@ class File:
         return f"<rowver.File {self.path!r}: {self.rows} rows, {len(self.columns)} columns{derived}, {len(self.samples)} samples{empty}{closed}>"
 
     def __getitem__(self, name):
-        """A column by name: a NumPy array, or an Awkward array for a list column. `sample` is
-        each row's index into `samples`, and `entry` its entry number in its file's tree."""
+        """Read a column by name as a NumPy array (or an Awkward array for jagged columns).
+        `sample` gives each row's index into `samples`, and `entry` gives its source tree entry number."""
         if not isinstance(name, str):
             raise TypeError(f"f[...] takes one column's name, not {name!r}: f.read, f.arrays and f.to_pandas take a list of names, and f[name][a:b] or f.slice(name, a, b) gives rows a to b")
         return _listed(*self.read([name])[name])
 
     def read(self, names=None, sample=None):
-        """Columns by name (every one, stored and derived, when not given), the stored ones read
-        at once on every core: name -> (values, offsets), where `offsets` is None for a
-        one-value-per-row column and otherwise says that row r holds
-        values[offsets[r]:offsets[r + 1]]. With `sample`, the rows of the sample of that name
-        alone, only its chunks read. The arrays are read-only: copy one to change it."""
+        """Read columns by name (defaulting to all stored and derived columns) in parallel as
+        `{name: (values, offsets)}`, where `offsets` is `None` for flat columns and defines
+        `values[offsets[r]:offsets[r + 1]]` for jagged rows. If `sample` is given, only that
+        sample's chunks are read. Returned arrays are read-only."""
         names = self._known(names)
         if sample is not None:
             rows = self.rows_of(sample)
             return self._parts(names, rows.start, rows.stop)
-        # Another thread's close() or forget() meanwhile changes nothing here: the open file is
-        # taken once, and what is handed out is noted in the dict there when this read began.
+        # Snapshot the cache dict so a concurrent close() or forget() does not cause KeyError.
         held = self._held
         got = {}
         for name in dict.fromkeys(names):
@@ -434,11 +437,9 @@ class File:
         return {n: got[n] for n in names}
 
     def slice(self, name, start=None, stop=None):
-        """Rows `start` to `stop` (exclusive) of a column, matching `f[name]`. Only the chunks
-        containing the requested rows are read and checksummed; derived columns are checked against
-        their header record once per open file. Omitted bounds default to the start or end of the
-        file, negative indices count from the end, and stepped slices (`f.slice(name, slice(a, b,
-        step))`) decode only chunks holding requested indices."""
+        """Read rows `[start, stop)` of a column, returning the same array type as `f[name]`.
+        Only overlapping chunks are decoded and checksummed; derived columns are verified once
+        per open file. Supports omitted bounds, negative indices, and stepped `slice` objects."""
         if not isinstance(name, str):
             raise TypeError(f"{name!r} is not a column's name: name each column by its text")
         if name not in self:
@@ -459,22 +460,25 @@ class File:
         return _listed(*self._part(name, first, last))
 
     def _ranged(self, name, rows):
-        """These rows of a column, a range within the file's rows."""
+        """Read the row indices in `rows` (a valid range within `[0, self.rows)`)."""
         if len(rows) == 0:
             return _listed(*self._part(name, 0, 0))
         if abs(rows.step) > 1:
             return self._stepped(name, rows)
-        first, last = min(rows[0], rows[-1]), max(rows[0], rows[-1])
+        first = min(rows[0], rows[-1])
+        last = max(rows[0], rows[-1])
         return _listed(*self._part(name, first, last + 1))[::rows.step]
 
     def _stepped(self, name, rows, most=1 << 20):
-        """These rows of a column, a range of a step past 1: read from the chunks that hold one, no
-        more than `most` rows of them at a time, and copied out, so that no other row stays held."""
+        """Read a stepped range (`abs(step) > 1`) in bounded chunk runs (at most `most` chunk rows
+        at once), copying only the selected rows so intermediate chunks are not retained."""
         up = rows if rows.step > 0 else rows[::-1]
-        # Each run of chunks read at once, as the rows of `up` it holds: up[first:last].
-        runs, start = [], None
+        # Group adjacent touched chunks into bounded runs, storing [first, last) indices into `up`.
+        runs = []
+        start = None
         for a, b in self._open().chunks():
-            first, last = _before(up, a), _before(up, b)
+            first = _before(up, a)
+            last = _before(up, b)
             if first == last:
                 start = None
             elif start is not None and b - start <= most:
@@ -482,7 +486,8 @@ class File:
             else:
                 runs.append([first, last])
                 start = a
-        given, lists = None, []
+        given = None
+        lists = []
         for first, last in runs:
             asked = up[first:last]
             values, offsets = self._part(name, asked[0], asked[-1] + 1)
@@ -500,11 +505,9 @@ class File:
         return given if rows.step > 0 else given[::-1]
 
     def blocks(self, names=None, rows=1 << 20, sample=None):
-        """The file a block of rows at a time, for one too large to hold: each block a dict of the
-        columns named (every one, stored and derived, when not given), each as `f.slice` gives it,
-        read together on every core, with `block.rows` the slice of the file's rows it holds. A
-        block is whole chunks of the file, no more than `rows` rows of them (one chunk at least);
-        with `sample`, that sample's rows alone. A `for` loop holds each block while the next is read."""
+        """Iterate over the file in chunk-aligned row blocks of at most `rows` rows (at least one
+        chunk). Each block is a dict mapping column names to arrays, with `block.rows` giving its
+        file row slice. Defaults to all stored and derived columns, or restricts to `sample`."""
         names = self._known(names)
         kinds = self.kinds
         if any(kinds[n].startswith("jagged") for n in names):
@@ -520,36 +523,36 @@ class File:
         return self._blocks(names, most, chunks)
 
     def _blocks(self, names, most, chunks):
-        """Each block of `blocks`: these chunks' rows, no more than `most` to a block."""
+        """Yield chunk-aligned blocks of at most `most` rows covering `chunks`."""
         at = 0
         while at < len(chunks):
-            start, to = chunks[at][0], at + 1
+            start = chunks[at][0]
+            to = at + 1
             while to < len(chunks) and chunks[to][1] - start <= most:
                 to += 1
-            at, rows = to, slice(start, chunks[to - 1][1])
+            at = to
+            rows = slice(start, chunks[to - 1][1])
             block = _Block((n, _listed(*part)) for n, part in self._parts(names, rows.start, rows.stop).items())
             block.rows = rows
             yield block
-            # Not held here while the next is read.
+            # Drop reference before loading the next block so the caller can release memory.
             del block
 
     def forget(self, *names):
-        """Release cached column arrays (the named columns, or all columns if none given) so the
-        next read reloads them."""
+        """Evict cached column entries (named columns, or all columns if none given) so the next
+        read reloads them from disk."""
         for name in names or list(self._held):
             self._held.pop(name, None)
 
     def _table(self, columns, sample):
-        """What `arrays`, `to_arrow` and `to_pandas` lay out: each row's index into `samples`, each
-        row's entry, and the columns asked for besides those two, name -> (values, offsets)."""
+        """Load `sample` indices, `entry` numbers, and requested columns for `arrays`, `to_arrow`, and `to_pandas`."""
         names = [n for n in _names(columns, self.columns + self.derived) if n not in _ROW]
         read = self.read([*_ROW, *names], sample)
         return read.pop("sample")[0], read.pop("entry")[0], read
 
     def arrays(self, columns=None, sample=None):
-        """The columns (every one, stored and derived, when not given) as one Awkward record
-        array, a record per row, with `sample` (its name, a categorical) and `entry` first; with
-        `sample`, that sample's rows alone."""
+        """Return columns (all stored and derived by default) as an Awkward record array with
+        categorical `sample` names and `entry` first. Optionally restrict to one `sample`."""
         ak = _needs("awkward", "arrays()")
         codes, entry, read = self._table(columns, sample)
         named = ak.contents.IndexedArray(ak.index.Index64(codes.astype(_np.int64)), ak.to_layout(self.samples),
@@ -559,9 +562,8 @@ class File:
         return ak.zip(fields, depth_limit=1)
 
     def to_arrow(self, columns=None, sample=None):
-        """The columns (all when not given) as a pyarrow Table, with `sample` (each row's sample
-        name) and `entry` first; a list column is an Arrow large list. With `sample`, that
-        sample's rows alone."""
+        """Return columns (all stored and derived by default) as a `pyarrow.Table` with dictionary-encoded
+        `sample` names and `entry` first (jagged columns use `LargeListArray`). Optionally restrict to `sample`."""
         pa = _needs("pyarrow", "to_arrow()")
         codes, entry, read = self._table(columns, sample)
         table = {"sample": pa.DictionaryArray.from_arrays(codes, pa.array(self.samples)), "entry": entry}
@@ -569,9 +571,8 @@ class File:
         return pa.table(table)
 
     def to_pandas(self, columns=None, sample=None):
-        """The columns (all when not given) as a pandas DataFrame, with `sample` (a Categorical)
-        and `entry` first. A flat column keeps its NumPy type; a list column needs pyarrow and is
-        held as Arrow lists. With `sample`, that sample's rows alone."""
+        """Return columns (all stored and derived by default) as a pandas DataFrame with categorical
+        `sample` and `entry` first. Jagged columns require pyarrow and use Arrow extension arrays."""
         pd = _needs("pandas", "to_pandas()")
         codes, entry, read = self._table(columns, sample)
         frame = {"sample": pd.Categorical.from_codes(codes, self.samples), "entry": entry}
@@ -584,7 +585,7 @@ class File:
         return pd.DataFrame(frame)
 
     def to_parquet(self, path, columns=None, sample=None):
-        """Write the columns (all when not given) to a Parquet file, as `to_arrow` gives them."""
+        """Write columns (all stored and derived by default) to a Parquet file via `to_arrow`."""
         _needs("pyarrow", "to_parquet()")
         import pyarrow.parquet as pq
 
@@ -592,14 +593,15 @@ class File:
 
 
 def open(path):
-    """Open a .rvr file."""
+    """Open a `.rvr` file and return a `File` reader."""
     return File(path)
 
 
 def _dumps(value):
-    """`value` as JSON text, a Decimal written as its digits, as `open` and `drop_tool` give one."""
-    # json.dumps writes no Decimal: each goes in as a marked string, replaced by its digits after.
-    decimals, mark = [], f"rowver-decimal-{_uuid.uuid4()}-"
+    """Serialize `value` to JSON, writing finite `Decimal` instances as raw numeric tokens."""
+    # json.dumps does not serialize Decimal natively: substitute unique placeholder strings and replace them afterward.
+    decimals = []
+    mark = f"rowver-decimal-{_uuid.uuid4()}-"
 
     def marked(o):
         if not isinstance(o, _decimal.Decimal):
@@ -616,24 +618,23 @@ def _dumps(value):
 
 
 def set_tool(path, key, value):
-    """Make the dict `value` the tool key `key` of the file at `path` (NaN and infinity raise ValueError)."""
+    """Set top-level tool key `key` on the `.rvr` file at `path` to JSON object `value` (NaN/Inf raise ValueError)."""
     _set_tool(str(path), key, _dumps(value).encode())
 
 
 def drop_tool(path, key, *keys):
-    """Drop the tool keys named from the file at `path` in one change: each object (or text), alone
-    or as a tuple."""
+    """Remove one or more top-level tool keys from `path` in a single atomic update, returning the removed value(s)."""
     dropped = []
     for copies in _drop_tool(str(path), [key, *keys]):
         loaded = tuple(map(_loaded, copies))
-        # A key held more than once gives a tuple of its copies, which json.loads never makes.
+        # Return a tuple when the header contained duplicate copies of the same key (distinguishable from json.loads output).
         dropped.append(loaded[0] if len(loaded) == 1 else loaded)
     return tuple(dropped) if keys else dropped[0]
 
 
 def _loaded(data):
-    """A dropped tool key's object. The file no longer holds it, so it is given back whatever it
-    is: its text where json.loads reads no object, its bytes where they are not UTF-8."""
+    """Decode a removed tool key payload to a Python object, falling back to a UTF-8 string on
+    JSON parse failure or raw `bytes` if the payload is not valid UTF-8."""
     try:
         text = data.decode()
     except UnicodeDecodeError:
@@ -645,6 +646,6 @@ def _loaded(data):
 
 
 def validate(path):
-    """Check a file completely, as `rvr validate` does: its (rows, columns), or Error saying
-    what is wrong. An empty file checks out by its header alone; `File.empty` says it is."""
+    """Fully validate `path` (equivalent to `rvr validate`), returning `(rows, columns)` or raising `Error`.
+    Emptied files validate by header alone; check `File.empty` to distinguish them."""
     return _validate(str(path))

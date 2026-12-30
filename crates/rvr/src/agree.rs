@@ -1,5 +1,5 @@
-//! The agreement check (docs/SPEC.md §2.3): the inputs each validator passed, taken together, and
-//! every way they do not fit, one a line. The earlier file's part is `reuse` and `fill`'s.
+//! Cross-file agreement checks (docs/SPEC.md §2.3): validates `samples.toml`, `samples.lock`,
+//! `recipe.toml`, event selection options, and remote URLs together before pressing.
 
 use crate::plan::Choose;
 use crate::plan::Shape;
@@ -9,8 +9,8 @@ use rowver::study::lock::Lock;
 use rvr_recipe::Recipe;
 use rvr_recipe::ADDED;
 
-/// What `expressions` of a recipe quietly decide alike for every event over the lock's samples, a
-/// line each: a `sample.KEY` no sample has, and text compared with a number (or a number with text).
+/// Returns advisory warnings for expressions that always evaluate trivially across `lock`
+/// (unknown `sample.*` keys or string/number type mismatches).
 pub fn notes<'e>(
     expressions: impl Iterator<Item = &'e rvr_recipe::Expression>,
     recipe: &Recipe,
@@ -23,7 +23,7 @@ pub fn notes<'e>(
         rvr_recipe::fields_of(expression, &mut fields);
         rvr_recipe::compared(expression, &mut compared);
     }
-    // A key a sample holds a value of: a list or a table is none (the recipe README, "missing").
+    // Only scalar metadata fields (numbers, strings, booleans) are accessible as `sample.KEY`.
     let valued = |v: &Value| matches!(v, Value::Number(_) | Value::String(_) | Value::Bool(_));
     let keys: std::collections::BTreeSet<&str> = lock
         .samples
@@ -44,7 +44,7 @@ pub fn notes<'e>(
     let mut said: Vec<String> = fields.iter().filter(|field| !known(field)).map(|field| {
         format!("sample.{field} is a key no sample of samples.toml has a value of, so every comparison with it is false, for every event.{}", rvr_recipe::meant(field, keys.iter().copied()))
     }).collect();
-    // Numbers and true-or-false values compare as numbers; text only with text.
+    // Numbers and booleans compare numerically; strings only compare equal to strings.
     for (field, unequal, values) in compared {
         let texts: Vec<bool> = lock
             .samples
@@ -79,7 +79,7 @@ pub fn notes<'e>(
     said
 }
 
-/// `expression` and the defined names it uses, however deep, as `notes` reads them.
+/// Collects `expression` and all transitively referenced `[define]` expressions from `recipe`.
 pub fn with_defines<'e>(
     expression: &'e rvr_recipe::Expression,
     recipe: &'e Recipe,
@@ -98,7 +98,7 @@ pub fn with_defines<'e>(
     out
 }
 
-/// Every expression of a recipe: its defined names, cuts, columns, totals and derived columns.
+/// Collects every expression in `recipe` (`[define]`, `[keep]`, `[columns]`, `[totals]`, and `[derived]`).
 pub fn expressions(recipe: &Recipe) -> Vec<rvr_recipe::Expression> {
     let derived = recipe
         .derived
@@ -116,12 +116,12 @@ pub fn expressions(recipe: &Recipe) -> Vec<rvr_recipe::Expression> {
         .collect()
 }
 
-/// Whether `lock` was resolved from another samples.toml than `samples`.
+/// Returns true if `samples.toml` text checksum differs from `lock.samples_toml_sha256`.
 pub fn stale(samples: &str, lock: &Lock) -> bool {
     rowver::write::text_checksum(samples) != lock.samples_toml_sha256
 }
 
-/// The lock was resolved from this samples.toml, and its samples are what samples.toml makes.
+/// Checks that `lock` matches `texts.samples`, returning any mismatch diagnostics.
 pub fn lock(texts: &Texts, lock: &Lock) -> Vec<String> {
     if stale(&texts.samples, lock) {
         return vec![format!("samples.toml has changed since samples.lock was written ({}). Run rvr samples resolve samples.toml, review the new lock, then press.", lock.resolved)];
@@ -132,49 +132,52 @@ pub fn lock(texts: &Texts, lock: &Lock) -> Vec<String> {
     }
 }
 
-/// Where each lock file is read (its path, or its door's HTTPS URL), or each host with no door.
+/// Resolves every file in `lock` to a local path or HTTPS URL, returning errors for unmapped hosts.
 pub fn doors(lock: &Lock) -> Result<Vec<Vec<String>>, Vec<String>> {
     let mut said: Vec<(String, &str)> = Vec::new();
     let mut read_at = Vec::new();
     for sample in &lock.samples {
         let mut files = Vec::new();
         for file in &sample.files {
-            match file.at.contains("://") {
-                false => files.push(file.at.clone()),
-                true => match crate::samples::remote::https(&file.at) {
+            if !file.at.contains("://") {
+                files.push(file.at.clone());
+            } else {
+                match crate::samples::remote::https(&file.at) {
                     Ok(url) => files.push(url),
                     Err(why) if !said.iter().any(|(was, _)| *was == why) => {
                         said.push((why, &file.at))
                     }
                     Err(_) => {}
-                },
+                }
             }
         }
         read_at.push(files);
     }
-    match said.is_empty() {
-        true => Ok(read_at),
-        false => Err(said
+    if said.is_empty() {
+        Ok(read_at)
+    } else {
+        Err(said
             .into_iter()
             .map(|(why, at)| {
                 format!(
                     "samples.lock names {at}: {why}; then run rvr samples resolve samples.toml."
                 )
             })
-            .collect()),
+            .collect())
     }
 }
 
-/// The lock with each sample's event choice applied, and those choices; or every way the choice does not fit.
+/// Applies `choose` to `lock`, returning the planned lock and per-sample `Events` or all option errors.
 pub fn planned(lock: Lock, choose: &Choose) -> Result<(Lock, Vec<Events>), Vec<String>> {
     let (lock, asked, said) = choices(lock, choose);
-    match said.is_empty() {
-        true => Ok((lock, asked)),
-        false => Err(said),
+    if said.is_empty() {
+        Ok((lock, asked))
+    } else {
+        Err(said)
     }
 }
 
-/// `planned`, with every problem beside a lock the other checks can go on with (a misfit choice kept as its own).
+/// Applies `choose` to `lock` while collecting any errors so subsequent validation checks can still run.
 pub fn choices(mut lock: Lock, choose: &Choose) -> (Lock, Vec<Events>, Vec<String>) {
     let mut said = Vec::new();
     if let Choose::Options(choice) = choose {
@@ -187,7 +190,7 @@ pub fn choices(mut lock: Lock, choose: &Choose) -> (Lock, Vec<Events>, Vec<Strin
             sample.events
         });
         let planned = sample.planned(want);
-        // The lock's own random choice, made again as it is planned: each file takes its share.
+        // Verify each file's recorded random `take` matches the recomputed distribution.
         if want == sample.events && matches!(want, Events::Random { .. }) {
             let counts: Vec<u64> = planned.files.iter().map(|f| f.take.unwrap_or(0)).collect();
             said.extend(
@@ -203,7 +206,7 @@ pub fn choices(mut lock: Lock, choose: &Choose) -> (Lock, Vec<Events>, Vec<Strin
     (lock, asked, said)
 }
 
-/// The kind of every stored and derived column over each sample's branch list and metadata; or every misfit.
+/// Type-checks `recipe` against `lock` and `asked`, returning `[stored_shapes, derived_shapes]` or all errors.
 pub fn recipe(
     recipe: &Recipe,
     lock: &Lock,
