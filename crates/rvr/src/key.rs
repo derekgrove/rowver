@@ -5,7 +5,7 @@
 //! characters, readable by you alone; `trusted` beside it holds one line per trusted public key: the
 //! key, a space, and whose it is (`#` lines and blank lines passed over).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const USAGE: &str = "usage:
   rvr key new [NAME]                       make your signing key; every press signs from then on
@@ -30,13 +30,20 @@ fn folder() -> Result<PathBuf, String> {
     Ok(home.join(".config/rvr"))
 }
 
+/// The text of the file at `path`, or `None` when there is none.
+fn held(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(rowver::plain_io(path, &e)),
+    }
+}
+
 /// Your secret key, or `None` when you have made none.
 pub fn secret() -> Result<Option<[u8; 32]>, String> {
     let path = folder()?.join("key");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(rowver::plain_io(&path, &e)),
+    let Some(text) = held(&path)? else {
+        return Ok(None);
     };
     rowver::sign::bytes(text.trim()).map(Some).map_err(|_| {
         format!("{} is not an rvr key (one line of 64 lowercase hexadecimal characters): move it away and run rvr key new", path.display())
@@ -50,12 +57,7 @@ pub fn short(key: &str) -> String {
 
 /// The trusted keys, as (key, whose).
 fn trusted() -> Result<Vec<(String, String)>, String> {
-    let path = folder()?.join("trusted");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(rowver::plain_io(&path, &e)),
-    };
+    let text = held(&folder()?.join("trusted"))?.unwrap_or_default();
     Ok(text
         .lines()
         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
@@ -75,18 +77,12 @@ enum Owner {
 
 /// Whose `key` is, as your key and the keys you trust say.
 fn owner(key: &str) -> Owner {
-    if secret()
-        .ok()
-        .flatten()
-        .is_some_and(|own| rowver::sign::public_key(&own) == key)
-    {
+    let own = secret().ok().flatten();
+    if own.is_some_and(|own| rowver::sign::public_key(&own) == key) {
         return Owner::You;
     }
-    match trusted()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(k, _)| k == key)
-    {
+    let mut trusted = trusted().unwrap_or_default().into_iter();
+    match trusted.find(|(k, _)| k == key) {
         Some((_, name)) => Owner::Trusted(name),
         None => Owner::Unknown,
     }
@@ -115,9 +111,10 @@ pub fn whose(key: &str) -> String {
 
 /// What signing a file again with `signer` (yours, when you have one) does to its signature by `was`, in words.
 pub fn resigned(signer: Option<&[u8; 32]>, was: Option<&str>) -> String {
-    match (signer, was) {
-        (Some(secret), Some(was)) => format!("signed with your key {}, which replaces the signature of {}", short(&rowver::sign::public_key(secret)), whose(was)),
-        (Some(secret), None) => format!("signed with your key {}; it was not signed before", short(&rowver::sign::public_key(secret))),
+    let mine = signer.map(|secret| short(&rowver::sign::public_key(secret)));
+    match (mine, was) {
+        (Some(mine), Some(was)) => format!("signed with your key {mine}, which replaces the signature of {}", whose(was)),
+        (Some(mine), None) => format!("signed with your key {mine}; it was not signed before"),
         (None, Some(was)) => format!("no longer signed: it was signed by {}, and you have no key to sign it again (rvr key new makes one)", whose(was)),
         (None, None) => "not signed, as it was not before".into(),
     }
@@ -148,7 +145,7 @@ fn new(name: Option<&str>) -> Result<(), String> {
     let secret = random()?;
     let text = format!("{}\n", rowver::rvr::hex(&secret));
     // A new file, readable by you alone, whole on disk; it fails if one is there.
-    let fresh = |at: &std::path::Path| {
+    let fresh = |at: &Path| {
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -196,7 +193,8 @@ fn show() -> Result<(), String> {
 /// Add a key to the trusted keys; a key trusted already is left as it is, under its name.
 fn trust(key: &str, name: &str) -> Result<(), String> {
     rowver::sign::bytes::<32>(key).map_err(|_| format!("{key:?} is not a public key: one is 64 lowercase hexadecimal characters, as rvr key show prints it"))?;
-    let path = folder()?.join("trusted");
+    let dir = folder()?;
+    let path = dir.join("trusted");
     match trusted()?.into_iter().find(|(k, _)| k == key) {
         Some((_, whose)) if whose == name => {
             println!(
@@ -210,7 +208,6 @@ fn trust(key: &str, name: &str) -> Result<(), String> {
         }
         None => {}
     }
-    let dir = folder()?;
     std::fs::create_dir_all(&dir).map_err(|e| rowver::plain_io(&dir, &e))?;
     use std::io::Write;
     // A last line written by hand without its line end is ended first, so that the key is a line of its own.

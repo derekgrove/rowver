@@ -636,8 +636,15 @@ fn missing(place: &str, key: &str) -> Error {
 }
 
 /// The members of a list, or none when `value` is no list.
-pub(crate) fn items(value: &Value) -> &[Value] {
+pub fn items(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// The names of the records of a header list, in order.
+pub fn names(list: &Value) -> impl Iterator<Item = &str> {
+    items(list)
+        .iter()
+        .filter_map(|record| record["name"].as_str())
 }
 
 /// `place.key`, or `key` at the top level.

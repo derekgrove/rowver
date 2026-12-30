@@ -4,12 +4,13 @@
 
 use crate::plan::{Base, Plan};
 use crate::samples::some;
-use crate::take::Taken;
-use rowver::rvr::grouped as count;
+use crate::take::{add, Taken};
+use rowver::rvr::{grouped as count, items};
 use rowver::study::lock::Sample;
 use rowver::write;
 use rowver::write::NumericBuffer;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// What the core hands over once every file is read.
@@ -34,60 +35,62 @@ struct Tally {
     /// Every hole, with its sample.
     holes: Vec<(String, Value)>,
     cutflow: Vec<u64>,
-    /// The `data.files` records, in order.
-    files: Vec<Value>,
 }
 
-/// How many events one sample kept, its file records, and the entries chosen in its holes.
+/// How many events one sample kept, its file records, and the entries chosen in its holes; its
+/// files added to `listed`, the `data.files` records.
 fn joined(
     sample: &Sample,
     plan: &Plan,
     index: usize,
     taken: &mut impl Iterator<Item = Taken>,
     tally: &mut Tally,
+    listed: &mut Vec<Value>,
 ) -> Result<(usize, Map<String, Value>, u64), String> {
     let (mut rows, mut records, mut missing) = (0, Map::new(), 0);
     for input in plan.work.iter().filter(|i| i.sample == index) {
         let taken = taken
             .next()
             .ok_or("a file was left unread (a bug in rvr: please report it)")?;
-        for (total, kept) in tally.cutflow.iter_mut().zip(&taken.cutflow) {
-            *total += kept;
-        }
+        add(&mut tally.cutflow, &taken.cutflow);
         tally.read += taken.entries;
         missing += taken.missing;
-        for hole in taken.record["holes"].as_array().into_iter().flatten() {
+        for hole in items(&taken.record["holes"]) {
             tally.holes.push((sample.name.clone(), hole.clone()));
         }
-        tally
-            .files
-            .push(json!({"sample": sample.name, "path": input.file.at, "rows": taken.rows}));
+        listed.push(json!({"sample": sample.name, "path": input.file.at, "rows": taken.rows}));
         records.insert(input.file.at.clone(), taken.record);
         rows += taken.rows;
     }
     Ok((rows, records, missing))
 }
 
-/// Every sample joined: its rows, its `made.files` record, and what it misses; and the tally.
+/// Every sample joined.
 struct Joined {
+    /// Each sample, with its rows.
     samples: Vec<write::Sample>,
+    /// The `data.files` records, in order.
+    listed: Vec<Value>,
+    /// The `made.files` records, by sample.
     files: Map<String, Value>,
     tally: Tally,
+    /// The entries chosen that each sample misses.
     missing: Vec<u64>,
 }
 
-/// The study's samples and `made.files`, the tally of every file, and what each sample misses.
-fn samples(plan: &Plan, done: &mut Done) -> Result<Joined, String> {
+/// The study's samples, and the records and the tally of their files, from what each file gave.
+fn samples(plan: &Plan, taken: Vec<Taken>) -> Result<Joined, String> {
     let mut tally = Tally {
         read: 0,
         holes: Vec::new(),
         cutflow: vec![0; plan.recipe.keep.len()],
-        files: Vec::new(),
     };
-    let (mut samples, mut made_files, mut missing) = (Vec::new(), Map::new(), Vec::new());
-    let mut taken = std::mem::take(&mut done.taken).into_iter();
+    let (mut samples, mut listed) = (Vec::new(), Vec::new());
+    let (mut files, mut missing) = (Map::new(), Vec::new());
+    let mut taken = taken.into_iter();
     for (index, sample) in plan.lock.samples.iter().enumerate() {
-        let (rows, records, lacks) = joined(sample, plan, index, &mut taken, &mut tally)?;
+        let (rows, records, lacks) =
+            joined(sample, plan, index, &mut taken, &mut tally, &mut listed)?;
         samples.push(write::Sample {
             name: sample.name.clone(),
             label: sample.label.clone(),
@@ -109,7 +112,7 @@ fn samples(plan: &Plan, done: &mut Done) -> Result<Joined, String> {
             metadata.insert(total.name.clone(), sum.into());
         }
         missing.push(lacks);
-        made_files.insert(
+        files.insert(
             sample.name.clone(),
             json!({"events": plan.asked[index].record(), "files": records, "metadata": metadata}),
         );
@@ -117,12 +120,13 @@ fn samples(plan: &Plan, done: &mut Done) -> Result<Joined, String> {
     // What each sample misses is said only in a file with holes, and then on every sample.
     if !tally.holes.is_empty() {
         for (sample, lacks) in plan.lock.samples.iter().zip(&missing) {
-            made_files[&sample.name]["metadata"]["events_missing"] = (*lacks).into();
+            files[&sample.name]["metadata"]["events_missing"] = (*lacks).into();
         }
     }
     Ok(Joined {
         samples,
-        files: made_files,
+        listed,
+        files,
         tally,
         missing,
     })
@@ -134,41 +138,38 @@ fn columns<'a>(
     plan: &'a Plan,
     spool: &'a write::Spool,
 ) -> Result<Vec<(String, write::Source<'a>)>, rowver::Error> {
-    let mut columns = Vec::new();
-    let mut read = 0;
-    for (index, ((name, _), (kind, listed))) in
-        plan.recipe.columns.iter().zip(&plan.kinds).enumerate()
-    {
-        if let Base::Columns(earlier) = &plan.from {
-            if earlier.reused[index] {
-                columns.push((
-                    name.clone(),
-                    write::Source::Copied(earlier.file(), name.clone()),
-                ));
-                continue;
-            }
-        }
-        let source = match spool.take(read)? {
-            Some(spooled) => write::Source::Spooled(spooled),
-            None => {
-                let buffer = NumericBuffer {
-                    kind: kind.name().into(),
-                    count: 0,
-                    bytes: Vec::new(),
-                };
-                write::Source::Values(match listed {
-                    true => write::Values::Jagged {
-                        counts: Vec::new(),
-                        content: buffer,
-                    },
-                    false => write::Values::Flat(buffer),
-                })
-            }
-        };
-        read += 1;
-        columns.push((name.clone(), source));
-    }
-    Ok(columns)
+    // The columns read are in the spool in their order.
+    let mut read = 0..;
+    let sources = plan.recipe.columns.iter().zip(&plan.kinds).enumerate();
+    sources
+        .map(|(index, ((name, _), (kind, listed)))| {
+            let source = match &plan.from {
+                Base::Columns(earlier) if earlier.reused[index] => {
+                    write::Source::Copied(earlier.file(), name.clone())
+                }
+                _ => spool
+                    .take(read.next().unwrap_or_default())?
+                    .map_or_else(|| none(*kind, *listed), write::Source::Spooled),
+            };
+            Ok((name.clone(), source))
+        })
+        .collect()
+}
+
+/// A column of no rows, of this kind, `listed` when each event has a list of them.
+fn none(kind: rvr_recipe::Kind, listed: bool) -> write::Source<'static> {
+    let content = NumericBuffer {
+        kind: kind.name().into(),
+        count: 0,
+        bytes: Vec::new(),
+    };
+    write::Source::Values(match listed {
+        true => write::Values::Jagged {
+            counts: Vec::new(),
+            content,
+        },
+        false => write::Values::Flat(content),
+    })
 }
 
 /// What failed writing the file at `path`, or the file the failure names, without what to do:
@@ -204,35 +205,20 @@ fn added(
     spool: &write::Spool,
     change: &mut rowver::change::Change,
 ) -> Result<Value, rowver::Error> {
-    let mut new = Vec::new();
-    let mut at = Vec::new();
-    for (name, source) in columns(plan, spool)? {
-        match source {
-            write::Source::Copied(..) => at.push(None),
-            source => {
-                at.push(Some(new.len()));
-                new.push((name, source));
-            }
-        }
-    }
+    let new = columns(plan, spool)?
+        .into_iter()
+        .filter(|(_, source)| !matches!(source, write::Source::Copied(..)))
+        .collect();
     let packed = change.pack(new, plan.workers)?;
     let mut data = change.header()["data"].clone();
-    let old: Vec<Value> = data["cols"].as_array().cloned().unwrap_or_default();
-    let cols: Vec<Value> = plan
-        .recipe
-        .columns
-        .iter()
-        .zip(at)
-        .map(|((name, _), at)| match at {
-            Some(at) => packed[at].clone(),
-            None => old
-                .iter()
-                .find(|c| c["name"] == name.as_str())
-                .cloned()
-                .unwrap_or(Value::Null),
-        })
+    let held = items(&data["cols"]).iter().chain(&packed);
+    let records: HashMap<&str, &Value> = held
+        .filter_map(|record| Some((record["name"].as_str()?, record)))
         .collect();
-    data["cols"] = cols.into();
+    let columns = plan.recipe.columns.iter();
+    data["cols"] = columns
+        .map(|(name, _)| records.get(name.as_str()).copied().cloned())
+        .collect();
     write::data_sealed(&mut data)?;
     Ok(data)
 }
@@ -254,21 +240,11 @@ fn kept_entries<'p>(
     earlier: &'p crate::reuse::Earlier,
     data: &Value,
 ) -> Vec<&'p [u64]> {
-    let inputs: std::collections::HashMap<(String, String), &[u64]> = plan
-        .work
-        .iter()
-        .filter_map(|input| {
-            Some((
-                (
-                    plan.lock.samples[input.sample].name.clone(),
-                    input.file.at.clone(),
-                ),
-                input.kept.as_deref()?,
-            ))
-        })
+    let inputs = plan.work.iter();
+    let inputs: HashMap<(String, String), &[u64]> = inputs
+        .filter_map(|input| Some((input.key(&plan.lock), input.kept.as_deref()?)))
         .collect();
-    let listed = data["files"].as_array().map_or(&[][..], Vec::as_slice);
-    listed
+    items(&data["files"])
         .iter()
         .map(|file| {
             let key = (
@@ -284,293 +260,239 @@ fn kept_entries<'p>(
         .collect()
 }
 
-/// Write the file the Plan presses, from what every file gave: the number of holes it has.
-pub(crate) fn write(plan: &Plan, mut done: Done) -> Result<usize, String> {
+/// The entries the press read, which the spool holds after its columns; what fails is of `at`.
+fn entry<'a>(plan: &Plan, done: &Done<'a>, at: &Path) -> Result<write::Source<'a>, String> {
+    let spooled = done.spool.take(plan.reading.len());
+    Ok(match spooled.map_err(|e| (done.stuck)(what(at, e)))? {
+        Some(spooled) => write::Source::Spooled(spooled),
+        None => write::Source::Values(write::Values::Flat(write::array::<i64>(&[]))),
+    })
+}
+
+/// Write the arrays of the file: its `data` section, and where they were written. `samples` and
+/// `listed` are the rows of each sample and of each file.
+fn arrays<'p>(
+    plan: &'p Plan,
+    done: &Done,
+    staged: &Path,
+    samples: Vec<write::Sample>,
+    listed: Vec<Value>,
+) -> Result<(Value, Target<'p>), String> {
     let (target, stuck) = (&plan.target, done.stuck);
-    let staged_file = plan.staging.join("pressed.rvr");
-    let Joined {
-        samples,
-        files: made_files,
-        tally,
-        missing,
-    } = samples(plan, &mut done)?;
-    // The entries the press read, spooled after its columns.
-    let entry = |at: &Path| -> Result<write::Source, String> {
-        Ok(
-            match done
-                .spool
-                .take(plan.reading.len())
-                .map_err(|e| stuck(what(at, e)))?
-            {
-                Some(spooled) => write::Source::Spooled(spooled),
-                None => write::Source::Values(write::Values::Flat(write::array::<i64>(&[]))),
-            },
-        )
-    };
-    let (mut data, into) = match &plan.from {
-        Base::Columns(earlier) if earlier.in_place => {
-            // The file was locked before it was read, and is held still (SPEC §8.12).
-            let locked = plan.locked.as_ref().ok_or_else(|| {
-                stuck(
-                    "a press in place holds no lock on its file (a bug in rvr: please report it)"
-                        .into(),
-                )
-            })?;
-            // Begun from the header the plan read under the lock, not read again.
-            let mut change = rowver::change::Change::of(locked, earlier.file())
-                .map_err(|e| stuck(what(target, e)))?;
-            // The rows read are the file's, in order, checked before anything is written: their
-            // entries against the file's, read and checked against its record as the plan was made.
-            let data = &change.header()["data"];
-            let read = kept_entries(plan, earlier, data);
-            write::rows_agree(&samples, unlike(entry(target)?), data, &read).map_err(|e| stuck(format!("{}: the rows read are not the file's rows: {e} (a bug in rvr; the file is as it was); please report it", target.display())))?;
-            let data = added(plan, done.spool, &mut change).map_err(|e| stuck(what(target, e)))?;
-            (data, Target::InPlace(Box::new(change)))
-        }
+    let earlier = match &plan.from {
+        Base::Columns(earlier) if earlier.in_place => earlier,
         _ => {
-            let entry = entry(&staged_file)?;
+            let failed = |e| stuck(what(staged, e));
             let rows = write::Rows {
                 samples,
-                files: tally.files.clone(),
-                entry,
+                files: listed,
+                entry: entry(plan, done, staged)?,
                 chunk_rows: plan.recipe.chunk_rows(),
             };
-            let columns = columns(plan, done.spool).map_err(|e| stuck(what(&staged_file, e)))?;
+            let columns = columns(plan, done.spool).map_err(failed)?;
             // One left by a crash, perhaps with the file's permissions (0444), is rvr's own, under the staging lock.
-            let _ = std::fs::remove_file(&staged_file);
-            let (data, laid) = write::stream(rows, columns, plan.workers, &staged_file)
-                .map_err(|e| stuck(what(&staged_file, e)))?;
-            (data, Target::New(laid))
+            let _ = std::fs::remove_file(staged);
+            let (data, laid) =
+                write::stream(rows, columns, plan.workers, staged).map_err(failed)?;
+            return Ok((data, Target::New(laid)));
         }
     };
-    let failed = |e: rowver::Error| e.to_string();
+    let failed = |e| stuck(what(target, e));
+    // The file was locked before it was read, and is held still (SPEC §8.12).
+    let locked = plan.locked.as_ref().ok_or_else(|| {
+        stuck("a press in place holds no lock on its file (a bug in rvr: please report it)".into())
+    })?;
+    // Begun from the header the plan read under the lock, not read again.
+    let mut change = rowver::change::Change::of(locked, earlier.file()).map_err(failed)?;
+    // The rows read are the file's, in order, checked before anything is written: their
+    // entries against the file's, read and checked against its record as the plan was made.
+    let data = &change.header()["data"];
+    let read = kept_entries(plan, earlier, data);
+    write::rows_agree(&samples, unlike(entry(plan, done, target)?), data, &read).map_err(|e| stuck(format!("{}: the rows read are not the file's rows: {e} (a bug in rvr; the file is as it was); please report it", target.display())))?;
+    let data = added(plan, done.spool, &mut change).map_err(failed)?;
+    Ok((data, Target::InPlace(Box::new(change))))
+}
+
+/// The file's `made` section, but for its checksum: what the press was given, and `files`, the
+/// records of what it read.
+fn made(plan: &Plan, files: Map<String, Value>) -> Value {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
     let text = |text: &str| json!({"sha256": write::text_checksum(text), "text": text});
-    let mut made = Map::new();
-    made.insert("study".into(), plan.study.as_str().into());
+    let mut recipe = text(&plan.texts.recipe);
+    recipe["format"] = "rvr-recipe".into();
+    recipe["columns"] = plan
+        .recipe
+        .columns
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    // The keys are written in the order they are put in.
+    let mut made = json!({ "study": plan.study });
     if let Some(title) = &plan.recipe.title {
-        made.insert("title".into(), title.as_str().into());
+        made["title"] = title.as_str().into();
     }
-    made.insert("built".into(), voms_proxy::utc(now).into());
-    made.insert(
-        "by".into(),
-        concat!("rvr ", env!("CARGO_PKG_VERSION")).into(),
-    );
-    made.insert("toolchain".into(), plan.toolchain.clone());
-    let mut pressed = text(&plan.texts.recipe);
-    pressed["format"] = "rvr-recipe".into();
-    pressed["columns"] = plan
-        .recipe
-        .columns
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    made.insert("recipe".into(), pressed);
-    made.insert("samples".into(), text(&plan.texts.samples));
-    made.insert("lock".into(), text(&plan.texts.lock));
-    made.insert("files".into(), Value::Object(made_files));
-    let mut made = Value::Object(made);
+    made["built"] = voms_proxy::utc(now).into();
+    made["by"] = concat!("rvr ", env!("CARGO_PKG_VERSION")).into();
+    made["toolchain"] = plan.toolchain.clone();
+    made["recipe"] = recipe;
+    made["samples"] = text(&plan.texts.samples);
+    made["lock"] = text(&plan.texts.lock);
+    made["files"] = files.into();
+    made
+}
+
+/// Derived columns that could not be worked out: why, and those the file is written without.
+struct Underived {
+    why: String,
+    gone: Vec<String>,
+}
+
+/// Put the records of the recipe's derived columns in `header`, worked out once, from the arrays
+/// laid for the file. When one fails, the file is written without them, so that what was read is
+/// kept; a press that only adds columns (`adding`) keeps those the file held, of the same
+/// expressions.
+fn derive(
+    plan: &Plan,
+    into: &Target,
+    adding: bool,
+    header: &mut Value,
+    stuck: &dyn Fn(String) -> String,
+) -> Result<Option<Underived>, String> {
+    let wanted = &plan.recipe.derived;
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let worked = into.derived(header, wanted).and_then(|records| {
+        header["derived"] = json!({ "columns": records });
+        crate::derive::sealed(header, None)
+    });
+    let Err(why) = worked else {
+        return Ok(None);
+    };
+    let target = plan.target.display();
+    let old = match &plan.from {
+        Base::Columns(earlier) if adding => items(&earlier.file().header()["derived"]["columns"]),
+        _ => &[],
+    };
+    let (mut held, mut gone) = (Vec::new(), Vec::new());
+    for (name, expression) in wanted {
+        let same =
+            |r: &&Value| r["name"] == name.as_str() && r["expression"] == expression.as_str();
+        match old.iter().find(same) {
+            Some(record) => held.push(record.clone()),
+            None => gone.push(name.clone()),
+        }
+    }
+    // Adding, every derived column it held is the recipe's (SPEC §8.2): with none new, what
+    // failed is not one of them, and the press keeps what it read.
+    if adding && gone.is_empty() {
+        return Err(stuck(format!("{target} could not be written: {why}")));
+    }
+    // Built on the file with nothing read, writing would keep nothing: it is left as it was.
+    if !matches!(plan.from, Base::Nothing) && plan.reads().is_empty() {
+        return Err(format!(
+            "{why}. {target} is as it was: put right what is said above and press again."
+        ));
+    }
+    header["derived"] = json!({ "columns": held });
+    crate::derive::without(header, &gone).map_err(|e| stuck(format!("{target} could not be written: {why}; and its [derived] lines could not be taken out of the recipe it carries, to write it without them: {e}")))?;
+    Ok(Some(Underived { why, gone }))
+}
+
+/// Seal the file `staged`, whose arrays are `laid`, with `header`, and put it at the target.
+fn put(
+    plan: &Plan,
+    done: &Done,
+    staged: &Path,
+    header: &mut Value,
+    laid: write::Laid,
+) -> Result<(), String> {
+    let target = &plan.target;
+    let write = || {
+        crate::derive::sealed(header, plan.signer.as_ref())
+            .map_err(|why| format!("{} could not be written: {why}", target.display()))?;
+        write::write_laid(header, laid).map_err(|e| what(staged, e))
+    };
+    // Not over a file another program moved there since the press locked the one it read,
+    // nor, where it holds no lock, over anything the path leads to, or anything else another
+    // program put there since the press began (SPEC §8.12).
+    let placed_at = std::cell::Cell::new(None);
+    let ready = || {
+        match &plan.locked {
+            Some(locked) => locked.there().map_err(|e| e.to_string())?,
+            None if std::fs::metadata(target).is_ok() || crate::plan::standing(target).is_some_and(|now| plan.found != Some(now)) => return Err(format!("{} was put there by another program while rvr pressed it, and is left as it is: move it away", target.display())),
+            None => {}
+        }
+        placed_at.set(done.journal.placing(staged));
+        Ok(())
+    };
+    // A press of more than a few seconds is on disk before what would carry it on goes. A file it
+    // replaces may have taken hours to press: the new one is on disk before it goes.
+    let sync = done.worth || plan.locked.is_some();
+    let put = crate::files::in_place(staged, target, sync, write, ready, |at, e| {
+        what(at, e.into())
+    });
+    if let (Err(_), Some(at)) = (&put, placed_at.get()) {
+        done.journal.unplaced(at);
+    }
+    put.map_err(done.stuck)?;
+    if sync {
+        let _ = std::fs::File::open(rowver::change::folder(target)).and_then(|f| f.sync_all());
+    }
+    Ok(())
+}
+
+/// Write the file the Plan presses, from what every file gave: the number of holes it has.
+pub(crate) fn write(plan: &Plan, mut done: Done) -> Result<usize, String> {
+    let (target, stuck, signer) = (&plan.target, done.stuck, plan.signer.as_ref());
+    let staged = plan.staging.join("pressed.rvr");
+    let joined = samples(plan, std::mem::take(&mut done.taken))?;
+    let (mut data, into) = arrays(plan, &done, &staged, joined.samples, joined.listed)?;
+    let failed = |e: rowver::Error| e.to_string();
+    let mut made = made(plan, joined.files);
     let names: Vec<&str> = plan.lock.samples.iter().map(|s| s.name.as_str()).collect();
-    let written: Vec<&str> = plan
-        .recipe
-        .columns
-        .iter()
-        .map(|(n, _)| n.as_str())
-        .collect();
-    data["sample_cols"] = write::sample_cols(&names, &made["files"], &written)
+    let columns = plan.recipe.columns.iter();
+    let columns: Vec<&str> = columns.map(|(name, _)| name.as_str()).collect();
+    data["sample_cols"] = write::sample_cols(&names, &made["files"], &columns)
         .map_err(failed)?
         .into();
     made["sha256"] = write::made_checksum(&made).map_err(failed)?.into();
     let rows = data["rows"].as_u64().unwrap_or(0);
     let mut header = json!({"rowver": rowver::VERSION, "data": data, "made": made});
-    let signer = plan.signer;
-    // The derived columns are worked out once, from the arrays laid for the file, for their
-    // records. One that fails leaves what was read: the file, without its derived columns; when
-    // it only adds columns (in place, or anew for want of a lock or the right to write), with
-    // those it held, of the same expressions.
-    let mut underived = None;
-    let adding = matches!(into, Target::InPlace(_))
-        || (plan.anew.is_some() && matches!(plan.from, Base::Columns(_)));
-    if !plan.recipe.derived.is_empty() {
-        if let Err(why) = into
-            .derived(&header, &plan.recipe.derived)
-            .and_then(|records| {
-                header["derived"] = json!({ "columns": records });
-                crate::derive::sealed(&mut header, None)
-            })
-        {
-            let old = match (&into, &plan.from) {
-                (Target::InPlace(change), _) => change.header()["derived"]["columns"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default(),
-                (Target::New(_), Base::Columns(earlier)) if adding => earlier.file().header()
-                    ["derived"]["columns"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            let had = |(name, expression): &(String, String)| {
-                old.iter()
-                    .find(|r| r["name"] == name.as_str() && r["expression"] == expression.as_str())
-                    .cloned()
-            };
-            let held: Vec<Value> = plan.recipe.derived.iter().filter_map(had).collect();
-            let gone: Vec<String> = plan
-                .recipe
-                .derived
-                .iter()
-                .map(|(name, _)| name.clone())
-                .filter(|name| !held.iter().any(|r| r["name"] == name.as_str()))
-                .collect();
-            // Adding, every derived column it held is the recipe's (SPEC §8.2): with none new, what
-            // failed is not one of them, and the press keeps what it read.
-            if adding && gone.is_empty() {
-                return Err(stuck(format!(
-                    "{} could not be written: {why}",
-                    target.display()
-                )));
-            }
-            // Built on the file with nothing read, writing would keep nothing: it is left as it was.
-            if !matches!(plan.from, Base::Nothing) && plan.reads().is_empty() {
-                return Err(format!(
-                    "{why}. {} is as it was: put right what is said above and press again.",
-                    target.display()
-                ));
-            }
-            header["derived"] = json!({ "columns": held });
-            crate::derive::without(&mut header, gone.clone()).map_err(|e| stuck(format!("{} could not be written: {why}; and its [derived] lines could not be taken out of the recipe it carries, to write it without them: {e}", target.display())))?;
-            underived = Some((why, gone));
-        }
-    }
+    let in_place = matches!(into, Target::InPlace(_));
+    let adding = in_place || (plan.anew.is_some() && matches!(plan.from, Base::Columns(_)));
+    let underived = derive(plan, &into, adding, &mut header, stuck)?;
     if let Some(root) = header.as_object_mut() {
         root.extend(plan.tools.clone());
     }
-    let was = match &into {
-        Target::InPlace(change) => change
-            .header()
-            .get("signature")
-            .map(|s| s["key"].as_str().unwrap_or_default().to_owned()),
-        Target::New(_) => None,
-    };
-    let in_place = matches!(into, Target::InPlace(_));
-    let unwritten = |why: String| format!("{} could not be written: {why}", target.display());
+    // In place, whose signature it replaces is said, when it had one or has one now.
+    let mut signed = None;
     match into {
         // Made in the file itself, under its lock and journal: put back as it was if cut short (or its header refused).
         Target::InPlace(change) => {
-            crate::derive::signed(&mut header, signer.as_ref())
-                .map_err(|why| stuck(unwritten(why)))?;
+            let was = change.header().get("signature");
+            let was = was.map(|s| s["key"].as_str().unwrap_or_default().to_owned());
+            if signer.is_some() || was.is_some() {
+                signed = Some(crate::key::resigned(signer, was.as_deref()));
+            }
+            crate::derive::signed(&mut header, signer).map_err(|why| {
+                stuck(format!("{} could not be written: {why}", target.display()))
+            })?;
             change.finish(&header).map_err(|e| stuck(what(target, e)))?;
         }
-        // A press of more than a few seconds is on disk before what would carry it on goes.
-        Target::New(laid) => {
-            let write = || {
-                crate::derive::sealed(&mut header, signer.as_ref())
-                    .map_err(unwritten)
-                    .and_then(|()| {
-                        write::write_laid(&header, laid).map_err(|e| what(&staged_file, e))
-                    })
-            };
-            // Not over a file another program moved there since the press locked the one it read,
-            // nor, where it holds no lock, over anything the path leads to, or anything else another
-            // program put there since the press began (SPEC §8.12).
-            let placed_at = std::cell::Cell::new(None);
-            let ready = || {
-                match &plan.locked {
-                    Some(locked) => locked.there().map_err(|e| e.to_string())?,
-                    None if std::fs::metadata(target).is_ok() || crate::plan::standing(target).is_some_and(|now| plan.found != Some(now)) => return Err(format!("{} was put there by another program while rvr pressed it, and is left as it is: move it away", target.display())),
-                    None => {}
-                }
-                placed_at.set(done.journal.placing(&staged_file));
-                Ok(())
-            };
-            // A file it replaces may have taken hours to press: the new one is on disk before it goes.
-            let sync = done.worth || plan.locked.is_some();
-            let put = crate::files::in_place(&staged_file, target, sync, write, ready, |at, e| {
-                what(at, e.into())
-            });
-            if let (Err(_), Some(at)) = (&put, placed_at.get()) {
-                done.journal.unplaced(at);
-            }
-            put.map_err(stuck)?;
-            if sync {
-                let _ =
-                    std::fs::File::open(crate::journal::parent(target)).and_then(|f| f.sync_all());
-            }
-        }
+        Target::New(laid) => put(plan, &done, &staged, &mut header, laid)?,
     }
-    // In place, whose signature it replaces is said, when it had one or has one now.
-    let signed = (in_place && (signer.is_some() || was.is_some()))
-        .then(|| crate::key::resigned(signer.as_ref(), was.as_deref()));
     match underived {
-        Some((why, gone)) if adding => {
+        Some(Underived { why, gone }) if adding => {
             let signature = signed.map_or_else(String::new, |signed| format!(" It is {signed}."));
             return Err(format!("{why}. {} is written without the new derived columns {}, keeping those it held and what was read: put right what is said above and press again, which adds them and reads no input.{signature}", target.display(), gone.join(", ")));
         }
-        Some((why, _)) => return Err(format!("{why}. {} is written without its derived columns, so that what was read is kept: put right what is said above and press again, which, by the same rvr, adds them and reads no input.", target.display())),
+        Some(Underived { why, .. }) => return Err(format!("{why}. {} is written without its derived columns, so that what was read is kept: put right what is said above and press again, which, by the same rvr, adds them and reads no input.", target.display())),
         None => {}
     }
-    said(
-        plan,
-        &tally,
-        &missing,
-        signer.as_ref(),
-        (rows, in_place, signed),
-        done.started,
-    );
-    Ok(tally.holes.len())
-}
-
-/// What a press that wrote its file says: the cutflow, the key it signed with, the file (in
-/// place, with whose signature it replaced), its holes.
-fn said(
-    plan: &Plan,
-    tally: &Tally,
-    missing: &[u64],
-    signer: Option<&[u8; 32]>,
-    (rows, in_place, signed): (u64, bool, Option<String>),
-    started: std::time::Instant,
-) {
-    let target = &plan.target;
-    let added = match &plan.from {
-        Base::Samples(fill) => fill.added.as_deref(),
-        _ => None,
-    };
-    // Building on a file of other samples, what was read is the new samples'.
-    let read_now = |name: &String| added.is_none_or(|added| added.contains(name));
-    let built_on = matches!(plan.from, Base::Columns(_));
-    if !built_on && added.is_none_or(|added| !added.is_empty()) {
-        let lacks: u64 = plan
-            .lock
-            .samples
-            .iter()
-            .zip(missing)
-            .filter(|(s, _)| read_now(&s.name))
-            .map(|(_, m)| m)
-            .sum();
-        let entries = |n: u64| some(n as usize, "entry", "entries");
-        let read = match lacks {
-            _ if matches!(plan.from, Base::Holes(_)) => {
-                format!("{} in the holes", entries(tally.read))
-            }
-            0 => entries(tally.read),
-            lacks => format!("{} of {}", count(tally.read), entries(tally.read + lacks)),
-        };
-        let read = match added {
-            Some(added) => format!("{read} of the new {}", crate::core::named(added)),
-            None => read,
-        };
-        match plan.recipe.keep.is_empty() {
-            true => println!("Read {read}; with no cuts, every one is kept."),
-            false => println!("Read {read}; kept after each cut:"),
-        }
-        for (cut, kept) in plan.recipe.keep.iter().zip(&tally.cutflow) {
-            println!("  {:30} {:>13}", cut.name, count(*kept));
-        }
-    }
+    cutflow(plan, &joined.tally, &joined.missing);
     match (&signed, signer) {
         (Some(signed), _) => println!("{}{}.", signed[..1].to_uppercase(), &signed[1..]),
         (None, Some(secret)) => println!(
@@ -579,7 +501,57 @@ fn said(
         ),
         (None, None) => {}
     }
-    let with = match tally.holes.len() {
+    said(plan, &joined.tally.holes, rows, in_place, done.started);
+    Ok(joined.tally.holes.len())
+}
+
+/// Say how many entries a press that wrote its file read, and how many each cut kept; nothing when
+/// it built on a file's columns, or read no sample.
+fn cutflow(plan: &Plan, tally: &Tally, missing: &[u64]) {
+    // Building on a file of other samples, what was read is the new samples'.
+    let added = match &plan.from {
+        Base::Columns(_) => return,
+        Base::Samples(fill) => fill.added.as_deref(),
+        _ => None,
+    };
+    if added.is_some_and(<[String]>::is_empty) {
+        return;
+    }
+    let read_now = |name: &String| added.is_none_or(|added| added.contains(name));
+    let samples = plan.lock.samples.iter().zip(missing);
+    let lacks: u64 = samples
+        .filter(|(sample, _)| read_now(&sample.name))
+        .map(|(_, missing)| missing)
+        .sum();
+    let entries = |n: u64| some(n as usize, "entry", "entries");
+    let read = match lacks {
+        _ if matches!(plan.from, Base::Holes(_)) => format!("{} in the holes", entries(tally.read)),
+        0 => entries(tally.read),
+        lacks => format!("{} of {}", count(tally.read), entries(tally.read + lacks)),
+    };
+    let read = match added {
+        Some(added) => format!("{read} of the new {}", crate::core::named(added)),
+        None => read,
+    };
+    match plan.recipe.keep.is_empty() {
+        true => println!("Read {read}; with no cuts, every one is kept."),
+        false => println!("Read {read}; kept after each cut:"),
+    }
+    for (cut, kept) in plan.recipe.keep.iter().zip(&tally.cutflow) {
+        println!("  {:30} {:>13}", cut.name, count(*kept));
+    }
+}
+
+/// Say the file a press wrote, `in_place` or anew, and its holes, each with its sample.
+fn said(
+    plan: &Plan,
+    holes: &[(String, Value)],
+    rows: u64,
+    in_place: bool,
+    started: std::time::Instant,
+) {
+    let target = &plan.target;
+    let with = match holes.len() {
         0 => ".".to_string(),
         n => format!(", with {}:", some(n, "hole", "holes")),
     };
@@ -600,14 +572,14 @@ fn said(
         bytes as f64 / 1e6,
         started.elapsed().as_secs_f64()
     );
-    for (sample, hole) in &tally.holes {
+    for (sample, hole) in holes {
         let kind = hole["kind"].as_str().unwrap_or("");
         println!(
             "  {kind:11} {sample}  {}",
             hole["why"].as_str().unwrap_or("")
         );
     }
-    if !tally.holes.is_empty() {
+    if !holes.is_empty() {
         println!("rvr press --fill reads them again once they can be read.");
     }
 }

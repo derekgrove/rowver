@@ -5,7 +5,7 @@ use crate::options::Options;
 use crate::plan::{Asked, At, Choose, On, Place};
 use crate::reproduce::{base, study_texts};
 use crate::samples::some;
-use rowver::rvr::Reader;
+use rowver::rvr::{items, Reader};
 use rowver::study::lock::Lock;
 use serde_json::Value;
 use std::path::Path;
@@ -25,18 +25,14 @@ pub fn empty_main(options: &Options) -> u8 {
     if !force && !crate::at_terminal() {
         return crate::report("empty", Err("nothing was emptied: `rvr empty` discards column data and requires confirmation in non-interactive sessions; pass --force (or -f) to proceed.".into()));
     }
+    let (study, anyway) = (
+        options.value("--study").map(Path::new),
+        options.has("--anyway"),
+    );
     let mut code = 0;
     for file in &options.words {
-        code = code.max(crate::report(
-            "empty",
-            empty(
-                Path::new(file),
-                options.value("--study").map(Path::new),
-                options.has("--anyway"),
-                force,
-            )
-            .map(|()| 0),
-        ));
+        let emptied = empty(Path::new(file), study, anyway, force);
+        code = code.max(crate::report("empty", emptied.map(|()| 0)));
     }
     code
 }
@@ -47,15 +43,9 @@ pub fn refill_main(options: &Options) -> u8 {
         Ok(workers) => workers,
         Err(why) => return crate::wrong("refill", &why),
     };
-    crate::report(
-        "refill",
-        refill(
-            Path::new(&options.words[0]),
-            options.value("--study").map(Path::new),
-            workers,
-        )
-        .map(|()| 0),
-    )
+    let file = Path::new(&options.words[0]);
+    let refilled = refill(file, options.value("--study").map(Path::new), workers);
+    crate::report("refill", refilled.map(|()| 0))
 }
 
 /// Empty `file`, unless it has holes or, without `anyway`, an input differs from its lock; asked
@@ -71,7 +61,8 @@ fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result
         println!("{shown} is empty already.");
         return Ok(());
     }
-    if reader.rows().map_err(|e| rowver::plain(file, &e))? == 0 {
+    let rows = reader.rows().map_err(|e| rowver::plain(file, &e))?;
+    if rows == 0 {
         println!("{shown} has no rows, so its arrays hold no bytes: there is nothing to empty.");
         return Ok(());
     }
@@ -121,10 +112,7 @@ fn empty(file: &Path, study: Option<&Path>, anyway: bool, force: bool) -> Result
         ),
     };
     if !force {
-        let rows = reader.rows().map_err(|e| rowver::plain(file, &e))?;
-        let columns = reader.header()["data"]["cols"]
-            .as_array()
-            .map_or(0, Vec::len);
+        let columns = items(&reader.header()["data"]["cols"]).len();
         let size = std::fs::metadata(file).map_or(0, |m| m.len());
         let question = format!("Empty {shown} ({}, {}, {})? Its columns go and its header stays; rvr refill presses them again from the study it carries, reading its inputs again.{linked} [y/N] ", some(rows, "row", "rows"), some(columns, "column", "columns"), amount(size));
         let yes = crate::yes(&question).map_err(|why| {
@@ -192,31 +180,21 @@ fn refill(file: &Path, study: Option<&Path>, workers: usize) -> Result<(), Strin
     }
     let (texts, name) = study_texts(shell.header());
     let base = base(file, study, &texts.lock)?;
-    let (staged, out) = (
-        rowver::write::beside(&real, ".refill"),
-        rowver::write::beside(&real, ".refilled"),
-    );
-    if let Some(there) = [&staged, &out]
-        .into_iter()
-        .find(|p| std::fs::symlink_metadata(p).is_ok())
-    {
-        return Err(format!(
-            "{} is in the way: remove it, and refill again.",
-            there.display()
-        ));
+    let staged = rowver::write::beside(&real, ".refill");
+    let out = rowver::write::beside(&real, ".refilled");
+    for path in [&staged, &out] {
+        if std::fs::symlink_metadata(path).is_ok() {
+            return Err(format!(
+                "{} is in the way: remove it, and refill again.",
+                path.display()
+            ));
+        }
     }
     println!(
         "Pressing the study {shown} carries again, into {}:",
         staged.display()
     );
-    let place = Place {
-        base,
-        study: name,
-        target: staged.clone(),
-        at: At::Missing,
-        locked: None,
-        found: None,
-    };
+    let place = Place::unlocked(base, name, staged.clone(), At::Missing);
     // The copy pressed beside it is not signed: only its arrays are kept.
     let asked = Asked {
         choose: Choose::Recorded(shell.header()["made"]["files"].clone()),
@@ -263,16 +241,14 @@ fn settle(
     if holes > 0 {
         return Err(format!("re-pressing produced {} not present originally: an input could not be read, as shown above. Restore each input as recorded in samples.lock, then run rvr refill {shown} again.", some(holes, "hole", "holes")));
     }
+    let was_signed = shell.header().get("signature");
+    let was_signed = was_signed.map(|s| s["key"].as_str().unwrap_or_default());
     let pressed = Reader::open(staged).map_err(|e| rowver::plain(staged, &e))?;
     let (was, now) = (&shell.header()["data"], &pressed.header()["data"]);
     // The same bytes, wherever this press laid them: each is put back where the file records it.
     let said = if without(was, &["at"]) == without(now, &["at"]) {
         rowver::write::refilled(locked, staged, out).map_err(|e| e.to_string())?;
-        let signer = shell
-            .header()
-            .get("signature")
-            .map(|s| crate::key::whose(s["key"].as_str().unwrap_or_default()));
-        match signer {
+        match was_signed.map(crate::key::whose) {
             Some(whose) => format!("every column is back, byte for byte as it was, and its signature, by {whose}, is as it was"),
             None => "every column is back, byte for byte as it was; it is not signed".into(),
         }
@@ -285,11 +261,7 @@ fn settle(
         }
         let signer = crate::key::secret()?;
         crate::derive::rewritten(staged, out, &mut header, signer.as_ref())?;
-        let was = shell
-            .header()
-            .get("signature")
-            .map(|s| s["key"].as_str().unwrap_or_default().to_owned());
-        let signed = crate::key::resigned(signer.as_ref(), was.as_deref());
+        let signed = crate::key::resigned(signer.as_ref(), was_signed);
         format!("every column's values are as its checksums say; this rvr compresses them otherwise, so its header is written again with their new places, {signed}")
     } else {
         return Err(format!("pressed again, {} not what it records: its inputs, or the rvr that reads them, have changed since it was pressed. rvr reproduce {shown} presses its study into a file of its own and compares the two.", differing(was, now).join(", ")));
@@ -336,11 +308,10 @@ fn differing(was: &Value, now: &Value) -> Vec<String> {
         .filter(|key| placeless(&was[*key]) != placeless(&now[*key]))
         .map(|key| format!("its {key}"))
         .collect();
-    let columns = |data: &Value| data["cols"].as_array().cloned().unwrap_or_default();
-    let now_columns = columns(now);
-    for column in columns(was) {
-        let again = now_columns.iter().find(|c| c["name"] == column["name"]);
-        if again.is_none_or(|again| placeless(again) != placeless(&column)) {
+    for column in items(&was["cols"]) {
+        let mut again = items(&now["cols"]).iter();
+        let again = again.find(|c| c["name"] == column["name"]);
+        if again.is_none_or(|again| placeless(again) != placeless(column)) {
             names.push(column["name"].as_str().unwrap_or_default().to_owned());
         }
     }

@@ -9,8 +9,9 @@ use crate::plan::{Base, Input, Plan};
 use crate::samples::remote::{second, Watch, AGAIN, QUIET};
 use crate::samples::some;
 use crate::take::{chosen_of, missed, ranges, sentence, take, Shared, Taken};
+use rowver::parallel::lock;
 use rowver::rvr::derived::fields;
-use rowver::rvr::grouped as count;
+use rowver::rvr::{grouped as count, items};
 use rowver::study::lock::File;
 use rowver::write::Spool;
 use rvr_recipe::Constant;
@@ -32,12 +33,10 @@ pub fn press(plan: Plan) -> Result<usize, String> {
         .unwrap_or_default();
     let picked_up = !resumed.is_empty();
     let watch = Arc::new(Watch::press(second() * QUIET, second() * AGAIN));
-    let files: Vec<(usize, &File)> = plan
-        .reads()
-        .iter()
-        .enumerate()
+    let inputs = plan.reads().iter().enumerate();
+    let files: Vec<&File> = inputs
         .filter(|(at, _)| !resumed.contains_key(at))
-        .map(|(_, i)| (i.sample, &i.file))
+        .map(|(_, input)| &input.file)
         .collect();
     let (storage, offline) = connect(&files, &watch);
     let (spool, journal) = crate::journal::stage(&plan.target, &staged, &plan.identity, picked)?;
@@ -49,20 +48,14 @@ pub fn press(plan: Plan) -> Result<usize, String> {
         chosen[input.sample] += chosen_of(input);
         if let Some(taken) = resumed.get(&at) {
             already[input.sample] += taken.entries + taken.missing;
-            holed += taken.record["holes"]
-                .as_array()
-                .filter(|_| input.kept.is_none())
-                .map_or(0, Vec::len);
+            holed += found(input, taken).len();
         }
     }
     let names = plan.lock.samples.iter().map(|s| s.name.clone());
-    let bars = names
-        .zip(chosen)
-        .zip(already)
-        .map(|((name, chosen), done)| (name, chosen, done))
-        .collect();
-    let display =
-        crate::progress::Display::start(bars, resumed.values().map(|t| t.rows as u64).sum(), holed);
+    let bars = names.zip(chosen).zip(already);
+    let bars = bars.map(|((name, chosen), done)| (name, chosen, done));
+    let kept = resumed.values().map(|t| t.rows as u64).sum();
+    let display = crate::progress::Display::start(bars.collect(), kept, holed);
     let stats = Arc::new(IoStats::default());
     let decompression_threads = decompression_threads(plan.workers, files.len());
     let reach = Reach {
@@ -123,32 +116,24 @@ pub fn press(plan: Plan) -> Result<usize, String> {
             again(&save(), plan.reads().len())
         )
     };
-    let taken = match &plan.from {
+    if let Base::Holes(fill) = &plan.from {
+        let chosen: u64 = plan.reads().iter().map(chosen_of).sum();
+        let missing: u64 = read.iter().map(|t| t.missing).sum();
         // A fill that read none of its holes again, each failing as before, leaves the file.
-        Base::Holes(fill)
-            if read.iter().map(|t| t.missing).sum::<u64>()
-                == plan.reads().iter().map(chosen_of).sum::<u64>()
-                && crate::fill::same_kinds(fill, &plan.lock, plan.reads(), &read) =>
-        {
-            let asked = plan
-                .reads()
-                .iter()
-                .flat_map(|i| i.ranges.iter().flatten())
-                .count();
+        if missing == chosen && crate::fill::same_kinds(fill, &plan.lock, plan.reads(), &read) {
             println!(
                 "None of the {} could be read: {} is as it was.",
-                some(asked, "hole", "holes"),
+                some(holes_of(plan.reads()), "hole", "holes"),
                 plan.target.display()
             );
             write_stats(&stats)?;
             return Ok(rowver::rvr::holes(fill.file.header()).len());
         }
+    }
+    let taken = match &plan.from {
         Base::Holes(fill) | Base::Samples(fill) => {
-            let names: Vec<&str> = plan
-                .outputs()
-                .iter()
-                .map(|((name, _), _)| name.as_str())
-                .collect();
+            let outputs = plan.outputs();
+            let names: Vec<&str> = outputs.iter().map(|((name, _), _)| name.as_str()).collect();
             crate::fill::spool_old(&spool, fill, &names, &plan.laid, plan.workers)
                 .map_err(&stuck)?;
             crate::fill::merged(&plan.work, &plan.lock, fill, &plan.laid, read, &plan.recipe)?
@@ -220,8 +205,7 @@ fn announce(plan: &Plan) {
             ),
         },
         Base::Holes(_) => {
-            let holes = reads.iter().flat_map(|i| i.ranges.iter().flatten()).count();
-            println!("Filling {target}: reading {} of {}, {}, {at_a_time} at a time; every other row is the file's own:", some(holes, "hole", "holes"), some(reads.len(), "file", "files"), some(entries as usize, "entry", "entries"));
+            println!("Filling {target}: reading {} of {}, {}, {at_a_time} at a time; every other row is the file's own:", some(holes_of(reads), "hole", "holes"), some(reads.len(), "file", "files"), some(entries as usize, "entry", "entries"));
         }
         Base::Columns(earlier) => {
             let kept: usize = plan.work.iter().map(|i| i.kept.as_ref().map_or(0, Vec::len)).sum();
@@ -240,15 +224,25 @@ fn announce(plan: &Plan) {
 
 /// The samples a press of other samples than the file's reads: "sample c", "samples c, d".
 pub(crate) fn named(added: &[String]) -> String {
-    format!(
-        "{} {}",
-        if added.len() == 1 {
-            "sample"
-        } else {
-            "samples"
-        },
-        added.join(", ")
-    )
+    let what = match added.len() {
+        1 => "sample",
+        _ => "samples",
+    };
+    format!("{what} {}", added.join(", "))
+}
+
+/// How many holes a fill reads of `reads`.
+fn holes_of(reads: &[Input]) -> usize {
+    reads.iter().flat_map(|i| i.ranges.iter().flatten()).count()
+}
+
+/// The holes this press found in `input`: building on an earlier file, its holes are carried, not
+/// found again.
+fn found<'a>(input: &Input, taken: &'a Taken) -> &'a [Value] {
+    match input.kept {
+        Some(_) => &[],
+        None => items(&taken.record["holes"]),
+    }
 }
 
 /// Building on columns with none to read, what each file gives: the earlier file's rows of it and
@@ -333,7 +327,7 @@ fn take_all(
                         ),
                         Err(_) => watch.stop.store(true, Ordering::Release),
                     }
-                    done.lock().unwrap_or_else(|e| e.into_inner())[at] = Some(taken);
+                    lock(&done)[at] = Some(taken);
                 })
             })
             .collect();
@@ -383,17 +377,10 @@ fn finished_one(
     // What its runs did not tell the bars: a hole, a file not read.
     let rest = (taken.entries + taken.missing).saturating_sub(progressed);
     shared.counts.ran(input.sample, rest, 0);
-    // Building on an earlier file, its holes are carried, not found again.
-    let holes = taken.record["holes"]
-        .as_array()
-        .filter(|_| input.kept.is_none());
-    let holes: &[Value] = holes.map_or(&[], Vec::as_slice);
+    let holes = found(input, taken);
     // A file holed for a passing reason is read again by a press that carries on.
-    if shared.carries
-        && !holes
-            .iter()
-            .any(|hole| passing(hole["kind"].as_str().unwrap_or("")))
-    {
+    let passes = |hole: &Value| passing(hole["kind"].as_str().unwrap_or(""));
+    if shared.carries && !holes.iter().any(passes) {
         let orders: Vec<usize> = match &input.ranges {
             Some(ranges) => ranges.iter().map(|(_, _, order)| *order).collect(),
             None => vec![input.order],
@@ -404,20 +391,17 @@ fn finished_one(
     }
     let n = finished.fetch_add(1, Ordering::Relaxed) + 1;
     let name = input.file.at.rsplit('/').next().unwrap_or(&input.file.at);
-    crate::progress::file(
-        shared.counts,
-        &format!(
-            "  {n:>w$}/{files}  {:>11} {:7}  {:>9} kept   {name}",
-            count(taken.entries),
-            if taken.entries == 1 {
-                "entry"
-            } else {
-                "entries"
-            },
-            count(taken.rows as u64),
-            w = files.to_string().len()
-        ),
+    let entries = match taken.entries {
+        1 => "entry",
+        _ => "entries",
+    };
+    let line = format!(
+        "  {n:>w$}/{files}  {:>11} {entries:7}  {:>9} kept   {name}",
+        count(taken.entries),
+        count(taken.rows as u64),
+        w = files.to_string().len()
     );
+    crate::progress::file(shared.counts, &line);
     for hole in holes {
         shared.counts.holed();
         let (kind, why) = (

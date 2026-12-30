@@ -13,6 +13,8 @@ use crate::plan::{Input, Output, Shape};
 use crate::samples::remote::STOPPED;
 use crate::samples::resolve;
 use hep_root::{RootFile, Tree};
+use rowver::parallel::lock;
+use rowver::rvr::items;
 use rowver::study::lock::Branch;
 use rowver::write;
 use rvr_recipe::{Columns, Constant, Picked, Recipe, Scope};
@@ -121,12 +123,17 @@ pub(crate) fn whole(input: &Input, entries: u64) -> bool {
                 .is_none_or(|r| matches!(r[..], [(0, to, _)] if to >= entries)))
 }
 
+/// Those of `entries`, which ascend, in `[first, last)`.
+fn within(entries: &[u64], first: u64, last: u64) -> &[u64] {
+    let from = entries.partition_point(|entry| *entry < first);
+    let to = entries.partition_point(|entry| *entry < last);
+    &entries[from..to.max(from)]
+}
+
 /// How many entries of `[first, last)` an input's choice chose: all, or a random choice's.
 pub(crate) fn chosen_in(input: &Input, first: u64, last: u64) -> u64 {
     match &input.chosen {
-        Some(chosen) => {
-            (chosen.partition_point(|e| *e < last) - chosen.partition_point(|e| *e < first)) as u64
-        }
+        Some(chosen) => within(chosen, first, last).len() as u64,
         None => last.saturating_sub(first),
     }
 }
@@ -194,12 +201,7 @@ pub(crate) fn range(hole: &Value) -> (u64, u64) {
 
 /// The holes a file's record holds, as `[first, last)`.
 pub(crate) fn ranges(record: &Value) -> Vec<(u64, u64)> {
-    record["holes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(range)
-        .collect()
+    items(&record["holes"]).iter().map(range).collect()
 }
 
 /// `text` ending as a sentence does.
@@ -337,18 +339,24 @@ fn other_totals(
     Ok(sums)
 }
 
-/// Each stored column read, worked out over the events of `scope` and gathered.
+/// Each stored column read, worked out over the events of `scope` and gathered; when one cannot be,
+/// none is.
 fn columns(
     shared: &Shared,
     scope: &Scope,
     events: usize,
     gathered: &mut [Gathered],
 ) -> rvr_recipe::Result<()> {
-    for ((column, _), gathered) in shared.outputs.iter().zip(gathered) {
+    let before = held_lengths(gathered);
+    let mut outputs = shared.outputs.iter().zip(gathered.iter_mut());
+    let done = outputs.try_for_each(|((column, _), gathered)| {
         let array = stored(shared.recipe, scope, column, events)?;
-        gather(gathered, array).map_err(rvr_recipe::problem)?;
+        gather(gathered, array).map_err(rvr_recipe::problem)
+    });
+    if done.is_err() {
+        put_back(gathered, &before);
     }
-    Ok(())
+    done
 }
 
 /// An error over picked rows as one over the run's rows: its event, and the rows of its part.
@@ -366,66 +374,264 @@ pub(crate) fn unpicked(
     }
 }
 
-/// One run's chosen entries (`chosen`, its rows) through the totals and the cuts, and its kept
-/// events' stored columns into `gathered`: the rows it kept. A run is kept whole or not at all.
-fn evaluated(
-    shared: &Shared,
-    sample: &BTreeMap<String, Constant>,
-    branches: &dyn Columns,
+/// What a file's runs gave: its rows, its holes, its cutflow and its totals over the events read.
+struct Read {
     rows: usize,
-    chosen: &[usize],
-    gathered: &mut [Gathered],
-    read: &mut Read,
-) -> Result<Vec<usize>, (rvr_recipe::Error, Range<usize>)> {
-    let before = held_lengths(gathered);
-    let done = worked_out(shared, sample, branches, rows, chosen, gathered, read);
-    if done.is_err() {
-        put_back(gathered, &before);
-    }
-    done
+    holes: Vec<(u64, u64, Failed)>,
+    cutflow: Vec<u64>,
+    totals: Vec<f64>,
 }
 
-/// `evaluated`, before what a run that failed gathered is put back.
-fn worked_out(
-    shared: &Shared,
-    sample: &BTreeMap<String, Constant>,
-    branches: &dyn Columns,
-    rows: usize,
-    chosen: &[usize],
-    gathered: &mut [Gathered],
-    read: &mut Read,
-) -> Result<Vec<usize>, (rvr_recipe::Error, Range<usize>)> {
-    let recipe = shared.recipe;
-    let (mut sums, mut counted) = (read.totals.clone(), vec![0_u64; recipe.keep.len()]);
-    let picked = Picked::new(branches, chosen, rows);
-    // With no cuts every chosen entry is kept: totals and columns are worked out in one pass.
-    let kept_rows = if recipe.keep.is_empty() {
-        let mut work = |run: &dyn Columns, from: usize, to: usize| {
-            let scope = Scope::new(run, sample, &recipe.defines);
-            let (part, mut more) = (held_lengths(gathered), sums.clone());
-            let done = summed(recipe, &scope, to - from, &mut more)
-                .and_then(|()| columns(shared, &scope, to - from, gathered));
-            match done {
-                Ok(()) => sums = more,
-                Err(_) => put_back(gathered, &part),
+/// One file as its events are read: where they come from, and what is kept of them.
+struct Reading<'a> {
+    shared: &'a Shared<'a>,
+    input: &'a Input,
+    /// Its sample's fields, and `file`, its path.
+    sample: &'a BTreeMap<String, Constant>,
+    file: &'a RootFile<Held>,
+    tree: &'a Tree,
+    /// Of a remote file, the branches fetched ahead; none of a local one.
+    ahead: Option<Vec<&'a hep_root::Branch>>,
+    /// The stored columns of the events kept, and those events' entries, since they last went to the spool.
+    gathered: Vec<Gathered>,
+    entry: Vec<i64>,
+    read: Read,
+}
+
+impl<'a> Reading<'a> {
+    /// The file `file` of `input`, nothing read of its `tree` yet.
+    fn new(
+        shared: &'a Shared<'a>,
+        input: &'a Input,
+        sample: &'a BTreeMap<String, Constant>,
+        file: &'a RootFile<Held>,
+        tree: &'a Tree,
+    ) -> Self {
+        let recipe = shared.recipe;
+        let ahead = input.file.at.contains("://").then(|| {
+            let branches = tree.walk().into_iter().map(|(_, branch)| branch);
+            branches
+                .filter(|branch| {
+                    hep_root::columns::Kind::of(branch).is_ok()
+                        && mentioned(shared.mentions, sample, &branch.name)
+                })
+                .collect()
+        });
+        let columns = shared.outputs.iter();
+        Reading {
+            shared,
+            input,
+            sample,
+            file,
+            tree,
+            ahead,
+            gathered: columns
+                .map(|((name, _), kind)| Gathered::new(name, *kind))
+                .collect(),
+            entry: Vec::new(),
+            read: Read {
+                rows: 0,
+                holes: Vec::new(),
+                cutflow: vec![0; recipe.keep.len()],
+                totals: vec![0.0; recipe.totals.iter().filter(|t| t.tree.is_none()).count()],
+            },
+        }
+    }
+
+    /// Read the ranges `to_read` of the file's `entries` a run at a time, keeping the events the
+    /// cuts pass and sending their values to the spool, and counting each run's entries in
+    /// `progressed` as the bars are told of it.
+    fn ranges(
+        mut self,
+        entries: u64,
+        to_read: &[(u64, u64, usize)],
+        progressed: &mut u64,
+    ) -> Result<Read, Failed> {
+        let input = self.input;
+        let gap = if self.ahead.is_some() { chunk() } else { GAP };
+        // Building on an earlier file, the events it kept and no others, without the cuts.
+        let picks = input.kept.as_deref().or(input.chosen.as_deref());
+        'ranges: for (at, &(from, to, order)) in to_read.iter().enumerate() {
+            let (to, mut piece) = (to.min(entries), 0);
+            let here = picks.map(|picks| within(picks, from, to));
+            for (first, last) in runs(from, to, here, gap, chunk()) {
+                if self.shared.reach.watch.stop.load(Ordering::Acquire) {
+                    return Err(Failed::new(Fault::Stopped, STOPPED));
+                }
+                let kept = match self.run(first, last, picks) {
+                    Ok(kept) => kept,
+                    Err(failed) => {
+                        let failed = hole_or_end(failed, input)?;
+                        // Only a damaged basket leaves the rest of the file worth reading.
+                        if failed.fault.local() {
+                            self.read.holes.push((first, last, failed));
+                            continue;
+                        }
+                        // The rest of this range, and every range after it, is a hole.
+                        self.read.holes.push((first, to, failed.clone()));
+                        for &(from, to, _) in &to_read[at + 1..] {
+                            let to = to.min(entries);
+                            if chosen_in(input, from, to) > 0 {
+                                self.read.holes.push((from, to, failed.clone()));
+                            }
+                        }
+                        self.spool((order, piece))?;
+                        break 'ranges;
+                    }
+                };
+                let in_run = chosen_in(input, first, last);
+                self.shared.counts.ran(input.sample, in_run, kept as u64);
+                *progressed += in_run;
+                if self.held() >= SPOOLED {
+                    self.spool((order, piece))?;
+                    piece += 1;
+                }
             }
-            done
+            self.spool((order, piece))?;
+        }
+        match &input.kept {
+            Some(kept) if kept.len() != self.read.rows => Err(Failed::new(
+                Fault::Bug,
+                format!(
+                    "{}: {} events were read again of the {} the earlier file kept",
+                    input.file.at,
+                    self.read.rows,
+                    kept.len()
+                ),
+            )),
+            _ => Ok(self.read),
+        }
+    }
+
+    /// Read entries `[first, last)`, those among `picks` when there are any, and gather the events
+    /// kept: how many. A run is kept whole or not at all.
+    fn run(&mut self, first: u64, last: u64, picks: Option<&[u64]>) -> Result<usize, Failed> {
+        let count = (last - first) as usize;
+        let chosen: Vec<usize> = match picks {
+            Some(picks) => within(picks, first, last)
+                .iter()
+                .map(|entry| (entry - first) as usize)
+                .collect(),
+            None => (0..count).collect(),
         };
-        rvr_recipe::over_runs(&picked, chosen.len(), &mut work).map_err(unpicked(chosen))?;
-        chosen.to_vec()
-    } else {
+        if chosen.is_empty() {
+            return Ok(0);
+        }
+        if let Some(ahead) = &self.ahead {
+            // Fetching ahead only saves round trips; a branch that cannot be fetched is said
+            // when an expression asks for it. What failed before the run's reads says nothing.
+            let source = self.file.source().inner();
+            let _ = source.hold(spans(ahead, first as i64, last as i64));
+            if let Some(seen) = source.seen() {
+                seen.clear();
+            }
+        }
+        let before = held_lengths(&self.gathered);
+        let branches = Branches::over(self.file, self.tree, first as i64, last as i64);
+        let kept_rows = match self.evaluated(&branches, count, &chosen) {
+            Ok(kept_rows) => kept_rows,
+            Err((error, part)) => {
+                put_back(&mut self.gathered, &before);
+                return Err(self.failed(branches.failure(), &error, first, &part));
+            }
+        };
+        // The derived columns are worked out over the events one run of each sample kept, so that
+        // a value one cannot take stops the press now, not once every file is read.
+        let (shared, input) = (self.shared, self.input);
+        if !shared.recipe.derived.is_empty()
+            && !kept_rows.is_empty()
+            && lock(&shared.tried).insert(input.sample)
+        {
+            let entries: Vec<u64> = kept_rows.iter().map(|row| first + *row as u64).collect();
+            derived_tried(
+                shared.recipe,
+                shared.derived,
+                &self.gathered,
+                &before,
+                self.sample,
+                &entries,
+            )
+            .map_err(|failed| {
+                let why = format!("{}, tree {}, {}", input.file.at, input.tree, failed.why);
+                Failed::new(failed.fault, why)
+            })?;
+        }
+        let entries = kept_rows.iter().map(|row| (first + *row as u64) as i64);
+        self.entry.extend(entries);
+        Ok(kept_rows.len())
+    }
+
+    /// Why a run from entry `first` was not read: the `error` met in its `part`, and what kept a
+    /// branch from being read, when one was not.
+    fn failed(
+        &self,
+        unread: Option<hep_root::Error>,
+        error: &rvr_recipe::Error,
+        first: u64,
+        part: &Range<usize>,
+    ) -> Failed {
+        let at = &self.input.file.at;
+        // A branch that could not be read is the file's; a value one cannot take is the data's.
+        let mut fault = match unread {
+            Some(e) => fault_of(&e, self.file.source().inner().seen()),
+            None if error.1.is_some() => Fault::Data,
+            None => Fault::Bug,
+        };
+        // A local file that cannot be opened now at all (a mount gone) is not the file's fault; one
+        // that can, but not read there, is damaged there.
+        if self.ahead.is_none() && matches!(fault, Fault::Damaged | Fault::Save) {
+            let opens = resolve::local(at, self.shared.reach.dir)
+                .is_ok_and(|path| std::fs::File::open(path).is_ok());
+            fault = if opens { Fault::Damaged } else { Fault::Save };
+        }
+        let branches = self.tree.walk().into_iter();
+        let names: Vec<String> = branches.map(|(_, branch)| branch.name.clone()).collect();
+        let why = format!(
+            "{at}, tree {}, {}: {}{}",
+            self.input.tree,
+            located(error, first, part),
+            error.0,
+            hint(error, &names, self.shared.recipe)
+        );
+        Failed::new(fault, why)
+    }
+
+    /// One run's `chosen` entries (of its `rows`) through the totals and the cuts, and the stored
+    /// columns of the events kept gathered: the rows kept.
+    fn evaluated(
+        &mut self,
+        branches: &dyn Columns,
+        rows: usize,
+        chosen: &[usize],
+    ) -> Result<Vec<usize>, (rvr_recipe::Error, Range<usize>)> {
+        let (shared, sample, recipe) = (self.shared, self.sample, self.shared.recipe);
+        let (gathered, read) = (&mut self.gathered, &mut self.read);
+        let mut sums = read.totals.clone();
+        let picked = Picked::new(branches, chosen, rows);
+        // With no cuts every chosen entry is kept: totals and columns are worked out in one pass.
+        if recipe.keep.is_empty() {
+            let mut work = |run: &dyn Columns, from: usize, to: usize| {
+                let scope = Scope::new(run, sample, &recipe.defines);
+                let mut more = sums.clone();
+                summed(recipe, &scope, to - from, &mut more)?;
+                columns(shared, &scope, to - from, gathered)?;
+                sums = more;
+                Ok(())
+            };
+            rvr_recipe::over_runs(&picked, chosen.len(), &mut work).map_err(unpicked(chosen))?;
+            read.totals = sums;
+            return Ok(chosen.to_vec());
+        }
+        let mut counted = vec![0_u64; recipe.keep.len()];
         // The defined names the cuts worked out over every chosen entry at once, for the columns.
         let mut known = Vec::new();
         let mut work = |run: &dyn Columns, from: usize, to: usize| {
             let scope = Scope::new(run, sample, &recipe.defines);
             let (mut more, mut cut) = (sums.clone(), vec![0_u64; recipe.keep.len()]);
-            let keep = summed(recipe, &scope, to - from, &mut more)
-                .and_then(|()| kept(recipe, &scope, vec![true; to - from], &mut cut))?;
+            summed(recipe, &scope, to - from, &mut more)?;
+            let keep = kept(recipe, &scope, vec![true; to - from], &mut cut)?;
             sums = more;
-            counted
-                .iter_mut()
-                .zip(cut)
-                .for_each(|(all, here)| *all += here);
+            add(&mut counted, &cut);
             if (from, to) == (0, chosen.len()) {
                 known = scope.worked_out();
             }
@@ -436,302 +642,77 @@ fn worked_out(
             .concat();
         // The kept events, by place among the chosen ones: each branch, and each defined name the
         // cuts worked out, is picked down to them from what the cuts had, not worked out again.
-        let kept_at: Vec<usize> = keep
-            .iter()
-            .enumerate()
-            .filter(|(_, keep)| **keep)
-            .map(|(at, _)| at)
-            .collect();
+        let kept_at: Vec<usize> = (0..keep.len()).filter(|at| keep[*at]).collect();
         let kept_rows: Vec<usize> = kept_at.iter().map(|at| chosen[*at]).collect();
-        let known: Vec<(String, rvr_recipe::Array)> = known
-            .into_iter()
-            .map(|(name, array)| (name, array.picked(&kept_at)))
-            .collect();
-        let view = Picked::new(&picked, &kept_at, chosen.len());
-        let mut work = |run: &dyn Columns, from: usize, to: usize| {
-            let part = held_lengths(gathered);
-            let whole = (from, to) == (0, kept_at.len());
-            let seeded = known.iter().map(|(name, array)| {
-                (
-                    name.clone(),
-                    if whole {
-                        array.clone()
-                    } else {
-                        array.rows(from, to)
-                    },
-                )
-            });
-            let done = columns(
-                shared,
-                &Scope::new(run, sample, &recipe.defines).knowing(seeded),
-                to - from,
-                gathered,
-            );
-            if done.is_err() {
-                put_back(gathered, &part);
-            }
-            done
-        };
         if !kept_rows.is_empty() {
+            let known: Vec<(String, rvr_recipe::Array)> = known
+                .into_iter()
+                .map(|(name, array)| (name, array.picked(&kept_at)))
+                .collect();
+            let view = Picked::new(&picked, &kept_at, chosen.len());
+            let mut work = |run: &dyn Columns, from: usize, to: usize| {
+                let whole = (from, to) == (0, kept_at.len());
+                let seeded = known.iter().map(|(name, array)| {
+                    let array = match whole {
+                        true => array.clone(),
+                        false => array.rows(from, to),
+                    };
+                    (name.clone(), array)
+                });
+                let scope = Scope::new(run, sample, &recipe.defines).knowing(seeded);
+                columns(shared, &scope, to - from, gathered)
+            };
             rvr_recipe::over_runs(&view, kept_rows.len(), &mut work)
                 .map_err(unpicked(&kept_rows))?;
         }
-        kept_rows
-    };
-    read.totals = sums;
-    read.cutflow
-        .iter_mut()
-        .zip(counted)
-        .for_each(|(all, here)| *all += here);
-    Ok(kept_rows)
-}
-
-/// What a file's runs gave: its rows, its holes, its cutflow and its totals over the events read.
-struct Read {
-    rows: usize,
-    holes: Vec<(u64, u64, Failed)>,
-    cutflow: Vec<u64>,
-    totals: Vec<f64>,
-}
-
-/// Read a file's ranges a run at a time, keeping the events the cuts pass and sending their values
-/// to the spool, and counting each run's entries in `progressed` as the bars are told of it.
-#[allow(clippy::too_many_arguments)]
-fn read_runs(
-    shared: &Shared,
-    input: &Input,
-    file: &RootFile<Held>,
-    tree: &Tree,
-    sample: &BTreeMap<String, Constant>,
-    entries: u64,
-    to_read: &[(u64, u64, usize)],
-    progressed: &mut u64,
-) -> Result<Read, Failed> {
-    let (recipe, at) = (shared.recipe, &input.file.at);
-    let names: Vec<String> = tree
-        .walk()
-        .into_iter()
-        .map(|(_, b)| b.name.clone())
-        .collect();
-    let remote = at.contains("://");
-    let wanted: Vec<&hep_root::Branch> = match remote {
-        true => tree
-            .walk()
-            .into_iter()
-            .map(|(_, b)| b)
-            .filter(|b| {
-                hep_root::columns::Kind::of(b).is_ok()
-                    && mentioned(shared.mentions, sample, &b.name)
-            })
-            .collect(),
-        false => Vec::new(),
-    };
-    let mut gathered: Vec<Gathered> = shared
-        .outputs
-        .iter()
-        .map(|((name, _), kind)| Gathered::new(name, *kind))
-        .collect();
-    let mut read = Read {
-        rows: 0,
-        holes: Vec::new(),
-        cutflow: vec![0; recipe.keep.len()],
-        totals: vec![0.0; recipe.totals.iter().filter(|t| t.tree.is_none()).count()],
-    };
-    let mut entry: Vec<i64> = Vec::new();
-    let mut tried = recipe.derived.is_empty();
-    let gap = if remote { chunk() } else { GAP };
-    // Building on an earlier file, the events it kept and no others, without the cuts.
-    let picks = input.kept.as_deref().or(input.chosen.as_deref());
-    'ranges: for (at_range, &(from, to, order)) in to_read.iter().enumerate() {
-        let (to, mut piece, mut ended) = (to.min(entries), 0, false);
-        let here =
-            picks.map(|c| &c[c.partition_point(|e| *e < from)..c.partition_point(|e| *e < to)]);
-        for (first, last) in runs(from, to, here, gap, chunk()) {
-            if shared.reach.watch.stop.load(Ordering::Acquire) {
-                return Err(Failed::new(Fault::Stopped, STOPPED));
-            }
-            let count = (last - first) as usize;
-            let chosen: Vec<usize> = match picks {
-                Some(picks) => picks
-                    [picks.partition_point(|e| *e < first)..picks.partition_point(|e| *e < last)]
-                    .iter()
-                    .map(|e| (e - first) as usize)
-                    .collect(),
-                None => (0..count).collect(),
-            };
-            let in_run = chosen_in(input, first, last);
-            if chosen.is_empty() {
-                shared.counts.ran(input.sample, in_run, 0);
-                *progressed += in_run;
-                continue;
-            }
-            if remote {
-                // Fetching ahead only saves round trips; a branch that cannot be fetched is said
-                // when an expression asks for it. What failed before the run's reads says nothing.
-                let _ = file
-                    .source()
-                    .inner()
-                    .hold(spans(&wanted, first as i64, last as i64));
-                if let Some(seen) = file.source().inner().seen() {
-                    seen.clear();
-                }
-            }
-            let before = held_lengths(&gathered);
-            let branches = Branches::over(file, tree, first as i64, last as i64);
-            let kept_rows = match evaluated(
-                shared,
-                sample,
-                &branches,
-                count,
-                &chosen,
-                &mut gathered,
-                &mut read,
-            ) {
-                Ok(kept_rows) => kept_rows,
-                Err((error, part)) => {
-                    // A branch that could not be read is the file's; a value one cannot take is the data's.
-                    let fault = match branches.failure() {
-                        Some(e) => fault_of(&e, file.source().inner().seen()),
-                        None if error.1.is_some() => Fault::Data,
-                        None => Fault::Bug,
-                    };
-                    let mut failed = Failed::new(
-                        fault,
-                        format!(
-                            "{at}, tree {}, {}: {}{}",
-                            input.tree,
-                            located(&error, first, &part),
-                            error.0,
-                            hint(&error, &names, recipe)
-                        ),
-                    );
-                    // A local file that cannot be opened now at all (a mount gone) is not the file's
-                    // fault; one that can, but not read there, is damaged there.
-                    if !remote && matches!(fault, Fault::Damaged | Fault::Save) {
-                        let opens = resolve::local(at, shared.reach.dir)
-                            .is_ok_and(|path| std::fs::File::open(path).is_ok());
-                        failed.fault = if opens { Fault::Damaged } else { Fault::Save };
-                    }
-                    let failed = hole_or_end(failed, input)?;
-                    // Only a damaged basket leaves the rest of the file worth reading: otherwise the
-                    // rest of this range, and every range after it, is a hole.
-                    if failed.fault.local() {
-                        read.holes.push((first, last, failed));
-                        continue;
-                    }
-                    let rest = to_read[at_range + 1..]
-                        .iter()
-                        .map(|&(from, to, _)| (from, to.min(entries), failed.clone()));
-                    let rest: Vec<_> = rest
-                        .filter(|(from, to, _)| chosen_in(input, *from, *to) > 0)
-                        .collect();
-                    read.holes.push((first, to, failed));
-                    read.holes.extend(rest);
-                    ended = true;
-                    break;
-                }
-            };
-            // The derived columns are worked out over the events one run of each sample kept, so
-            // that a value one cannot take stops the press now, not once every file is read.
-            if !tried && !kept_rows.is_empty() {
-                tried = true;
-                if shared
-                    .tried
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(input.sample)
-                {
-                    let kept_entries: Vec<u64> =
-                        kept_rows.iter().map(|row| first + *row as u64).collect();
-                    derived_tried(
-                        recipe,
-                        shared.derived,
-                        &gathered,
-                        &before,
-                        sample,
-                        &kept_entries,
-                    )
-                    .map_err(|mut failed| {
-                        failed.why = format!("{at}, tree {}, {}", input.tree, failed.why);
-                        failed
-                    })?;
-                }
-            }
-            let kept_now = kept_rows.len();
-            entry.extend(kept_rows.iter().map(|row| (first + *row as u64) as i64));
-            shared.counts.ran(input.sample, in_run, kept_now as u64);
-            *progressed += in_run;
-            let held: usize = gathered
-                .iter()
-                .map(|g| g.bytes.len() + g.counts.as_ref().map_or(0, |c| c.len() * 8))
-                .sum();
-            if held + entry.len() * 8 >= SPOOLED {
-                spool(
-                    shared,
-                    input,
-                    &mut gathered,
-                    &mut entry,
-                    &mut read.rows,
-                    (order, piece),
-                )?;
-                piece += 1;
-            }
-        }
-        if !entry.is_empty() {
-            spool(
-                shared,
-                input,
-                &mut gathered,
-                &mut entry,
-                &mut read.rows,
-                (order, piece),
-            )?;
-        }
-        if ended {
-            break 'ranges;
-        }
+        read.totals = sums;
+        add(&mut read.cutflow, &counted);
+        Ok(kept_rows)
     }
-    if input
-        .kept
-        .as_ref()
-        .is_some_and(|kept| kept.len() != read.rows)
-    {
-        return Err(Failed::new(
-            Fault::Bug,
-            format!(
-                "{at}: {} events were read again of the {} the earlier file kept",
-                read.rows,
-                input.kept.as_ref().map_or(0, Vec::len)
-            ),
-        ));
-    }
-    Ok(read)
-}
 
-/// Send what a file has gathered to the spool, after checking, building on an earlier file, that its entries are the ones it kept.
-fn spool(
-    shared: &Shared,
-    input: &Input,
-    gathered: &mut [Gathered],
-    entry: &mut Vec<i64>,
-    rows: &mut usize,
-    order: write::Order,
-) -> Result<(), Failed> {
-    let at = &input.file.at;
-    if let Some(kept) = &input.kept {
-        let same = kept
-            .get(*rows..*rows + entry.len())
-            .is_some_and(|kept| kept.iter().zip(entry.iter()).all(|(k, e)| *k as i64 == *e));
-        if !same {
-            return Err(Failed::new(
-                Fault::Bug,
-                format!("{at}: the events read again are not the ones the earlier file kept"),
-            ));
-        }
+    /// How many bytes are gathered and not yet in the spool.
+    fn held(&self) -> usize {
+        let columns = self.gathered.iter();
+        let bytes: usize = columns
+            .map(|g| g.bytes.len() + g.counts.as_ref().map_or(0, |c| c.len() * 8))
+            .sum();
+        bytes + self.entry.len() * 8
     }
-    *rows += entry.len();
-    spooled(shared.spool, gathered, entry, order)
+
+    /// Send what is gathered, if anything, to the spool as its piece `order`, after checking,
+    /// building on an earlier file, that its entries are the ones that file kept.
+    fn spool(&mut self, order: write::Order) -> Result<(), Failed> {
+        let (at, rows) = (&self.input.file.at, self.entry.len());
+        if rows == 0 {
+            return Ok(());
+        }
+        if let Some(kept) = &self.input.kept {
+            let same = kept
+                .get(self.read.rows..self.read.rows + rows)
+                .is_some_and(|kept| kept.iter().zip(&self.entry).all(|(k, e)| *k as i64 == *e));
+            if !same {
+                return Err(Failed::new(
+                    Fault::Bug,
+                    format!("{at}: the events read again are not the ones the earlier file kept"),
+                ));
+            }
+        }
+        self.read.rows += rows;
+        spooled(
+            self.shared.spool,
+            &mut self.gathered,
+            &mut self.entry,
+            order,
+        )
         .map_err(|e| Failed::new(Fault::Save, format!("{at}: {e}")))
+    }
+}
+
+/// Add each of `more` to its total.
+pub(crate) fn add(totals: &mut [u64], more: &[u64]) {
+    for (total, more) in totals.iter_mut().zip(more) {
+        *total += more;
+    }
 }
 
 /// Read one file a run of entries at a time, keeping the events the cuts pass. A file that cannot
@@ -782,9 +763,8 @@ pub(crate) fn take(
         },
         false => Vec::new(),
     };
-    let read = read_runs(
-        shared, input, &file, &tree, &sample, entries, &to_read, progressed,
-    )?;
+    let read =
+        Reading::new(shared, input, &sample, &file, &tree).ranges(entries, &to_read, progressed)?;
     let mut record = planned(input);
     let chosen = chosen_of(input);
     // Building on an earlier file, its holes are this file's: what it kept was read around them.

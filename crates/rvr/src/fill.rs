@@ -4,13 +4,12 @@
 use crate::plan::Input;
 use crate::take::{missed, ranges, Taken};
 use rowver::choice::Events;
-use rowver::rvr::{Reader, HOLE_KINDS};
+use rowver::rvr::{items, Reader, HOLE_KINDS};
 use rowver::study::lock::Lock;
 use rowver::write;
 use rowver::write::NumericBuffer;
-use serde_json::Value;
-use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 /// What a fill reads of one file, and what it keeps.
@@ -57,7 +56,7 @@ pub fn fits(
     kinds: &[String],
 ) -> Result<Option<HashSet<(String, String)>>, String> {
     // The files it read none of, worked out only when a file of the lock is another ROOT file now.
-    let unread = OnceCell::new();
+    let mut unread = None;
     let made = &header["made"];
     let text = |key: &str| made[key]["text"].as_str().unwrap_or_default();
     let holes = rowver::rvr::holes(header);
@@ -75,34 +74,21 @@ pub fn fits(
     if text("recipe") != texts.recipe {
         return not("recipe.toml has changed since");
     }
-    let wanted: Vec<&rowver::rvr::Hole> =
-        holes.iter().filter(|h| kinds.contains(&h.kind)).collect();
-    if wanted.is_empty() {
+    // Only a file whose holes are read may have been resolved again; one the old file holds rows
+    // of must be the same ROOT file. A hole this fill does not read is kept as the old file found it.
+    let (read, kept): (Vec<_>, Vec<_>) = holes.iter().partition(|h| kinds.contains(&h.kind));
+    if read.is_empty() {
+        let has: BTreeSet<&str> = holes.iter().map(|h| h.kind.as_str()).collect();
         return Err(format!(
             "{shown} has no holes of kind {}: its holes are {}",
             kinds.join(", "),
-            holes
-                .iter()
-                .map(|h| h.kind.as_str())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>()
-                .join(", ")
+            Vec::from_iter(has).join(", ")
         ));
     }
+    let of = |holes: &[&rowver::rvr::Hole], sample: &str, at: &str| {
+        holes.iter().any(|h| h.sample == sample && h.file == at)
+    };
     let old = Lock::read(text("lock")).map_err(|p| format!("{shown} cannot be filled, as the samples.lock it carries does not check out ({p}): rvr press --full presses it again"))?;
-    // Only a file whose holes are read may have been resolved again; one the old file holds rows
-    // of must be the same ROOT file.
-    let read: Vec<(&str, &str)> = wanted
-        .iter()
-        .map(|h| (h.sample.as_str(), h.file.as_str()))
-        .collect();
-    // A file with a hole this fill does not read keeps that hole as the old file found it.
-    let kept: Vec<(&str, &str)> = holes
-        .iter()
-        .filter(|h| !kinds.contains(&h.kind))
-        .map(|h| (h.sample.as_str(), h.file.as_str()))
-        .collect();
     if old.samples.len() != lock.samples.len() {
         return not("samples.lock has other samples now");
     }
@@ -118,7 +104,6 @@ pub fn fits(
             ));
         }
         for (a, b) in was.files.iter().zip(&now.files) {
-            let at = (now.name.as_str(), b.at.as_str());
             if a.at != b.at {
                 return not(&format!("{} is now {} in samples.lock", a.at, b.at));
             }
@@ -131,18 +116,22 @@ pub fn fits(
             if unplanned(a) == unplanned(b) {
                 continue;
             }
-            if !read.contains(&at) {
+            if !of(&read, &now.name, &b.at) {
                 return not(&format!(
                     "{} has changed in samples.lock, and no hole of it is read",
                     b.at
                 ));
             }
+            if a.uuid == b.uuid {
+                continue;
+            }
             // Another ROOT file in its place is the same file only if the old file read none of it.
-            if a.uuid != b.uuid
-                && (!unread_once(&unread, header, shown)?
-                    .contains(&(now.name.clone(), b.at.clone()))
-                    || kept.contains(&at))
-            {
+            let none = match &mut unread {
+                Some(none) => none,
+                unread => unread.insert(self::unread(header, shown)?),
+            };
+            let none = none.contains(&(now.name.clone(), b.at.clone()));
+            if !none || of(&kept, &now.name, &b.at) {
                 return not(&format!(
                     "{} is another ROOT file now (its UUID), of which the file holds rows or holes",
                     b.at
@@ -155,20 +144,7 @@ pub fn fits(
             return Err(format!("{shown} chose other events of {} than this press would: fill it with the --events, --random and --seed it was pressed with", sample.name));
         }
     }
-    Ok(unread.into_inner())
-}
-
-/// `unread` of a header, worked out the first time it is asked for.
-fn unread_once<'a>(
-    cell: &'a OnceCell<HashSet<(String, String)>>,
-    header: &Value,
-    shown: &str,
-) -> Result<&'a HashSet<(String, String)>, String> {
-    if let Some(set) = cell.get() {
-        return Ok(set);
-    }
-    let set = unread(header, shown)?;
-    Ok(cell.get_or_init(|| set))
+    Ok(unread)
 }
 
 /// By sample and path, the files with holes that a file read none of: every entry it chose of
@@ -242,18 +218,18 @@ pub(crate) fn rows(
     }
     let mut files = HashMap::new();
     let mut at = 0;
-    for listed in header["data"]["files"].as_array().into_iter().flatten() {
+    for listed in items(&header["data"]["files"]) {
         let n = listed["rows"].as_u64().unwrap_or(0) as usize;
         let (sample, path) = (
             listed["sample"].as_str().unwrap_or(""),
             listed["path"].as_str().unwrap_or(""),
         );
         let record = made["files"][sample]["files"][path].clone();
-        let holes = record["holes"].as_array().into_iter().flatten();
-        let (asked, kept): (Vec<&Value>, Vec<&Value>) =
-            holes.partition(|hole| kinds.iter().any(|k| hole["kind"] == k.as_str()));
-        let read = asked.iter().map(|hole| crate::take::range(hole)).collect();
-        let kept = kept.into_iter().cloned().collect();
+        let (asked, kept): (Vec<Value>, Vec<Value>) = items(&record["holes"])
+            .iter()
+            .cloned()
+            .partition(|hole| kinds.iter().any(|k| hole["kind"] == k.as_str()));
+        let read = asked.iter().map(crate::take::range).collect();
         let rows = at..at + n;
         if rows.end > entries.len() {
             return Err(short());
@@ -285,34 +261,18 @@ pub struct Laid {
 
 /// Whether the holes a fill read failed again as they had: of the same kinds, in order.
 pub(crate) fn same_kinds(filling: &Fill, lock: &Lock, reads: &[Input], read: &[Taken]) -> bool {
-    let kinds = |record: &Value| -> Vec<Value> {
-        record["holes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|h| h["kind"].clone())
-            .collect()
-    };
     reads.iter().zip(read).all(|(input, taken)| {
-        let plan = filling.files.get(&(
-            lock.samples[input.sample].name.clone(),
-            input.file.at.clone(),
-        ));
-        let asked: Vec<(u64, u64)> = input
-            .ranges
+        let asked = |hole: &&Value| {
+            let (first, last) = crate::take::range(hole);
+            let mut ranges = input.ranges.iter().flatten();
+            ranges.any(|range| (range.0, range.1) == (first, last))
+        };
+        let plan = filling.files.get(&input.key(lock));
+        let was = plan.map_or(&[][..], |plan| items(&plan.record["holes"]));
+        let was = was.iter().filter(asked).map(|hole| &hole["kind"]);
+        was.eq(items(&taken.record["holes"])
             .iter()
-            .flatten()
-            .map(|(first, last, _)| (*first, *last))
-            .collect();
-        let was: Vec<Value> = plan.map_or(Vec::new(), |plan| {
-            let holes = plan.record["holes"].as_array().into_iter().flatten();
-            holes
-                .zip(ranges(&plan.record))
-                .filter(|(_, range)| asked.contains(range))
-                .map(|(h, _)| h["kind"].clone())
-                .collect()
-        });
-        was == kinds(&taken.record)
+            .map(|hole| &hole["kind"]))
     })
 }
 
@@ -326,11 +286,7 @@ pub(crate) fn laid(
 ) -> Result<(Vec<Input>, Vec<Laid>), String> {
     let (mut reads, mut all, mut order) = (Vec::new(), Vec::new(), 0);
     for input in work {
-        let key = (
-            lock.samples[input.sample].name.clone(),
-            input.file.at.clone(),
-        );
-        let plan = plans.get(&key).ok_or_else(|| {
+        let plan = plans.get(&input.key(lock)).ok_or_else(|| {
             format!("{} is not a file the press built on read (a bug in rvr: press with --full, and please report it)", input.file.at)
         })?;
         let (mut old, mut ranges, mut row) = (Vec::new(), Vec::new(), plan.rows.start);
@@ -391,45 +347,32 @@ pub(crate) fn spool_old(
     }
     // Each stretch cut where the file's chunks are, its pieces gathered by the chunk that holds them.
     let spans = file.chunk_spans().map_err(failed)?;
-    let mut chunks: std::collections::BTreeMap<usize, Vec<Piece>> = Default::default();
+    let mut chunks: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
     for (order, rows) in &old {
         let first = spans.partition_point(|(_, end)| *end <= rows.start);
-        for (k, (start, end)) in spans[first..]
-            .iter()
-            .take_while(|(start, _)| *start < rows.end)
-            .enumerate()
-        {
-            chunks
-                .entry(first + k)
-                .or_default()
-                .push(((*order, k), *start.max(&rows.start)..*end.min(&rows.end)));
+        let held = spans[first..].iter();
+        let held = held.take_while(|(start, _)| *start < rows.end);
+        for (k, (start, end)) in held.enumerate() {
+            let piece = *start.max(&rows.start)..*end.min(&rows.end);
+            let pieces = chunks.entry(first + k).or_default();
+            pieces.push(((*order, k), piece));
         }
     }
     let chunks: Vec<Vec<Piece>> = chunks.into_values().collect();
     rowver::parallel::map(&chunks, workers, |pieces| {
         pieces.iter().try_for_each(|(order, rows)| {
+            let entries = write::array(&fill.entries[rows.clone()]);
             spool
-                .add(
-                    columns.len(),
-                    *order,
-                    write::Values::Flat(write::array(&fill.entries[rows.clone()])),
-                )
+                .add(columns.len(), *order, write::Values::Flat(entries))
                 .map_err(failed)
         })
     })?;
     for (index, name) in columns.iter().enumerate() {
         rowver::parallel::map(&chunks, workers, |pieces| {
             // The rows of the chunk its pieces need, read once.
-            let from = pieces
-                .iter()
-                .map(|(_, rows)| rows.start)
-                .min()
-                .unwrap_or_default();
-            let to = pieces
-                .iter()
-                .map(|(_, rows)| rows.end)
-                .max()
-                .unwrap_or_default();
+            let rows = || pieces.iter().map(|(_, rows)| rows);
+            let from = rows().map(|rows| rows.start).min().unwrap_or_default();
+            let to = rows().map(|rows| rows.end).max().unwrap_or_default();
             let held = file
                 .slice(name, from, to)
                 .map_err(failed)?
@@ -472,10 +415,7 @@ pub(crate) fn merged(
 ) -> Result<Vec<Taken>, String> {
     let mut out = Vec::new();
     for (input, laid) in work.iter().zip(laid) {
-        let plan = &filling.files[&(
-            lock.samples[input.sample].name.clone(),
-            input.file.at.clone(),
-        )];
+        let plan = &filling.files[&input.key(lock)];
         let taken = laid.read.map(|at| &read[at]);
         // A file the old file did not read (a sample added) is recorded as it was read now.
         let mut record = match (&plan.record, taken) {
@@ -487,13 +427,7 @@ pub(crate) fn merged(
         let (mut rows, mut entries, mut cutflow) = (old, 0, Vec::new());
         if let Some(taken) = taken {
             (rows, entries, cutflow) = (old + taken.rows, taken.entries, taken.cutflow.clone());
-            holes.extend(
-                taken.record["holes"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
+            holes.extend_from_slice(items(&taken.record["holes"]));
             // The rows kept and the rows read are of one ROOT file, as the agreement check found.
             match (&record["uuid"], &taken.record["uuid"]) {
                 (Value::String(was), Value::String(now)) if was != now && !plan.unread => {
@@ -502,29 +436,11 @@ pub(crate) fn merged(
                 (_, now @ Value::String(_)) => record["uuid"] = now.clone(),
                 _ => {}
             }
-            // The events read now add to the file's totals over them; one over another tree,
-            // read with the whole file, is the one it had, if it had one.
-            // (A file the old file did not read is its read alone, and one not read now keeps what it had.)
-            if !recipe.totals.is_empty()
-                && !plan.record.is_null()
-                && taken.record.get("totals").is_some()
-            {
-                let (was, now) = (record["totals"].clone(), &taken.record["totals"]);
-                let mut sums = serde_json::Map::new();
-                for total in &recipe.totals {
-                    let (was, now) = (was[&total.name].as_f64(), now[&total.name].as_f64());
-                    let sum = match (&total.tree, was, now) {
-                        (Some(_), Some(was), _) => was,
-                        (Some(_), None, Some(now)) => now,
-                        (Some(_), None, None) => return Err(format!("{}: [totals] {} is not in its record, and a fill of some of its entries does not read the tree it sums: press with --full", input.file.at, total.name)),
-                        (None, ..) => was.unwrap_or(0.0) + now.unwrap_or(0.0),
-                    };
-                    if !sum.is_finite() {
-                        return Err(format!("{}: [totals] {}: its sum is not a finite number, as the total the file held and the one this fill read add up past what a double holds: mend [totals] {} so that its events give smaller values, then press again, which presses every column", input.file.at, total.name, total.name));
-                    }
-                    sums.insert(total.name.clone(), sum.into());
+            // A file the old file did not read is its read alone, and one not read now keeps what it had.
+            if !recipe.totals.is_empty() && !plan.record.is_null() {
+                if let Some(now) = taken.record.get("totals") {
+                    record["totals"] = summed(recipe, &input.file.at, &record["totals"], now)?;
                 }
-                record["totals"] = Value::Object(sums);
             }
         }
         holes.sort_by_key(|hole| hole["entries"][0].as_u64());
@@ -545,6 +461,30 @@ pub(crate) fn merged(
         });
     }
     Ok(out)
+}
+
+/// The totals of the file `at` after a fill: the events read `now` add to the file's totals over
+/// them (`was`); one over another tree, read with the whole file, is the one it had, if it had one.
+fn summed(
+    recipe: &rvr_recipe::Recipe,
+    at: &str,
+    was: &Value,
+    now: &Value,
+) -> Result<Value, String> {
+    let mut sums = Map::new();
+    for total in &recipe.totals {
+        let name = &total.name;
+        let (was, now) = (was[name].as_f64(), now[name].as_f64());
+        let sum = match &total.tree {
+            Some(_) => was.or(now).ok_or_else(|| format!("{at}: [totals] {name} is not in its record, and a fill of some of its entries does not read the tree it sums: press with --full"))?,
+            None => was.unwrap_or(0.0) + now.unwrap_or(0.0),
+        };
+        if !sum.is_finite() {
+            return Err(format!("{at}: [totals] {name}: its sum is not a finite number, as the total the file held and the one this fill read add up past what a double holds: mend [totals] {name} so that its events give smaller values, then press again, which presses every column"));
+        }
+        sums.insert(name.clone(), sum.into());
+    }
+    Ok(sums.into())
 }
 
 #[cfg(test)]

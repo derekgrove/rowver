@@ -3,13 +3,15 @@
 //! branch list, from its first file; no event read. The lock itself is rowver's
 //! (`rowver::study::lock`).
 
-use super::remote::{HttpsFile, Storage, STOPPED};
+use super::remote::{self, HttpsFile, Storage, STOPPED};
 use hep_root::columns::{inventory, Kind, Shape};
 use rowver::study::lock::{self, Branch, Branches, File};
 use rowver::study::samples::Sample;
 pub use rowver::study::{join, matches, split};
 use rvr_recipe::meant;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 fn pattern(text: &str) -> bool {
@@ -20,20 +22,17 @@ fn pattern(text: &str) -> bool {
 #[cfg(any(target_os = "linux", test))]
 fn parse_xattr_adler32(raw: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(raw).ok()?;
-    let trimmed = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
-    let rest = if let Some(prefix) = trimmed.get(..8) {
-        if prefix.eq_ignore_ascii_case("adler32:") || prefix.eq_ignore_ascii_case("adler32=") {
-            trimmed[8..].trim()
-        } else {
-            trimmed
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+    let digits = match text.get(..7) {
+        Some(named) if named.eq_ignore_ascii_case("adler32") => {
+            text[7..].strip_prefix([':', '='])?.trim()
         }
-    } else {
-        trimmed
+        _ => text,
     };
-    if rest.is_empty() || rest.len() > 8 || !rest.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if digits.is_empty() || digits.len() > 8 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let sum = u32::from_str_radix(rest, 16).ok()?;
+    let sum = u32::from_str_radix(digits, 16).ok()?;
     Some(format!("{sum:08x}"))
 }
 
@@ -233,19 +232,15 @@ pub fn branches_named(tree: &hep_root::Tree, wanted: impl Fn(&str) -> bool) -> V
         .zip(tree.walk())
         .filter(|(info, _)| wanted(&info.path) && seen.insert(info.path.clone()))
         .map(|(info, (_, branch))| {
+            let of = |shape| match Kind::of(branch) {
+                Ok(kind) => Ok((kind, shape)),
+                Err(e) => Err(e.to_string()),
+            };
             let kind_and_shape = match &info.shape {
-                Shape::Scalar => Kind::of(branch)
-                    .map(|k| (k, lock::Shape::Flat))
-                    .map_err(|e| e.to_string()),
-                Shape::Fixed(n) => Kind::of(branch)
-                    .map(|k| (k, lock::Shape::Fixed(*n as u64)))
-                    .map_err(|e| e.to_string()),
-                Shape::Jagged { .. } => Kind::of(branch)
-                    .map(|k| (k, lock::Shape::Jagged))
-                    .map_err(|e| e.to_string()),
-                Shape::JaggedFixed { len, .. } => Kind::of(branch)
-                    .map(|k| (k, lock::Shape::JaggedFixed(*len as u64)))
-                    .map_err(|e| e.to_string()),
+                Shape::Scalar => of(lock::Shape::Flat),
+                Shape::Fixed(n) => of(lock::Shape::Fixed(*n as u64)),
+                Shape::Jagged { .. } => of(lock::Shape::Jagged),
+                Shape::JaggedFixed { len, .. } => of(lock::Shape::JaggedFixed(*len as u64)),
                 Shape::Vector(kind) => Ok((*kind, lock::Shape::Jagged)),
                 Shape::String => Err("string: strings are not read".into()),
                 Shape::VectorString => Err("vector of strings: strings are not read".into()),
@@ -259,19 +254,15 @@ pub fn branches_named(tree: &hep_root::Tree, wanted: impl Fn(&str) -> bool) -> V
                 Shape::Unreadable { reason } => Err(reason.clone()),
                 _ => Err("unsupported ROOT branch layout".into()),
             };
-            match kind_and_shape {
-                Ok((kind, shape)) => Branch {
-                    name: info.path,
-                    kind: kind_name(kind).into(),
-                    shape,
-                    why: None,
-                },
-                Err(why) => Branch {
-                    name: info.path,
-                    kind: "none".into(),
-                    shape: lock::Shape::Flat,
-                    why: Some(why),
-                },
+            let (kind, shape, why) = match kind_and_shape {
+                Ok((kind, shape)) => (kind_name(kind), shape, None),
+                Err(why) => ("none", lock::Shape::Flat, Some(why)),
+            };
+            Branch {
+                name: info.path,
+                kind: kind.into(),
+                shape,
+                why,
             }
         })
         .collect()
@@ -282,11 +273,9 @@ pub fn differ<'a>(
     want: impl Iterator<Item = &'a Branch>,
     have: impl Iterator<Item = &'a Branch>,
 ) -> String {
-    let index = |list: &mut dyn Iterator<Item = &'a Branch>| {
-        list.map(|b| (b.name.as_str(), (b.kind.as_str(), b.shape)))
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    let (want, have) = (index(&mut { want }), index(&mut { have }));
+    let known = |b: &'a Branch| (b.name.as_str(), (b.kind.as_str(), b.shape));
+    let want: BTreeMap<_, _> = want.map(known).collect();
+    let have: BTreeMap<_, _> = have.map(known).collect();
     let mut said = Vec::new();
     for (name, b) in &want {
         match have.get(name) {
@@ -306,6 +295,14 @@ pub fn differ<'a>(
     said.join(", ")
 }
 
+/// What a lock records of a ROOT file and one of its trees: its UUID, the tree's entries and,
+/// when it was asked, the tree's branch list.
+struct Identity {
+    uuid: String,
+    entries: u64,
+    list: Option<Branches>,
+}
+
 /// The UUID of a ROOT file and the entries of one of its trees, and with `listed` the tree's
 /// branch list, from its header and the tree's record alone (the start of the record, which holds
 /// the entries, when no list is asked: the whole record of a skim can be megabytes); the trees it
@@ -315,7 +312,7 @@ fn root_identity<S: hep_root::ByteSource>(
     shown: &str,
     tree: &str,
     listed: bool,
-) -> Result<(String, u64, Option<Branches>), String> {
+) -> Result<Identity, String> {
     let file = hep_root::RootFile::open(source).map_err(|e| match e {
         // Shorter than its header says: cut short, as a copy that did not finish leaves a file.
         hep_root::Error::SourceChanged(why) if why.starts_with("header says the file ends at") => {
@@ -336,43 +333,48 @@ fn root_identity<S: hep_root::ByteSource>(
         false => file.tree_entries(tree).map(|entries| (entries, None)),
     };
     match found {
-        Ok((entries, list)) => Ok((uuid, entries.max(0) as u64, list)),
-        Err(hep_root::Error::KeyNotFound(_)) => {
-            let listing = match file.trees_listing() {
-                Ok(listing) => listing,
-                Err(e) => return Err(format!("{shown} has no tree {tree:?}, and its trees could not be listed ({e}): check that it is a whole ROOT file (a copy that did not finish leaves one cut short), then resolve again")),
-            };
-            if listing
-                .rntuples
-                .iter()
-                .any(|path| path == tree.trim_matches('/'))
-            {
-                return Err(format!("{shown} holds {tree:?} as an RNTuple, which rvr cannot read (it reads TTrees): write its events as a TTree"));
-            }
-            let trees: Vec<String> = listing.trees.into_iter().map(|t| t.path).collect();
-            let listed = if trees.is_empty() {
-                "none".into()
-            } else {
-                trees.join(", ")
-            };
-            // The listing goes LISTING_DEPTH folders deep and opens at most LISTING_DIRECTORIES (SPEC §6.2.7): what it left is said.
-            let (depth, most) = (
-                hep_root::file::LISTING_DEPTH,
-                hep_root::file::LISTING_DIRECTORIES,
-            );
-            let left = match listing.unopened {
-                0 => String::new(),
-                n => {
-                    let was = if n == 1 { "was" } else { "were" };
-                    format!(" ({}, past the {depth} folders deep or {most} folders the listing opens, {was} not looked in)", super::some(n, "folder", "folders"))
-                }
-            };
-            Err(format!(
-                "{shown} has no tree {tree:?}. Its trees: {listed}{left}."
-            ))
-        }
+        Ok((entries, list)) => Ok(Identity {
+            uuid,
+            entries: entries.max(0) as u64,
+            list,
+        }),
+        Err(hep_root::Error::KeyNotFound(_)) => Err(no_tree(&file, shown, tree)),
         Err(e) => Err(format!("{shown}: its tree {tree:?} could not be read: {e}")),
     }
+}
+
+/// What is said of a file without the tree asked for: the trees it has.
+fn no_tree<S: hep_root::ByteSource>(
+    file: &hep_root::RootFile<S>,
+    shown: &str,
+    tree: &str,
+) -> String {
+    let listing = match file.trees_listing() {
+        Ok(listing) => listing,
+        Err(e) => return format!("{shown} has no tree {tree:?}, and its trees could not be listed ({e}): check that it is a whole ROOT file (a copy that did not finish leaves one cut short), then resolve again"),
+    };
+    let asked = tree.trim_matches('/');
+    if listing.rntuples.iter().any(|path| path == asked) {
+        return format!("{shown} holds {tree:?} as an RNTuple, which rvr cannot read (it reads TTrees): write its events as a TTree");
+    }
+    let trees: Vec<String> = listing.trees.into_iter().map(|t| t.path).collect();
+    let trees = match trees.is_empty() {
+        true => "none".into(),
+        false => trees.join(", "),
+    };
+    // The listing goes LISTING_DEPTH folders deep and opens at most LISTING_DIRECTORIES (SPEC §6.2.7): what it left is said.
+    let (depth, most) = (
+        hep_root::file::LISTING_DEPTH,
+        hep_root::file::LISTING_DIRECTORIES,
+    );
+    let left = match listing.unopened {
+        0 => String::new(),
+        n => {
+            let was = if n == 1 { "was" } else { "were" };
+            format!(" ({}, past the {depth} folders deep or {most} folders the listing opens, {was} not looked in)", super::some(n, "folder", "folders"))
+        }
+    };
+    format!("{shown} has no tree {tree:?}. Its trees: {trees}{left}.")
 }
 
 /// What resolving needs: the folder samples.toml is in, and storage access.
@@ -384,7 +386,7 @@ pub struct Context {
     /// Each local folder's file names (or why it cannot be read), listed once a run.
     folders: super::Once<PathBuf, Result<Arc<[String]>, String>>,
     /// Set when the run is to end: no further file is asked.
-    stop: std::sync::atomic::AtomicBool,
+    stop: AtomicBool,
     /// Whether each file is pinned (its adler32, or its storage's digest); not when files are only
     /// found and opened, as `rvr branches` before a lock does.
     pub pins: bool,
@@ -406,18 +408,15 @@ impl Context {
 
     /// End the run: no further file is asked, and a storage stops waiting.
     pub fn stop(&self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.stop.store(true, Ordering::Release);
         if let Some(storage) = &self.storage {
-            storage
-                .watch
-                .stop
-                .store(true, std::sync::atomic::Ordering::Release);
+            storage.watch.stop.store(true, Ordering::Release);
         }
     }
 
     /// Whether the run goes on, or the refusal that ends it.
     fn going(&self) -> Result<(), String> {
-        match self.stop.load(std::sync::atomic::Ordering::Acquire) {
+        match self.stop.load(Ordering::Acquire) {
             true => Err(STOPPED.into()),
             false => Ok(()),
         }
@@ -447,26 +446,29 @@ impl Context {
 
     /// Which file a path or URL of the lock is: a local path with links followed, or a storage file's door and path.
     pub fn which(&self, at: &str) -> PathBuf {
-        match at.contains("://") {
-            true => match super::remote::door(at) {
-                Ok((door, path)) => PathBuf::from(format!(
-                    "{door}{}",
-                    rowver::study::lexical(Path::new(&path)).display()
-                )),
-                Err(_) => PathBuf::from(at),
-            },
-            false => {
-                let Ok(path) = local(at, &self.base) else {
-                    return rowver::study::lexical(Path::new(at));
-                };
-                path.canonicalize()
-                    .unwrap_or_else(|_| rowver::study::lexical(&path))
-            }
+        let lexical = |path: &Path| rowver::study::lexical(path);
+        if at.contains("://") {
+            return match remote::door(at) {
+                Ok((door, path)) => format!("{door}{}", lexical(Path::new(&path)).display()).into(),
+                Err(_) => at.into(),
+            };
+        }
+        match local(at, &self.base) {
+            Ok(path) => path.canonicalize().unwrap_or_else(|_| lexical(&path)),
+            Err(_) => lexical(Path::new(at)),
         }
     }
 
     fn storage(&self) -> Result<&Storage, String> {
         self.storage.as_ref().ok_or_else(|| self.offline.clone())
+    }
+}
+
+/// Whether `name`, a file name or a pattern, takes the file `found`.
+fn wanted(name: &str, found: &str) -> bool {
+    match pattern(name) {
+        true => matches(name, found),
+        false => found == name,
     }
 }
 
@@ -482,125 +484,123 @@ fn files_of(
     // Asked to stop (a listing for branches has its first file), no next folder is listed.
     ctx.going()?;
     let (folder, name) = split(asked);
-    let join = |n: &str| join(folder, n);
     if pattern(folder) {
         return Err(format!("{asked}: a pattern may only be in the file name, not in a folder. Write one pattern per folder."));
     }
-    let wanted = |found: &str| {
-        if pattern(name) {
-            matches(name, found)
-        } else {
-            found == name
-        }
-    };
-    let pinned = |at: String,
-                  bytes: u64,
-                  adler32: Option<String>,
-                  identity: (String, u64, Option<Branches>)| {
-        let (uuid, entries, list) = identity;
-        (
-            File {
-                at,
-                bytes,
-                adler32,
-                uuid,
-                entries,
-                stop: None,
-                take: None,
-            },
-            list,
-        )
+    let mut give = |at: String, bytes: u64, adler32: Option<String>, identity: Identity| {
+        let file = File {
+            at,
+            bytes,
+            adler32,
+            uuid: identity.uuid,
+            entries: identity.entries,
+            stop: None,
+            take: None,
+        };
+        each(file, identity.list)
     };
     if asked.contains("://") {
         let storage = ctx.storage()?;
-        let entries = storage.list(folder)?;
-        let found: Vec<_> = entries.iter().filter(|e| wanted(&e.name)).collect();
-        if found.is_empty() {
-            // A storage may list a name percent-encoded, as in a URL, and a lock pins it as listed:
-            // one that would match with its escapes decoded, either side, is told how to be written.
-            let plain =
-                |n: &str| crate::samples::remote::decoded(n).unwrap_or_else(|| n.to_owned());
-            // A pattern is decoded too, unless that makes a wildcard of a %2A or %3F.
-            let wild = |n: &str| n.matches(['*', '?']).count();
-            let decoded = Some(plain(name)).filter(|n| wild(n) == wild(name));
-            let alike = |listed: &str| match pattern(name) {
-                true => {
-                    matches(name, &plain(listed))
-                        || decoded.as_ref().is_some_and(|n| matches(n, &plain(listed)))
-                }
-                false => plain(name) == plain(listed),
-            };
-            if let Some(e) = entries.iter().find(|e| alike(&e.name)) {
-                return Err(match pattern(name) {
-                    true => format!("{asked} matched no file: a name is matched as its storage spells it, with or without %-escapes as in a URL, and it spells one {}: write the pattern so", e.name),
-                    false => format!("{asked} matched no file: a name is matched as its storage spells it, with or without %-escapes as in a URL, and it spells this one {}: write it so", e.name),
-                });
+        for (i, entry) in in_storage(storage, asked)?.iter().enumerate() {
+            ctx.going()?;
+            let at = join(folder, &entry.name);
+            let (bytes, adler32) = pinned(ctx, storage, &at, entry.bytes)?;
+            let source = HttpsFile::new(storage, &at, bytes)?;
+            let identity = root_identity(source, &at, tree, listed && i == 0)?;
+            give(at, bytes, adler32, identity)?;
+        }
+        return Ok(());
+    }
+    let dir = local(folder, &ctx.base)?;
+    let names = ctx
+        .listed(&dir)
+        .map_err(|e| format!("{asked}: the folder {folder} cannot be read: {e}"))?;
+    let found: Vec<&String> = names.iter().filter(|found| wanted(name, found)).collect();
+    if found.is_empty() {
+        let near = meant(name, names.iter().map(String::as_str));
+        let shown = match folder {
+            "." => "the study folder",
+            folder => folder,
+        };
+        return Err(format!("{asked} matched no file in {shown}.{near}"));
+    }
+    for (i, found) in found.into_iter().enumerate() {
+        ctx.going()?;
+        let path = dir.join(found);
+        let meta = std::fs::metadata(&path).map_err(|e| rowver::plain_io(&path, &e))?;
+        // Keep directory prefix as written in samples.toml so samples.lock stays relocatable.
+        let at = join(folder, found);
+        let source = hep_root::LocalFile::open(&path).map_err(|e| format!("{at}: {e}"))?;
+        let identity = root_identity(source, &at, tree, listed && i == 0)?;
+        let adler32 = match ctx.pins {
+            true => {
+                Some(adler32_file(&path).map_err(|e| format!("{at}: {}", rowver::described(&e)))?)
             }
-            let near = meant(name, entries.iter().map(|e| e.name.as_str()));
-            return Err(format!(
-                "{asked} matched no file ({} files in that folder).{near}",
-                entries.len()
-            ));
+            false => None,
+        };
+        give(at, meta.len(), adler32, identity)?;
+    }
+    Ok(())
+}
+
+/// The files of its storage folder that `asked`, a URL or a pattern of them, matches: at least one.
+fn in_storage(storage: &Storage, asked: &str) -> Result<Vec<remote::Entry>, String> {
+    let (folder, name) = split(asked);
+    let entries = storage.list(folder)?;
+    let found: Vec<_> = entries
+        .iter()
+        .filter(|e| wanted(name, &e.name))
+        .cloned()
+        .collect();
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    // A storage may list a name percent-encoded, as in a URL, and a lock pins it as listed:
+    // one that would match with its escapes decoded, either side, is told how to be written.
+    let plain = |n: &str| remote::decoded(n).unwrap_or_else(|| n.to_owned());
+    // A pattern is decoded too, unless that makes a wildcard of a %2A or %3F.
+    let wild = |n: &str| n.matches(['*', '?']).count();
+    let decoded = Some(plain(name)).filter(|n| wild(n) == wild(name));
+    let alike = |listed: &str| match pattern(name) {
+        true => {
+            matches(name, &plain(listed))
+                || decoded.as_ref().is_some_and(|n| matches(n, &plain(listed)))
         }
-        for (i, e) in found.iter().enumerate() {
-            ctx.going()?;
-            let at = join(&e.name);
-            // The listing's size is enough to open a file only found; one without needs the HEAD.
-            let (said, adler32) = match ctx.pins || e.bytes == 0 {
-                true => storage.digest(&at).map_err(|failed| failed.why)?,
-                false => (None, None),
-            };
-            // The HEAD's size when it was asked, which a press and rvr samples check compare, else
-            // the listing's: a lock pins every file's size.
-            let bytes = match (said, e.bytes) {
-                    (Some(0), 0) => return Err(format!("{at} is empty (0 bytes), so it is no ROOT file: remove it, or name the files so that this one is not among them")),
-                    (Some(0), listed) => return Err(format!("{at}: its storage answers that it holds 0 bytes, but lists it with {listed}, so the lock cannot pin its size: try again later, or ask the storage's admins")),
-                    (Some(size), _) | (None, size @ 1..) => size,
-                    (None, 0) => return Err(format!("{at}: its storage gives no size for it, so the lock cannot pin it")),
-                };
-            let identity = root_identity(
-                HttpsFile::new(storage, &at, bytes)?,
-                &at,
-                tree,
-                listed && i == 0,
-            )?;
-            let (file, list) = pinned(at, bytes, adler32, identity);
-            each(file, list)?;
-        }
-        Ok(())
-    } else {
-        let dir = local(folder, &ctx.base)?;
-        let names = ctx
-            .listed(&dir)
-            .map_err(|e| format!("{asked}: the folder {folder} cannot be read: {e}"))?;
-        let found: Vec<&String> = names.iter().filter(|n| wanted(n)).collect();
-        if found.is_empty() {
-            let near = meant(name, names.iter().map(String::as_str));
-            let shown = if folder == "." {
-                "the study folder"
-            } else {
-                folder
-            };
-            return Err(format!("{asked} matched no file in {shown}.{near}"));
-        }
-        for (i, n) in found.into_iter().enumerate() {
-            ctx.going()?;
-            let path = dir.join(n);
-            let meta = std::fs::metadata(&path).map_err(|e| rowver::plain_io(&path, &e))?;
-            // Keep directory prefix as written in samples.toml so samples.lock stays relocatable.
-            let at = join(n);
-            let opened = hep_root::LocalFile::open(&path).map_err(|e| format!("{at}: {e}"))?;
-            let identity = root_identity(opened, &at, tree, listed && i == 0)?;
-            let adler32 = match ctx.pins {
-                true => Some(
-                    adler32_file(&path).map_err(|e| format!("{at}: {}", rowver::described(&e)))?,
-                ),
-                false => None,
-            };
-            let (file, list) = pinned(at, meta.len(), adler32, identity);
-            each(file, list)?;
-        }
-        Ok(())
+        false => plain(name) == plain(listed),
+    };
+    if let Some(entry) = entries.iter().find(|e| alike(&e.name)) {
+        let (one, write) = match pattern(name) {
+            true => ("one", "the pattern"),
+            false => ("this one", "it"),
+        };
+        return Err(format!("{asked} matched no file: a name is matched as its storage spells it, with or without %-escapes as in a URL, and it spells {one} {}: write {write} so", entry.name));
+    }
+    let near = meant(name, entries.iter().map(|e| e.name.as_str()));
+    Err(format!(
+        "{asked} matched no file ({} files in that folder).{near}",
+        entries.len()
+    ))
+}
+
+/// The size and adler32 a lock pins of the storage file `at`, which its folder lists with `listed` bytes.
+fn pinned(
+    ctx: &Context,
+    storage: &Storage,
+    at: &str,
+    listed: u64,
+) -> Result<(u64, Option<String>), String> {
+    // The listing's size is enough to open a file only found; one without needs the HEAD.
+    let (said, adler32) = match ctx.pins || listed == 0 {
+        true => storage.digest(at).map_err(|failed| failed.why)?,
+        false => (None, None),
+    };
+    // The HEAD's size when it was asked, which a press and rvr samples check compare, else
+    // the listing's: a lock pins every file's size.
+    match (said, listed) {
+        (Some(0), 0) => Err(format!("{at} is empty (0 bytes), so it is no ROOT file: remove it, or name the files so that this one is not among them")),
+        (Some(0), listed) => Err(format!("{at}: its storage answers that it holds 0 bytes, but lists it with {listed}, so the lock cannot pin its size: try again later, or ask the storage's admins")),
+        (Some(size), _) | (None, size @ 1..) => Ok((size, adler32)),
+        (None, 0) => Err(format!("{at}: its storage gives no size for it, so the lock cannot pin it")),
     }
 }
 
@@ -610,7 +610,7 @@ fn locked(sample: &Sample, files: Vec<File>, list: &Branches) -> Result<lock::Sa
     let ats: Vec<&str> = files.iter().map(|f| f.at.as_str()).collect();
     let metadata = rowver::study::samples::file_filled(&sample.metadata, &ats)
         .ok_or_else(|| format!("its metadata uses {{file}}, which names a sample's one file, but it has {} files: give each file a sample of its own, or leave {{file}} out", files.len()))?;
-    let locked = lock::Sample {
+    Ok(lock::Sample {
         name: sample.name.clone(),
         label: sample.label.clone(),
         asked: sample.files.clone(),
@@ -621,14 +621,12 @@ fn locked(sample: &Sample, files: Vec<File>, list: &Branches) -> Result<lock::Sa
         events_read: 0,
         metadata,
         files,
-    };
-    Ok(locked)
+    })
 }
 
 /// Every file of `sample`, pinned with what its choice reads, and its branch list; `first` is given
 /// the sample as its first file alone makes it (its choice not worked out), as soon as that file's
-/// branch list is read. A run stopped (`ctx.stop`)
-/// ends before the next file.
+/// branch list is read. A run stopped (`ctx.stop`) ends before the next file.
 pub fn resolve(
     ctx: &Context,
     sample: &Sample,
@@ -637,27 +635,23 @@ pub fn resolve(
     let mut files: Vec<File> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut list: Option<Branches> = None;
-    for text in &sample.files {
-        files_of(
-            ctx,
-            text,
-            &sample.tree,
-            list.is_none(),
-            &mut |file, found| {
-                if !seen.insert(ctx.which(&file.at)) {
-                    return Err(format!("{} is reached twice, by two of files or by a pattern and a name: name each file once", file.at));
-                }
-                if let Some(found) = found.filter(|_| list.is_none()) {
-                    first(locked(sample, vec![file.clone()], &found)?, &found);
-                    list = Some(found);
-                }
-                files.push(file);
-                Ok(())
-            },
-        )?;
+    for asked in &sample.files {
+        let listed = list.is_none();
+        files_of(ctx, asked, &sample.tree, listed, &mut |file, found| {
+            if !seen.insert(ctx.which(&file.at)) {
+                return Err(format!("{} is reached twice, by two of files or by a pattern and a name: name each file once", file.at));
+            }
+            if let Some(found) = found {
+                first(locked(sample, vec![file.clone()], &found)?, &found);
+                list = Some(found);
+            }
+            files.push(file);
+            Ok(())
+        })?;
     }
     let list = list.ok_or("it has no files")?;
-    lock::entries_in_all(&files.iter().map(|f| f.entries).collect::<Vec<_>>(), "its")?;
+    let entries: Vec<u64> = files.iter().map(|f| f.entries).collect();
+    lock::entries_in_all(&entries, "its")?;
     if list.list.iter().any(|b| b.name.is_empty()) {
         return Err(format!("its tree {} has a branch with no name, which samples.lock cannot record: write the files again with every branch named", sample.tree));
     }

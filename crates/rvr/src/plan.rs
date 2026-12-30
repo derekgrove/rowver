@@ -39,6 +39,20 @@ pub struct Place {
     pub found: Option<Standing>,
 }
 
+impl Place {
+    /// The study named `study` pressed into `target`, where `at` was found, with no lock on it.
+    pub fn unlocked(base: PathBuf, study: String, target: PathBuf, at: At) -> Self {
+        Place {
+            base,
+            study,
+            target,
+            at,
+            locked: None,
+            found: None,
+        }
+    }
+}
+
 /// The file at a press's target, as it was found.
 pub enum At {
     /// No file is there, or none is looked for (a press of a file of its own).
@@ -152,6 +166,14 @@ pub struct Input {
     pub order: usize,
     /// For a fill, whether the file's record has no totals yet, so that its other trees are summed too.
     pub unsummed: bool,
+}
+
+impl Input {
+    /// Its sample's name and its file's path: what a file's header knows it by.
+    pub fn key(&self, lock: &Lock) -> (String, String) {
+        let sample = &lock.samples[self.sample];
+        (sample.name.clone(), self.file.at.clone())
+    }
 }
 
 /// What is taken from the earlier file at the target.
@@ -268,12 +290,9 @@ pub struct Checked {
 fn named(file: &str, lines: &str) -> Vec<String> {
     lines
         .lines()
-        .map(|line| {
-            if line.starts_with(file) {
-                line.to_owned()
-            } else {
-                format!("{file}: {line}")
-            }
+        .map(|line| match line.starts_with(file) {
+            true => line.to_owned(),
+            false => format!("{file}: {line}"),
         })
         .collect()
 }
@@ -382,19 +401,12 @@ fn inputs(lock: &Lock, asked: &[Events], read_at: &[Vec<String>]) -> Vec<Input> 
 /// it cannot be: a file's kept entries that lie outside those this press chooses of it.
 fn built_on(work: &mut [Input], lock: &Lock, earlier: &mut Earlier) -> Result<(), String> {
     for input in work.iter_mut() {
-        let key = (
-            lock.samples[input.sample].name.clone(),
-            input.file.at.clone(),
-        );
-        let record = &earlier.file().header()["made"]["files"][&key.0]["files"][&key.1];
-        input.before = Some(record.clone()).filter(|r| !r.is_null());
+        let key = input.key(lock);
         let kept = earlier.kept.remove(&key).unwrap_or_default();
-        let mut holes = input
-            .before
-            .as_ref()
-            .map(crate::take::ranges)
-            .unwrap_or_default();
+        let record = &earlier.file().header()["made"]["files"][&key.0]["files"][&key.1];
+        let mut holes = crate::take::ranges(record);
         holes.sort_unstable();
+        input.before = Some(record.clone()).filter(|r| !r.is_null());
         if !among(
             &kept,
             input.file.stop.unwrap_or(input.file.entries),
@@ -526,6 +538,40 @@ fn base(
     }
 }
 
+/// The tool keys a press carries over from the file it replaces (docs/FORMAT.md §11), those of one
+/// whose header opens though its arrays do not too; it stops over one that only its tool keys keep
+/// from opening, for they would go with it (SPEC §8.12).
+fn tools(place: &Place) -> Result<serde_json::Map<String, Value>, String> {
+    let unopened = match &place.at {
+        At::Missing => return Ok(serde_json::Map::new()),
+        At::Opened(file, Ok(())) => return Ok(rowver::rvr::tool_keys(file.header())),
+        At::Unopened(e) | At::Opened(_, Err(e)) => e,
+    };
+    let text = match &place.locked {
+        Some(locked) => locked.header_text(),
+        None => rowver::rvr::header_text(&place.target),
+    };
+    let Ok(text) = text else {
+        return Ok(serde_json::Map::new());
+    };
+    if let Ok(header) = rowver::rvr::checked_header(&text) {
+        return Ok(rowver::rvr::tool_keys(&header));
+    }
+    if !rowver::change::shut_by_tools(&text) {
+        return Ok(serde_json::Map::new());
+    }
+    let shown = place.target.display();
+    let named = rowver::shell(&shown.to_string());
+    let why = match unopened {
+        rowver::Error::Tool { fact, .. } | rowver::Error::Breaks { fact, .. } => fact.clone(),
+        rowver::Error::Json(json) => {
+            format!("its header is not JSON as docs/FORMAT.md §1 reads it ({json})")
+        }
+        e => e.to_string(),
+    };
+    Err(format!("{shown} does not open: {why}. A press carries over the tool keys of the file it replaces, so it stops: drop the tool keys that break it (rvr tool {named} names them), or remove the file, then press again."))
+}
+
 /// The Plan of a press, or every reason it cannot be made, one a line.
 pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, String> {
     let toolchain = crate::press::toolchain();
@@ -535,44 +581,14 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
         true => crate::key::secret()?,
         false => None,
     };
-    // A press that replaces the file at its target keeps its tool keys (docs/FORMAT.md §11), those
-    // of one whose header opens though its arrays do not too; it stops over one that only its tool
-    // keys keep from opening, for they would go with it (SPEC §8.12).
-    let at = std::mem::replace(&mut place.at, At::Missing);
     // Checked again on the file locked: another program's file moved there since is not written over.
-    if let (Some(locked), At::Unopened(_)) = (&place.locked, &at) {
+    if let (Some(locked), At::Unopened(_)) = (&place.locked, &place.at) {
         let shown = place.target.display();
         let head = locked.head().map_err(|e| format!("{shown}: failed to read file header ({e}), so rvr press cannot verify it is an .rvr file before overwriting: fix permissions or move the file aside, then re-press"))?;
         an_rvr(&place.target, &head)?;
     }
-    let tools = match &at {
-        At::Missing => serde_json::Map::new(),
-        At::Opened(file, Ok(())) => rowver::rvr::tool_keys(file.header()),
-        At::Unopened(e) | At::Opened(_, Err(e)) => {
-            let text = match &place.locked {
-                Some(locked) => locked.header_text(),
-                None => rowver::rvr::header_text(&place.target),
-            };
-            match text.as_deref().map(rowver::rvr::checked_header) {
-                Ok(Ok(header)) => rowver::rvr::tool_keys(&header),
-                Ok(Err(_)) if text.as_deref().is_ok_and(rowver::change::shut_by_tools) => {
-                    let shown = place.target.display();
-                    let named = rowver::shell(&shown.to_string());
-                    let why = match e {
-                        rowver::Error::Tool { fact, .. } | rowver::Error::Breaks { fact, .. } => {
-                            fact.clone()
-                        }
-                        rowver::Error::Json(json) => {
-                            format!("its header is not JSON as docs/FORMAT.md §1 reads it ({json})")
-                        }
-                        e => e.to_string(),
-                    };
-                    return Err(format!("{shown} does not open: {why}. A press carries over the tool keys of the file it replaces, so it stops: drop the tool keys that break it (rvr tool {named} names them), or remove the file, then press again."));
-                }
-                _ => serde_json::Map::new(),
-            }
-        }
-    };
+    let tools = tools(&place)?;
+    let at = std::mem::replace(&mut place.at, At::Missing);
     let (mut from, why) = base(&place, at, &texts, &checked, &asked.on)?;
     let (mut why, other_build) = match why {
         Some((why, build)) => (Some(why), build),
@@ -646,20 +662,16 @@ pub fn build(mut place: Place, texts: Texts, asked: Asked) -> Result<Plan, Strin
         _ => (None, Vec::new()),
     };
     let reads = own_reads.as_ref().map_or(work.len(), Vec::len);
-    let (checked_branches, mentions) = compared(
-        &lock,
-        &reader,
-        &reading
-            .iter()
-            .map(|at| &recipe.columns[*at].1)
-            .collect::<Vec<_>>(),
-    )?;
+    let read = reading.iter().map(|at| &recipe.columns[*at]);
+    let (names, values): (Vec<&str>, Vec<&Expression>) =
+        read.map(|(name, value)| (name.as_str(), value)).unzip();
+    let (checked_branches, mentions) = compared(&lock, &reader, &values);
     let identity = json!({
         "recipe": write::text_checksum(&texts.recipe),
         "samples": write::text_checksum(&texts.samples),
         "lock": write::text_checksum(&texts.lock),
         "events": events.iter().map(|e| e.record()).collect::<Vec<_>>(),
-        "reading": reading.iter().map(|at| recipe.columns[*at].0.as_str()).collect::<Vec<_>>(),
+        "reading": names,
         "on": match (&from, &asked.on) {
             (Base::Holes(fill), On::Holes(kinds)) => json!({"fill": fill.file.header()["data"]["sha256"], "kinds": kinds}),
             (Base::Samples(fill), _) => json!({"samples": fill.file.header()["data"]["sha256"]}),
@@ -765,7 +777,7 @@ pub(crate) fn read_only(
 /// By sample, the branches of its list that its files must have as it lists them: those the
 /// evaluated recipe reads by name (a defined name is not one), by text, or through a field of the
 /// sample; and every name the recipe mentions, for what is fetched ahead.
-fn compared(lock: &Lock, reader: &Recipe, columns: &[&Expression]) -> Result<Compared, String> {
+fn compared(lock: &Lock, reader: &Recipe, columns: &[&Expression]) -> Compared {
     let roots: Vec<&Expression> = reader
         .keep
         .iter()
@@ -813,7 +825,7 @@ fn compared(lock: &Lock, reader: &Recipe, columns: &[&Expression]) -> Result<Com
                 .collect(),
         );
     }
-    Ok((checked, mentions))
+    (checked, mentions)
 }
 
 #[cfg(test)]

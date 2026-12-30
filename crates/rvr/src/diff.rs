@@ -3,6 +3,7 @@
 //! Every per-row array carries one sha256 per sample (`by_sample`), so two headers are enough to
 //! name the column and the sample that changed between one press and the next.
 
+use rowver::rvr::items;
 use serde_json::Value;
 
 /// A column's kind as text: `f4`, or `jagged f4`.
@@ -30,9 +31,8 @@ fn parts(column: &Value) -> Vec<(&'static str, &Value)> {
 
 /// `{name: record}` of a header list, in order.
 fn named(list: &Value) -> Vec<(&str, &Value)> {
-    list.as_array()
-        .into_iter()
-        .flatten()
+    items(list)
+        .iter()
         .filter_map(|r| Some((r["name"].as_str()?, r)))
         .collect()
 }
@@ -50,6 +50,19 @@ fn pairs<'a>(
     first
         .filter_map(|(n, r)| Some((format!("{what} {n}"), *r, find(&lists[1], n)?)))
         .collect()
+}
+
+/// A line for each record of `lists`, named `what NAME`, that only one of `files` holds.
+fn only(what: &str, lists: &[Vec<(&str, &Value)>; 2], files: [&str; 2]) -> Vec<String> {
+    let mut said = Vec::new();
+    for (list, other, file) in [
+        (&lists[0], &lists[1], files[0]),
+        (&lists[1], &lists[0], files[1]),
+    ] {
+        let alone = list.iter().filter(|(name, _)| find(other, name).is_none());
+        said.extend(alone.map(|(name, _)| format!("{what} {name}: only in {file}")));
+    }
+    said
 }
 
 /// Every line saying how two headers differ; none when they show no difference.
@@ -85,19 +98,9 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
         named(&headers[0]["derived"]["columns"]),
         named(&headers[1]["derived"]["columns"]),
     ];
-    for (what, lists) in [
-        ("sample", &samples),
-        ("column", &columns),
-        ("derived column", &derived),
-    ] {
-        for (i, file) in [(0, a), (1, b)] {
-            for (name, _) in &lists[i] {
-                if find(&lists[1 - i], name).is_none() {
-                    said.push(format!("{what} {name}: only in {file}"));
-                }
-            }
-        }
-    }
+    said.extend(only("sample", &samples, [a, b]));
+    said.extend(only("column", &columns, [a, b]));
+    said.extend(only("derived column", &derived, [a, b]));
     for (name, one, other) in &shared {
         if one["rows"] != other["rows"] {
             said.push(format!(
@@ -116,17 +119,12 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
     let differs = |one: &Value, other: &Value, sample: &str| {
         cut && one["by_sample"][index(0, sample)] != other["by_sample"][index(1, sample)]
     };
-    let both: Vec<(String, &Value, &Value)> = pairs(&columns, "column")
-        .into_iter()
-        .chain(pairs(&derived, "derived column"))
-        .collect();
+    let mut both = pairs(&columns, "column");
+    both.extend(pairs(&derived, "derived column"));
     for (name, one, other) in &both {
-        if kind(one) != kind(other) {
-            said.push(format!(
-                "{name}: {} in {a}, {} in {b}",
-                kind(one),
-                kind(other)
-            ));
+        let kinds = (kind(one), kind(other));
+        if kinds.0 != kinds.1 {
+            said.push(format!("{name}: {} in {a}, {} in {b}", kinds.0, kinds.1));
         }
         if one["expression"] != other["expression"] {
             said.push(format!(
@@ -140,10 +138,8 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
             said.push(format!("entry: differs in sample {sample}"));
         }
     }
-    for (name, one, other) in both
-        .iter()
-        .filter(|(_, one, other)| kind(one) == kind(other))
-    {
+    both.retain(|(_, one, other)| kind(one) == kind(other));
+    for (name, one, other) in &both {
         for sample in &shared {
             let found: Vec<&str> = parts(one)
                 .into_iter()
@@ -162,34 +158,24 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
         }
     }
     let held = [named(&first["sample_cols"]), named(&second["sample_cols"])];
-    for (i, file) in [(0, a), (1, b)] {
-        for (name, _) in &held[i] {
-            if find(&held[1 - i], name).is_none() {
-                said.push(format!("sample column {name}: only in {file}"));
-            }
-        }
-    }
-    for (name, one) in &held[0] {
-        let Some(other) = find(&held[1], name) else {
-            continue;
-        };
+    said.extend(only("sample column", &held, [a, b]));
+    for (name, one, other) in pairs(&held, "sample column") {
         if one["kind"] != other["kind"] {
             said.push(format!(
-                "sample column {name}: {} in {a}, {} in {b}",
+                "{name}: {} in {a}, {} in {b}",
                 one["kind"].as_str().unwrap_or("?"),
                 other["kind"].as_str().unwrap_or("?")
             ));
             continue;
         }
         for sample in &shared {
-            let values = [
+            let (x, y) = (
                 &one["values"][index(0, sample)],
                 &other["values"][index(1, sample)],
-            ];
-            if values[0] != values[1] {
+            );
+            if x != y {
                 said.push(format!(
-                    "sample column {name}: differs in sample {sample}: {} in {a}, {} in {b}",
-                    values[0], values[1]
+                    "{name}: differs in sample {sample}: {x} in {a}, {y} in {b}"
                 ));
             }
         }
@@ -200,7 +186,7 @@ fn compare(a: &str, b: &str, headers: [&Value; 2]) -> Vec<String> {
 /// Print one line per difference; the exit status: 0 for none, 1 for some, 2 when a file cannot be read.
 pub fn main(a: &str, b: &str) -> u8 {
     let read = |path: &str| rowver::rvr::Reader::inspect(path).map_err(|e| rowver::plain(path, &e));
-    let (first, second) = match (read(a), read(b)) {
+    let ((first, sound_a), (second, sound_b)) = match (read(a), read(b)) {
         (Ok(first), Ok(second)) => (first, second),
         (Err(e), _) | (_, Err(e)) => {
             eprintln!("rvr diff: {e}");
@@ -208,23 +194,23 @@ pub fn main(a: &str, b: &str) -> u8 {
         }
     };
     let mut said = Vec::new();
-    for (path, (_, checked)) in [(a, &first), (b, &second)] {
+    for (path, checked) in [(a, sound_a), (b, sound_b)] {
         if let Err(why) = checked {
             said.push(format!(
                 "{path}: its header fails its checks, and is compared all the same: {}",
-                rowver::words(std::path::Path::new(path), why)
+                rowver::words(std::path::Path::new(path), &why)
             ));
         }
     }
-    for (empty, full) in [
-        ((a, &first.0), (b, &second.0)),
-        ((b, &second.0), (a, &first.0)),
-    ] {
-        if empty.1.empty() && !full.1.empty() {
-            said.push(format!("{} is empty: its arrays are gone (rvr refill presses them again), and {} holds them", empty.0, full.0));
-        }
+    let emptied = match (first.empty(), second.empty()) {
+        (true, false) => Some((a, b)),
+        (false, true) => Some((b, a)),
+        _ => None,
+    };
+    if let Some((empty, full)) = emptied {
+        said.push(format!("{empty} is empty: its arrays are gone (rvr refill presses them again), and {full} holds them"));
     }
-    said.extend(compare(a, b, [first.0.header(), second.0.header()]));
+    said.extend(compare(a, b, [first.header(), second.header()]));
     if said.is_empty() {
         println!("The headers show no difference in rows, samples, labels, columns, derived columns, by_sample or sample columns.");
         return 0;

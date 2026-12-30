@@ -24,14 +24,11 @@ pub fn main(options: &Options) -> u8 {
         .filter(|flag| options.has(flag))
         .collect();
     // A word with a dash is a key's name right after FILE, and after it the name of another to drop: anywhere else, a flag mistyped.
-    if let Some(word) = words
-        .iter()
-        .enumerate()
-        .find(|(at, word)| {
-            (*at == 0 || (*at > 1 && acts != ["--drop"])) && crate::options::short(word)
-        })
-        .map(|(_, word)| word)
-    {
+    let mut numbered = words.iter().enumerate();
+    let mistyped = numbered.find(|(at, word)| {
+        (*at == 0 || (*at > 1 && acts != ["--drop"])) && crate::options::short(word)
+    });
+    if let Some((_, word)) = mistyped {
         return crate::wrong("tool", &format!("{word} is not one of its flags (a tool key whose name begins with - is named right after FILE)"));
     }
     let (file, force) = (Path::new(words[0]), options.has("--force"));
@@ -48,8 +45,7 @@ pub fn main(options: &Options) -> u8 {
         (Some(key), ["--get"], 2 | 3) => get(file, key, words.get(2).map(Path::new), force),
         (Some(_), ["--drop"], _) => {
             // A key named twice is dropped once.
-            let keys: Vec<&str> = words[1..].iter().enumerate().filter(|(at, key)| !words[1..*at + 1].contains(key)).map(|(_, key)| *key).collect();
-            dropped(file, &keys, force)
+            dropped(file, &once(words[1..].iter().copied()), force)
         }
         (None, _, _) => return crate::wrong("tool", "give the tool key's name, KEY, before --set, --get or --drop"),
         (Some(_), [], _) => return crate::wrong("tool", &format!("give what to do with KEY: --set DATA.json, --get [OUT.json] or --drop{meant}")),
@@ -58,22 +54,25 @@ pub fn main(options: &Options) -> u8 {
     };
     // Said when the file has no key -f: the force was meant.
     let keyless = || {
-        rowver::rvr::header_text(file)
-            .ok()
-            .and_then(|text| rowver::rvr::tool_texts(&text).ok())
-            .is_some_and(|keys| keys.iter().all(|(key, _)| key != "-f"))
+        let keys = rowver::rvr::header_text(file).and_then(|text| rowver::rvr::tool_texts(&text));
+        keys.is_ok_and(|keys| keys.iter().all(|(key, _)| key != "-f"))
     };
-    crate::report(
-        "tool",
-        done.map_err(|why| {
-            if !meant.is_empty() && keyless() {
-                format!("{why}{meant}")
-            } else {
-                why
-            }
-        })
-        .map(|()| 0),
-    )
+    let done = done.map_err(|why| match !meant.is_empty() && keyless() {
+        true => format!("{why}{meant}"),
+        false => why,
+    });
+    crate::report("tool", done.map(|()| 0))
+}
+
+/// These names in order, each once.
+fn once<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut once = Vec::new();
+    for name in names {
+        if !once.contains(&name) {
+            once.push(name);
+        }
+    }
+    once
 }
 
 /// `text` in double quotes as Python reads a string: `"` and `\` escaped, each character outside printable ASCII by its code (`\u202e`, `\U0001f600`).
@@ -173,77 +172,61 @@ fn list(file: &Path) -> Result<(), String> {
         other => (other.to_string(), None),
     };
     // A key held more than once is one name.
-    let mut names: Vec<&str> = Vec::new();
-    for (name, _) in &keys {
-        if !names.contains(&name.as_str()) {
-            names.push(name);
-        }
-    }
+    let names = once(keys.iter().map(|(name, _)| name.as_str()));
     let elsewhere = under.is_some_and(|key| !names.contains(&key.as_str()));
     let opens = |without: &[&str]| !elsewhere && rowver::change::opens_without(&text, without);
-    // The command that drops `keys`: rvr tool's, which names a key beginning with -- or named -f
-    // only right after FILE, and one spelled as its flags in full not at all (SPEC §5.1.2); else Python's.
-    let command = |mut keys: Vec<&str>| {
-        let flag = keys.iter().find(|key| {
-            ["--set", "--get", "--drop", "--force"]
-                .contains(&key.split_once('=').map_or(**key, |(flag, _)| flag))
-        });
-        let first = |key: &&str| key.starts_with("--") || *key == "-f";
-        let unseen = keys.iter().find(|key| unplain(key));
-        if flag.is_some() || unseen.is_some() || keys.iter().filter(|key| first(key)).count() > 1 {
-            let why = match (flag, unseen) {
-                (Some(key), _) => format!("rvr tool reads {key} as its flag"),
-                (_, Some(key)) => {
-                    format!("{} holds a character outside printable ASCII", seen(key))
-                }
-                _ => "rvr tool names only one key beginning with -- or named -f, right after FILE"
-                    .to_owned(),
-            };
-            let quoted: Vec<String> = [shown.to_string().as_str()]
-                .into_iter()
-                .chain(keys.iter().copied())
-                .map(quoted)
-                .collect();
-            return format!("rowver.drop_tool({}) in Python ({why})", quoted.join(", "));
-        }
-        keys.sort_by_key(|key| !first(key));
-        let keys: Vec<String> = keys.iter().map(|key| rowver::shell(key)).collect();
-        format!(
-            "rvr tool {} {} --drop",
-            rowver::shell(&shown.to_string()),
-            keys.join(" ")
-        )
-    };
     match names.iter().find(|name| opens(&[name])) {
         Some(key) => println!(
             "{shown} does not open ({said}): {} takes out the key that breaks it",
-            command(vec![key])
+            command(file, vec![key])
         ),
         None if names.len() > 1 && opens(&names) => {
             // Each key the header does not open without dropping; every key, when those alone would not do.
-            let needed: Vec<&str> = names
-                .iter()
-                .copied()
-                .filter(|key| {
-                    !opens(
-                        &names
-                            .iter()
-                            .copied()
-                            .filter(|other| other != key)
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-            let drop = if opens(&needed) {
-                needed
-            } else {
-                names.clone()
+            let needed = |key: &&str| {
+                let mut others = names.clone();
+                others.retain(|other| other != key);
+                !opens(&others)
             };
-            println!("{shown} does not open ({said}): more than one of its tool keys breaks it, and {} takes them out", command(drop))
+            let needed: Vec<&str> = names.iter().copied().filter(needed).collect();
+            let drop = match opens(&needed) {
+                true => needed,
+                false => names,
+            };
+            println!("{shown} does not open ({said}): more than one of its tool keys breaks it, and {} takes them out", command(file, drop))
         }
         None => println!("{shown} does not open ({said})"),
     }
     Ok(())
+}
+
+/// The command that drops the tool keys `keys` of `file`: rvr tool's, which names a key beginning
+/// with -- or named -f only right after FILE, and one spelled as its flags in full not at all
+/// (SPEC §5.1.2); else Python's.
+fn command(file: &Path, mut keys: Vec<&str>) -> String {
+    let shown = file.display().to_string();
+    let flag = |key: &&&str| {
+        let flag = key.split_once('=').map_or(**key, |(flag, _)| flag);
+        ["--set", "--get", "--drop", "--force"].contains(&flag)
+    };
+    let first = |key: &&str| key.starts_with("--") || *key == "-f";
+    let why = if let Some(key) = keys.iter().find(flag) {
+        format!("rvr tool reads {key} as its flag")
+    } else if let Some(key) = keys.iter().find(|key| unplain(key)) {
+        format!("{} holds a character outside printable ASCII", seen(key))
+    } else if keys.iter().filter(|key| first(key)).count() > 1 {
+        "rvr tool names only one key beginning with -- or named -f, right after FILE".to_owned()
+    } else {
+        keys.sort_by_key(|key| !first(key));
+        let keys: Vec<String> = keys.iter().map(|key| rowver::shell(key)).collect();
+        return format!(
+            "rvr tool {} {} --drop",
+            rowver::shell(&shown),
+            keys.join(" ")
+        );
+    };
+    let mut words = vec![quoted(&shown)];
+    words.extend(keys.into_iter().map(quoted));
+    format!("rowver.drop_tool({}) in Python ({why})", words.join(", "))
 }
 
 /// Ask `question` at a terminal, or, with nobody there, refuse unless `force`: whether to go on.
@@ -261,14 +244,11 @@ fn set(file: &Path, key: &str, data: &Path, force: bool) -> Result<(), String> {
     // Only data that would be taken is asked about, its size as the header would hold it: a name
     // refused is told against the file, data refused against DATA.json.
     let value = rowver::change::tool_data(key, &text).map_err(|e| {
-        rowver::plain(
-            if rowver::rvr::tool_key(key).is_ok() {
-                data
-            } else {
-                file
-            },
-            &e,
-        )
+        let refused = match rowver::rvr::tool_key(key) {
+            Ok(_) => data,
+            Err(_) => file,
+        };
+        rowver::plain(refused, &e)
     })?;
     let new = size(&value);
     let locked = crate::locked(file)?;

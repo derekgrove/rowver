@@ -76,6 +76,12 @@ impl<'a, S: ByteSource> Branches<'a, S> {
         }
     }
 
+    /// Reading the branch `name` failed with `error`, `why` in words: it is kept when it is the first.
+    fn failed(&self, name: &str, why: String, error: hep_root::Error) -> rvr_recipe::Error {
+        self.failure.borrow_mut().get_or_insert(error);
+        rvr_recipe::problem(format!("{name}: {why}"))
+    }
+
     /// The first failure to read a branch, if one failed.
     pub fn failure(&self) -> Option<hep_root::Error> {
         self.failure.take()
@@ -101,25 +107,13 @@ impl<S: ByteSource> Columns for Branches<'_, S> {
         };
         let values = match self.file.read_range(branch, self.first, self.last) {
             Ok(values) => values,
-            Err(e) => {
-                let said = rvr_recipe::problem(format!("{name}: {e}"));
-                self.failure.borrow_mut().get_or_insert(e);
-                return Err(said);
-            }
+            Err(e) => return Err(self.failed(name, e.to_string(), e)),
         };
         let held = Values::from_bytes(kind_of(values.kind), &values.bytes);
         let array = match &values.counts {
-            Some(counts) => match Array::object(counts, held) {
-                Ok(array) => array,
-                // Counts that do not add up to the values read are the file's bytes, not the recipe.
-                Err(e) => {
-                    let said = rvr_recipe::problem(format!("{name}: {}", e.0));
-                    self.failure
-                        .borrow_mut()
-                        .get_or_insert(hep_root::Error::format(0, e.0));
-                    return Err(said);
-                }
-            },
+            // Counts that do not add up to the values read are the file's bytes, not the recipe.
+            Some(counts) => Array::object(counts, held)
+                .map_err(|e| self.failed(name, e.0.clone(), hep_root::Error::format(0, e.0)))?,
             None => Array::Event(held),
         };
         self.read
@@ -162,17 +156,25 @@ pub(crate) fn open(
     read_at: &str,
     (then, command): (&str, &str),
 ) -> Result<RootFile<Held>, Failed> {
+    match read_at.contains("://") {
+        true => open_remote(reach, file, read_at),
+        false => open_local(reach, file, read_at, (then, command)),
+    }
+}
+
+/// `open` of a local file.
+fn open_local(
+    reach: &Reach,
+    file: &File,
+    read_at: &str,
+    (then, command): (&str, &str),
+) -> Result<RootFile<Held>, Failed> {
     let at = &file.at;
-    // Storage that could not be set up is not the file's fault: every remote file would fail the same.
-    let offline = || Failed::new(Fault::Save, format!("{at}: {}", reach.offline));
-    let again = Some((READING, reach.watch.clone()));
-    if !read_at.contains("://") {
-        // A relative path is the lock's own: relative to the study folder.
-        let path =
-            resolve::local(read_at, reach.dir).map_err(|why| Failed::new(Fault::Save, why))?;
-        // A file whose folder is not there either may be on a disk not mounted: not the file's fault.
-        let folder = path.parent().is_none_or(Path::exists);
-        let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
+    // A relative path is the lock's own: relative to the study folder.
+    let path = resolve::local(read_at, reach.dir).map_err(|why| Failed::new(Fault::Save, why))?;
+    // A file whose folder is not there either may be on a disk not mounted: not the file's fault.
+    let folder = path.parent().is_none_or(Path::exists);
+    let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound if !folder => Failed::new(Fault::Save, format!(
                 "{at} cannot be read: parent directory not found (check mount or path)"
             )),
@@ -181,41 +183,38 @@ pub(crate) fn open(
             )),
             _ => Failed::new(Fault::Save, rowver::plain_io(at, &e)),
         })?;
-        // A file that cannot be read for want of rights, or on a mount that went, is not the
-        // file's fault.
-        let unreadable = |e: std::io::Error| Failed::new(Fault::Save, rowver::plain_io(at, &e));
-        // Read whole for its adler32 only when the lock has one to compare with, and a press asks.
-        let adler32 = match file.adler32 {
-            Some(_) if reach.whole => {
-                let (adler32, scanned) = adler32_file_scanned(&path).map_err(unreadable)?;
-                if scanned {
-                    reach.read.fetch_add(meta.len(), Ordering::Relaxed);
-                    reach.stats.adler32.fetch_add(meta.len(), Ordering::Relaxed);
-                }
-                Some(adler32)
+    // A file that cannot be read for want of rights, or on a mount that went, is not the
+    // file's fault.
+    let unreadable = |e: std::io::Error| Failed::new(Fault::Save, rowver::plain_io(at, &e));
+    // Read whole for its adler32 only when the lock has one to compare with, and a press asks.
+    let adler32 = match file.adler32 {
+        Some(_) if reach.whole => {
+            let (adler32, scanned) = adler32_file_scanned(&path).map_err(unreadable)?;
+            if scanned {
+                reach.read.fetch_add(meta.len(), Ordering::Relaxed);
+                reach.stats.adler32.fetch_add(meta.len(), Ordering::Relaxed);
             }
-            _ => None,
+            Some(adler32)
+        }
+        _ => None,
+    };
+    changed(file, Some(meta.len()), adler32)?;
+    let local = hep_root::LocalFile::open(&path).map_err(|e| {
+        let why = match &e {
+            hep_root::Error::Io(io) => rowver::plain_io(at, io),
+            _ => format!("{at}: {e}"),
         };
-        changed(file, Some(meta.len()), adler32)?;
-        let local = hep_root::LocalFile::open(&path).map_err(|e| {
-            let fault = fault_of(&e, None);
-            match &e {
-                hep_root::Error::Io(io) => Failed::new(fault, rowver::plain_io(at, io)),
-                _ => Failed::new(fault, format!("{at}: {e}")),
-            }
-        })?;
-        return opened(
-            file,
-            Box::new(local),
-            None,
-            None,
-            &reach.read,
-            &reach.stats.basket,
-            reach.decompression_threads,
-        );
-    }
+        Failed::new(fault_of(&e, None), why)
+    })?;
+    opened(reach, file, Box::new(local), None, None)
+}
+
+/// `open` of a remote file, by its door's HTTPS URL.
+fn open_remote(reach: &Reach, file: &File, https: &str) -> Result<RootFile<Held>, Failed> {
+    let at = &file.at;
+    // Storage that could not be set up is not the file's fault: every remote file would fail the same.
+    let offline = || Failed::new(Fault::Save, format!("{at}: {}", reach.offline));
     let storage = reach.storage.ok_or_else(offline)?;
-    let https = read_at;
     // The storage's size and adler32 are asked while the file is opened at the size the lock
     // gives; a changed file is reported before anything the opening found.
     std::thread::scope(|scope| {
@@ -224,15 +223,9 @@ pub(crate) fn open(
         let remote = HttpsFile::reading(storage, at, https, file.bytes)
             .map_err(|why| Failed::new(Fault::Unreachable, why))?
             .counting(&reach.stats.wire, &reach.stats.fallbacks);
-        let root = opened(
-            file,
-            Box::new(remote.seeing(&seen)),
-            again,
-            Some(seen),
-            &reach.read,
-            &reach.stats.basket,
-            reach.decompression_threads,
-        );
+        let again = Some((READING, reach.watch.clone()));
+        let source = Box::new(remote.seeing(&seen));
+        let root = opened(reach, file, source, again, Some(seen));
         let (bytes, adler32) = digest.join().map_err(|_| {
             Failed::new(
                 Fault::Bug,
@@ -280,15 +273,14 @@ pub(crate) fn first_readable<'a>(
         )
     })?;
     let watch = Arc::new(Watch::default());
-    let (storage, offline) = connect(&[(sample, file)], &watch);
-    let read = Default::default();
+    let (storage, offline) = connect(&[file], &watch);
     let reach = Reach {
         storage: storage.as_ref(),
         offline: &offline,
         dir,
         watch,
         whole: false,
-        read,
+        read: Default::default(),
         stats: Default::default(),
         decompression_threads: 1,
     };
@@ -301,16 +293,14 @@ pub(crate) fn first_readable<'a>(
         .map_err(|failed| failed.why)
 }
 
-/// Open a checked input and refuse one whose ROOT UUID is not the lock's; `again`, `seen`,
-/// `bytes` and `basket` as `Held`'s.
-pub(crate) fn opened(
+/// Open a checked input and refuse one whose ROOT UUID is not the lock's; `again` and `seen` as
+/// `Held`'s.
+fn opened(
+    reach: &Reach,
     file: &File,
     source: Box<dyn ByteSource>,
     again: Option<(&'static [u64], Arc<Watch>)>,
     seen: Option<Arc<Seen>>,
-    bytes: &Arc<AtomicU64>,
-    basket: &Arc<AtomicU64>,
-    decompression_threads: usize,
 ) -> Result<RootFile<Held>, Failed> {
     let at = &file.at;
     let source = Held {
@@ -319,26 +309,20 @@ pub(crate) fn opened(
         held: Mutex::new(Vec::new()),
         again,
         seen: seen.clone(),
-        bytes: bytes.clone(),
-        basket: basket.clone(),
+        bytes: reach.read.clone(),
+        basket: reach.stats.basket.clone(),
     };
     let root = RootFile::open(source).map_err(|e| {
-        let fault = fault_of(&e, seen.as_deref());
-        match &e {
-            hep_root::Error::Io(io) => Failed::new(
-                fault,
-                format!("{at} could not be read: {}", rowver::plain_it(io)),
-            ),
+        let why = match &e {
+            hep_root::Error::Io(io) => format!("{at} could not be read: {}", rowver::plain_it(io)),
             hep_root::Error::Remote(_) | hep_root::Error::SourceChanged(_) => {
-                Failed::new(fault, format!("{at} could not be read: {e}"))
+                format!("{at} could not be read: {e}")
             }
-            _ => Failed::new(
-                fault,
-                format!("{at} is not a ROOT file this reader can open: {e}"),
-            ),
-        }
+            _ => format!("{at} is not a ROOT file this reader can open: {e}"),
+        };
+        Failed::new(fault_of(&e, seen.as_deref()), why)
     })?;
-    root.set_decompression_threads(decompression_threads.max(1));
+    root.set_decompression_threads(reach.decompression_threads.max(1));
     let uuid = root.header().uuid_string();
     if file.uuid != uuid {
         return Err(Failed::new(Fault::Changed, format!("{at} is not the file samples.lock recorded: its ROOT UUID was {}, it is now {uuid}. Run rvr samples resolve samples.toml and review the new lock.", file.uuid)));
@@ -381,18 +365,14 @@ pub(crate) fn hint(error: &rvr_recipe::Error, branches: &[String], recipe: &Reci
 
 /// Connect to what the files need: the storage behind the grid proxy, for remote files. With no
 /// remote file, nothing; with storage that cannot be set up, the reason a remote file cannot be read.
-pub(crate) fn connect(files: &[(usize, &File)], watch: &Arc<Watch>) -> (Option<Storage>, String) {
-    if !files.iter().any(|(_, f)| f.at.contains("://")) {
+pub(crate) fn connect(files: &[&File], watch: &Arc<Watch>) -> (Option<Storage>, String) {
+    if !files.iter().any(|file| file.at.contains("://")) {
         return (None, String::new());
     }
     let proxy = crate::samples::proxy();
     proxy.say();
-    match Storage::with_watch(
-        proxy.path.as_deref(),
-        proxy.ca.as_deref(),
-        READING,
-        watch.clone(),
-    ) {
+    let (path, ca) = (proxy.path.as_deref(), proxy.ca.as_deref());
+    match Storage::with_watch(path, ca, READING, watch.clone()) {
         Ok(storage) => (Some(storage), String::new()),
         Err(why) => (None, why),
     }

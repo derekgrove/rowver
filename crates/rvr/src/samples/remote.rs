@@ -8,6 +8,7 @@ use hep_root::remote::{
     resolve_url, RemoteClient, RemoteEvent, RemoteFailure, RemoteFile, RemoteOptions,
 };
 use hep_root::ByteSource;
+use rowver::parallel::lock;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,11 +32,8 @@ pub fn door(url: &str) -> Result<(String, String), String> {
     let resolved = resolve_url(url, None).map_err(|err| match err {
         hep_root::Error::Unsupported(_) if url.starts_with("root://") => {
             let authority = rest.split('/').next().unwrap_or(rest);
-            let host = authority
-                .split(':')
-                .next()
-                .unwrap_or(authority)
-                .to_ascii_lowercase();
+            let host = authority.split(':').next().unwrap_or(authority);
+            let host = host.to_ascii_lowercase();
             format!(
                 "{host} has no WebDAV door in the WLCG registry ({}), and rvr reads storage over HTTPS only: name its files by an https:// or davs:// URL of a door that serves them, or copy them somewhere that has one",
                 wlcg_doors::snapshot().taken
@@ -257,18 +255,14 @@ impl Watch {
         self.heard.is_some()
     }
 
-    /// Record whether `door` (`host:port`, when it is a known storage door) answered a request.
-    pub fn note(&self, door: Option<&str>, answered: bool) {
-        self.answered(door, answered);
-    }
-
     /// A server at `host` (`host:port`) answered.
     #[cfg(test)]
     pub fn heard_from(&self, host: &str) {
-        self.answered(Some(host), true);
+        self.note(Some(host), true);
     }
 
-    fn answered(&self, door: Option<&str>, answered: bool) {
+    /// Record whether `door` (`host:port`, when it is a known storage door) answered a request.
+    pub fn note(&self, door: Option<&str>, answered: bool) {
         let Some(heard) = &self.heard else {
             return;
         };
@@ -281,14 +275,10 @@ impl Watch {
         let Some(door) = door else {
             return;
         };
-        let lock = || heard.last.lock().unwrap_or_else(|e| e.into_inner());
         let look_up = {
-            let mut last = lock();
-            if !last.doors.contains_key(door) {
-                last.doors.insert(door.to_owned(), Default::default());
-            }
-            let (was, addresses) = last.doors.get_mut(door).expect("just put there");
-            *was = answered;
+            let mut last = lock(&heard.last);
+            let (up, addresses) = last.doors.entry(door.to_owned()).or_default();
+            *up = answered;
             let first = answered && addresses.is_none();
             if first {
                 *addresses = Some(Vec::new());
@@ -298,11 +288,8 @@ impl Watch {
         // Looked up once it has answered (its name resolves then), outside the lock.
         if look_up {
             use std::net::ToSocketAddrs;
-            let found: Vec<_> = door
-                .to_socket_addrs()
-                .map(Iterator::collect)
-                .unwrap_or_default();
-            if let Some((_, addresses)) = lock().doors.get_mut(door) {
+            let found = door.to_socket_addrs().into_iter().flatten().collect();
+            if let Some((_, addresses)) = lock(&heard.last).doors.get_mut(door) {
                 *addresses = Some(found);
             }
         }
@@ -343,7 +330,7 @@ impl Watch {
             return false;
         }
         let (names, addresses, one_site): (Vec<String>, Vec<std::net::SocketAddr>, bool) = {
-            let last = heard.last.lock().unwrap_or_else(|e| e.into_inner());
+            let last = lock(&heard.last);
             // A doubt stands only while nothing has answered since.
             let doubt = last.doubt.filter(|(_, then)| *then == answers);
             if doubt
@@ -373,7 +360,7 @@ impl Watch {
             (names, addresses, one_site)
         };
         let found = reachable(&names, &addresses, second() * REACH);
-        let mut last = heard.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = lock(&heard.last);
         // A door that connects, or an answer while it was asked, says the network works.
         if found || heard.answers.load(Ordering::Relaxed) > answers {
             last.doubt = None;
@@ -401,23 +388,15 @@ impl Watch {
 
     /// Why the network was taken to be gone, if it was.
     pub fn gone(&self) -> Option<String> {
-        self.heard
-            .as_ref()
-            .and_then(|heard| heard.gone.get().cloned())
+        self.heard.as_ref()?.gone.get().cloned()
     }
 }
 
 /// The `host:port` of an `https://` URL as `door` gives it.
 pub fn host_port(url: &str) -> Option<String> {
-    let authority = url
-        .strip_prefix("https://")?
-        .split('/')
-        .next()?
-        .to_ascii_lowercase();
-    match authority.contains(':') {
-        true => Some(authority),
-        false => Some(format!("{authority}:443")),
-    }
+    let authority = url.strip_prefix("https://")?.split('/').next()?;
+    let port = if authority.contains(':') { "" } else { ":443" };
+    Some(authority.to_ascii_lowercase() + port)
 }
 
 /// The site a door (`host:port`) is at, as the WLCG door list groups its doors: the list's own
@@ -427,15 +406,10 @@ fn domain(door: &str) -> String {
     type Sites = (HashMap<(String, u16), String>, BTreeSet<String>);
     static SITES: std::sync::OnceLock<Sites> = std::sync::OnceLock::new();
     let (doors, sites) = SITES.get_or_init(|| {
-        let listed = &wlcg_doors::snapshot().doors;
-        let doors = listed
-            .iter()
-            .map(|d| ((d.host.to_ascii_lowercase(), d.port), d.site.clone()))
-            .collect();
-        (
-            doors,
-            listed.iter().map(|d| d.site.to_ascii_lowercase()).collect(),
-        )
+        let listed = wlcg_doors::snapshot().doors.iter();
+        let sites = listed.clone().map(|d| d.site.to_ascii_lowercase());
+        let doors = listed.map(|d| ((d.host.to_ascii_lowercase(), d.port), d.site.clone()));
+        (doors.collect(), sites.collect())
     });
     let (host, port) = door.rsplit_once(':').map_or((door, None), |(host, port)| {
         (host, port.parse::<u16>().ok())
@@ -445,10 +419,8 @@ fn domain(door: &str) -> String {
         return site.clone();
     }
     let within = |site: &&String| {
-        host == **site
-            || host
-                .strip_suffix(site.as_str())
-                .is_some_and(|rest| rest.ends_with('.'))
+        let before = host.strip_suffix(site.as_str());
+        before.is_some_and(|before| before.is_empty() || before.ends_with('.'))
     };
     sites
         .iter()
@@ -580,27 +552,86 @@ thread_local! {
     static ACTIVE_GET: RefCell<Option<(String, String, u64)>> = const { RefCell::new(None) };
 }
 
-fn clear_last_failure() {
-    LAST_FAILURE.with(|cell| *cell.borrow_mut() = None);
-}
-
-fn take_last_failure() -> Option<ObservedFailure> {
-    LAST_FAILURE.with(|cell| cell.borrow_mut().take())
-}
-
+/// Holds `ACTIVE_GET` while a request is under way.
 struct ActiveGetGuard;
 
 impl ActiveGetGuard {
-    fn enter(asked: String, shown: &str, bytes: u64) -> Self {
+    /// A request of the `len` bytes at `offset` of the file `shown`, at least one.
+    fn enter(offset: u64, len: usize, shown: &str) -> Self {
+        let asked = format!("bytes={offset}-{}", offset + len as u64 - 1);
         let name = shown.rsplit('/').next().unwrap_or("").to_owned();
-        ACTIVE_GET.with(|cell| *cell.borrow_mut() = Some((asked, name, bytes)));
+        ACTIVE_GET.set(Some((asked, name, len as u64)));
         ActiveGetGuard
     }
 }
 
 impl Drop for ActiveGetGuard {
     fn drop(&mut self) {
-        ACTIVE_GET.with(|cell| *cell.borrow_mut() = None);
+        ACTIVE_GET.set(None);
+    }
+}
+
+/// Tell `watch` whether the storage of a request answered, when it is at one of the `doors` opened;
+/// this thread what failed, to say why; and, with `RVR_TRACE` set, standard error of each GET.
+fn observe(event: &RemoteEvent, watch: &Watch, doors: &Mutex<HashSet<String>>) {
+    let door = |url: &str| host_port(url).filter(|door| lock(doors).contains(door));
+    let tracing = || std::env::var_os("RVR_TRACE").is_some();
+    match event {
+        RemoteEvent::Response {
+            url,
+            method,
+            range_count,
+            requested_bytes,
+            status,
+            ..
+        } => {
+            watch.note(door(url).as_deref(), true);
+            if *method != "GET" || *range_count == 0 || !tracing() {
+                return;
+            }
+            let one = match range_count {
+                1 => ACTIVE_GET.with_borrow(Clone::clone),
+                _ => None,
+            };
+            let (asked, name, bytes) = one.unwrap_or_else(|| {
+                let asked = match range_count {
+                    1 => "1 range".to_owned(),
+                    n => format!("{n} ranges"),
+                };
+                let name = url.rsplit('/').next().unwrap_or("").to_owned();
+                (asked, name, *requested_bytes)
+            });
+            eprintln!("  GET {asked} ({bytes} bytes) of {name}: {status}");
+        }
+        RemoteEvent::Failure {
+            url,
+            kind,
+            retryable,
+            message,
+        } => {
+            LAST_FAILURE.set(Some(ObservedFailure {
+                kind: kind.clone(),
+                retryable: *retryable,
+                message: message.clone(),
+            }));
+            match kind {
+                // An answer, noted and traced as it came.
+                RemoteFailure::NotFound
+                | RemoteFailure::Unauthorized
+                | RemoteFailure::Forbidden { .. }
+                | RemoteFailure::RetryableStatus(_)
+                | RemoteFailure::UnexpectedStatus(_) => return,
+                RemoteFailure::PlainHttpRedirect { .. } => watch.note(None, true),
+                _ => watch.note(door(url).as_deref(), false),
+            }
+            if let Some((asked, name, bytes)) = ACTIVE_GET.with_borrow(Clone::clone) {
+                if tracing() {
+                    let why = describe_failure(kind, false, message);
+                    eprintln!("  GET {asked} ({bytes} bytes) of {name}: failed: {why}");
+                }
+            }
+        }
+        _ => {}
     }
 }
 
@@ -646,6 +677,7 @@ fn fault_of_remote(kind: &RemoteFailure) -> Fault {
 
 /// Plain-English description of a `hep-root` [`RemoteFailure`], preserving rvr's error contract.
 fn describe_failure(kind: &RemoteFailure, proxied: bool, raw: &str) -> String {
+    let body = strip_url_prefix(raw);
     match kind {
         RemoteFailure::NotFound => "it no longer exists".into(),
         RemoteFailure::Unauthorized if !proxied => {
@@ -661,36 +693,23 @@ fn describe_failure(kind: &RemoteFailure, proxied: bool, raw: &str) -> String {
         }
         RemoteFailure::RetryableStatus(code) => format!("its storage answered {code}"),
         RemoteFailure::UnexpectedStatus(code @ 300..=399) => {
-            let body = strip_url_prefix(raw);
-            if let Some(mid) = body
+            let status = body
                 .strip_prefix("storage answered HTTP ")
-                .and_then(|s| s.strip_suffix(" without a Location header"))
-            {
-                format!("its storage answered {} without saying where to go", mid.trim())
-            } else {
-                format!("its storage answered {code} without saying where to go")
-            }
+                .and_then(|rest| rest.strip_suffix(" without a Location header"));
+            let status = status.map_or(code.to_string(), |status| status.trim().to_owned());
+            format!("its storage answered {status} without saying where to go")
         }
-        RemoteFailure::UnexpectedStatus(code) => {
-            let body = strip_url_prefix(raw);
-            if body.contains("ignored Range header") {
-                format!("got status {code} (the storage ignored the range)")
-            } else {
-                format!("its storage answered {code}")
-            }
+        RemoteFailure::UnexpectedStatus(code) if body.contains("ignored Range header") => {
+            format!("got status {code} (the storage ignored the range)")
         }
+        RemoteFailure::UnexpectedStatus(code) => format!("its storage answered {code}"),
         RemoteFailure::PlainHttpRedirect { origin } => format!(
             "the door sent rvr to {origin}, a plain HTTP server, and rvr reads only over https (docs/SPEC.md §7.2.4): the storage's admins can say its https address"
         ),
-        RemoteFailure::TlsCertificateRejected => strip_url_prefix(raw).to_owned(),
-        RemoteFailure::TlsError => {
-            let body = strip_url_prefix(raw);
-            body.strip_prefix("TLS error: ").unwrap_or(body).to_owned()
-        }
+        RemoteFailure::TlsError => body.strip_prefix("TLS error: ").unwrap_or(body).to_owned(),
         RemoteFailure::Timeout => "it did not answer in time".into(),
         RemoteFailure::Dns => "its storage's name could not be looked up".into(),
         RemoteFailure::Transport => {
-            let body = strip_url_prefix(raw);
             if body.contains("disallowed URI scheme") || body.contains("exceeded ") {
                 return body.to_owned();
             }
@@ -706,7 +725,8 @@ fn describe_failure(kind: &RemoteFailure, proxied: bool, raw: &str) -> String {
                 format!("the connection to its storage broke ({detail})")
             }
         }
-        _ => strip_url_prefix(raw).to_owned(),
+        // A certificate refused, too.
+        _ => body.to_owned(),
     }
 }
 
@@ -760,101 +780,8 @@ impl Storage {
         watch: Arc<Watch>,
     ) -> Result<Self, String> {
         let doors: Arc<Mutex<HashSet<String>>> = Default::default();
-        let obs_watch = watch.clone();
-        let obs_doors = doors.clone();
-        let observer = Arc::new(move |event: &RemoteEvent| match event {
-            RemoteEvent::Response {
-                url,
-                method,
-                range_count,
-                requested_bytes,
-                status,
-                ..
-            } => {
-                let hp = host_port(url);
-                let door = hp.as_deref().filter(|h| {
-                    obs_doors
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .contains(*h)
-                });
-                obs_watch.note(door, true);
-                if *method == "GET" && *range_count >= 1 && std::env::var_os("RVR_TRACE").is_some()
-                {
-                    let (asked, name, bytes) = if *range_count == 1 {
-                        ACTIVE_GET.with(|cell| {
-                            cell.borrow().clone().unwrap_or_else(|| {
-                                (
-                                    "1 range".to_owned(),
-                                    url.rsplit('/').next().unwrap_or("").to_owned(),
-                                    *requested_bytes,
-                                )
-                            })
-                        })
-                    } else {
-                        (
-                            format!("{range_count} ranges"),
-                            url.rsplit('/').next().unwrap_or("").to_owned(),
-                            *requested_bytes,
-                        )
-                    };
-                    eprintln!("  GET {asked} ({bytes} bytes) of {name}: {status}");
-                }
-            }
-            RemoteEvent::Failure {
-                url,
-                kind,
-                retryable,
-                message,
-            } => {
-                LAST_FAILURE.with(|cell| {
-                    *cell.borrow_mut() = Some(ObservedFailure {
-                        kind: kind.clone(),
-                        retryable: *retryable,
-                        message: message.clone(),
-                    });
-                });
-                match kind {
-                    RemoteFailure::PlainHttpRedirect { .. } => obs_watch.note(None, true),
-                    RemoteFailure::NotFound
-                    | RemoteFailure::Unauthorized
-                    | RemoteFailure::Forbidden { .. }
-                    | RemoteFailure::RetryableStatus(_)
-                    | RemoteFailure::UnexpectedStatus(_) => {}
-                    _ => {
-                        let hp = host_port(url);
-                        let door = hp.as_deref().filter(|h| {
-                            obs_doors
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .contains(*h)
-                        });
-                        obs_watch.note(door, false);
-                    }
-                }
-                let transport_failure = matches!(
-                    kind,
-                    RemoteFailure::PlainHttpRedirect { .. }
-                        | RemoteFailure::TlsCertificateRejected
-                        | RemoteFailure::TlsError
-                        | RemoteFailure::Timeout
-                        | RemoteFailure::Dns
-                        | RemoteFailure::Transport
-                );
-                if transport_failure && std::env::var_os("RVR_TRACE").is_some() {
-                    ACTIVE_GET.with(|cell| {
-                        if let Some((asked, name, bytes)) = cell.borrow().as_ref() {
-                            eprintln!(
-                                "  GET {asked} ({bytes} bytes) of {name}: failed: {}",
-                                describe_failure(kind, false, message)
-                            );
-                        }
-                    });
-                }
-            }
-            _ => {}
-        });
-
+        let (watching, known) = (watch.clone(), doors.clone());
+        let observer = Arc::new(move |event: &RemoteEvent| observe(event, &watching, &known));
         let mut options = RemoteOptions::new()
             .with_max_ranges_per_request(256)
             .with_retry_delays(Vec::new())
@@ -881,11 +808,8 @@ impl Storage {
     }
 
     fn note_door(&self, https_url: &str) {
-        if let Some(hp) = host_port(https_url) {
-            self.doors
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(hp);
+        if let Some(door) = host_port(https_url) {
+            lock(&self.doors).insert(door);
         }
     }
 
@@ -903,45 +827,46 @@ impl Storage {
         let proxied = self.proxy.is_some();
         let headers = [("Depth", "1"), ("Content-Type", "application/xml")];
 
-        let reply: Result<String, Result<ObservedFailure, String>> = patiently(
-            self.waits,
-            &self.watch,
-            folder,
-            |err: &Result<ObservedFailure, String>| match err {
-                Ok(obs) => {
-                    let retryable = obs.retryable
-                        || (obs.kind == RemoteFailure::Transport
-                            && obs.message.contains("failed reading "));
-                    passing_failure(&obs.kind, retryable, &self.watch, proxied, &obs.message)
-                }
-                Err(_) => None,
-            },
-            || {
-                clear_last_failure();
-                match self
-                    .client
-                    .request_text("PROPFIND", &at, &headers, Some(body))
-                {
-                    Ok((_, status, text)) if status / 100 == 2 => Ok(text),
-                    Ok((_, status, _)) => Err(Err(format!(
-                        "{folder} could not be listed: its storage answered {status}, not with a \
-                         listing. Try again later; if it persists, the folder may have moved."
-                    ))),
-                    Err(e) => Err(match take_last_failure() {
-                        Some(obs) => Ok(obs),
-                        None => Err(format!("{folder} could not be listed: {e}")),
-                    }),
-                }
-            },
-        );
+        /// Why a folder was not listed: its request failed, or what else to say.
+        enum Unlisted {
+            Failed(ObservedFailure),
+            Said(String),
+        }
+        let passing = |unlisted: &Unlisted| match unlisted {
+            Unlisted::Failed(obs) => {
+                let retryable = obs.retryable
+                    || (obs.kind == RemoteFailure::Transport
+                        && obs.message.contains("failed reading "));
+                passing_failure(&obs.kind, retryable, &self.watch, proxied, &obs.message)
+            }
+            Unlisted::Said(_) => None,
+        };
+        let ask = || {
+            LAST_FAILURE.set(None);
+            let reply = self
+                .client
+                .request_text("PROPFIND", &at, &headers, Some(body));
+            match reply {
+                Ok((_, status, text)) if status / 100 == 2 => Ok(text),
+                Ok((_, status, _)) => Err(Unlisted::Said(format!(
+                    "{folder} could not be listed: its storage answered {status}, not with a \
+                     listing. Try again later; if it persists, the folder may have moved."
+                ))),
+                Err(e) => Err(match LAST_FAILURE.take() {
+                    Some(obs) => Unlisted::Failed(obs),
+                    None => Unlisted::Said(format!("{folder} could not be listed: {e}")),
+                }),
+            }
+        };
+        let reply = patiently(self.waits, &self.watch, folder, passing, ask);
         if reply.is_err() && self.watch.stop.load(Ordering::Acquire) {
             return Err(format!("{folder}: {STOPPED}"));
         }
-        let text = match reply {
-            Ok(text) => text,
-            Err(Err(said)) => return Err(said),
-            Err(Ok(obs)) => {
-                return Err(match &obs.kind {
+        match reply {
+            Ok(text) => Ok(entries(&text)),
+            Err(Unlisted::Said(said)) => Err(said),
+            Err(Unlisted::Failed(obs)) => {
+                Err(match &obs.kind {
                     RemoteFailure::NotFound => format!("the folder {folder} does not exist"),
                     RemoteFailure::Unauthorized if !proxied => {
                         format!("{folder} refused the listing (401): {UNPROXIED}.")
@@ -960,10 +885,9 @@ impl Storage {
                         "{folder} could not be listed: {}",
                         describe_failure(kind, proxied, &obs.message)
                     ),
-                });
+                })
             }
-        };
-        Ok(entries(&text))
+        }
     }
 
     /// A storage file's size and adler32 as its storage reports them, without reading it.
@@ -976,25 +900,21 @@ impl Storage {
     pub fn digest_at(&self, shown: &str, https: &str) -> Result<Digest, Failed> {
         self.note_door(https);
         let proxied = self.proxy.is_some();
-        let reply: Result<Digest, ObservedFailure> = patiently(
-            self.waits,
-            &self.watch,
-            shown,
-            |obs: &ObservedFailure| {
-                passing_failure(&obs.kind, obs.retryable, &self.watch, proxied, &obs.message)
-            },
-            || {
-                clear_last_failure();
-                match self.client.head(https) {
-                    Ok(info) => Ok((info.len, info.adler32)),
-                    Err(e) => Err(take_last_failure().unwrap_or_else(|| ObservedFailure {
-                        kind: RemoteFailure::Transport,
-                        retryable: false,
-                        message: e.to_string(),
-                    })),
-                }
-            },
-        );
+        let passing = |obs: &ObservedFailure| {
+            passing_failure(&obs.kind, obs.retryable, &self.watch, proxied, &obs.message)
+        };
+        let ask = || {
+            LAST_FAILURE.set(None);
+            let info = self.client.head(https).map_err(|e| {
+                LAST_FAILURE.take().unwrap_or_else(|| ObservedFailure {
+                    kind: RemoteFailure::Transport,
+                    retryable: false,
+                    message: e.to_string(),
+                })
+            })?;
+            Ok((info.len, info.adler32))
+        };
+        let reply = patiently(self.waits, &self.watch, shown, passing, ask);
         if reply.is_err() && self.watch.stop.load(Ordering::Acquire) {
             return Err(Failed::new(Fault::Stopped, format!("{shown}: {STOPPED}")));
         }
@@ -1104,15 +1024,13 @@ impl HttpsFile {
         if kind == RemoteFailure::NotFound {
             return hep_root::Error::SourceChanged(format!("{} no longer exists", self.shown));
         }
-        let transport_retryable =
-            !raw.contains("disallowed URI scheme") && !raw.contains("exceeded ");
-        if let Some(why) =
-            passing_failure(&kind, transport_retryable, &self.watch, self.proxied, &raw)
-        {
-            hep_root::Error::Remote(format!("{}: {why}", self.shown))
-        } else {
-            let why = describe_failure(&kind, self.proxied, &raw);
-            hep_root::Error::Io(std::io::Error::other(format!("{}: {why}", self.shown)))
+        let retryable = !raw.contains("disallowed URI scheme") && !raw.contains("exceeded ");
+        match passing_failure(&kind, retryable, &self.watch, self.proxied, &raw) {
+            Some(why) => hep_root::Error::Remote(format!("{}: {why}", self.shown)),
+            None => {
+                let why = describe_failure(&kind, self.proxied, &raw);
+                hep_root::Error::Io(std::io::Error::other(format!("{}: {why}", self.shown)))
+            }
         }
     }
 }
@@ -1126,8 +1044,7 @@ impl ByteSource for HttpsFile {
         if buf.is_empty() {
             return Ok(());
         }
-        let range = format!("bytes={offset}-{}", offset + buf.len() as u64 - 1);
-        let _guard = ActiveGetGuard::enter(range, &self.shown, buf.len() as u64);
+        let _guard = ActiveGetGuard::enter(offset, buf.len(), &self.shown);
         let res = self.inner.read_at(offset, buf);
         self.sync_stats();
         res.map_err(|e| self.map_error(e))
@@ -1139,11 +1056,7 @@ impl ByteSource for HttpsFile {
 
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> hep_root::Result<Vec<Vec<u8>>> {
         let _guard = match ranges {
-            &[(offset, len)] if len > 0 => Some(ActiveGetGuard::enter(
-                format!("bytes={offset}-{}", offset + len as u64 - 1),
-                &self.shown,
-                len as u64,
-            )),
+            &[(offset, len)] if len > 0 => Some(ActiveGetGuard::enter(offset, len, &self.shown)),
             _ => None,
         };
         let res = self.inner.read_ranges(ranges);

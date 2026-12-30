@@ -4,7 +4,7 @@
 use crate::fill::{unplanned, Plan};
 use crate::plan::Base;
 use rowver::choice::Events;
-use rowver::rvr::Reader;
+use rowver::rvr::{items, names, Reader};
 use rowver::study::lock::Lock;
 use rvr_recipe::{uses, Cut, Expression, Recipe};
 use serde_json::Value;
@@ -114,17 +114,11 @@ pub fn pressed_alike(
 
 /// Whether a file holds the lock's samples, by name and in order.
 fn same_samples(header: &Value, lock: &Lock) -> Result<(), String> {
-    let samples = header["data"]["samples"]
-        .as_array()
-        .ok_or("it has no samples")?;
-    let names: Vec<&str> = samples.iter().filter_map(|s| s["name"].as_str()).collect();
-    match names
-        == lock
-            .samples
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>()
-    {
+    let samples = &header["data"]["samples"];
+    if !samples.is_array() {
+        return Err("it has no samples".into());
+    }
+    match names(samples).eq(lock.samples.iter().map(|s| s.name.as_str())) {
         true => Ok(()),
         false => Err("its samples are not the lock's".into()),
     }
@@ -205,13 +199,7 @@ pub fn read(
     let judged = judged(&file, texts, recipe, lock, asked).map_err(Unbuilt::Why)?;
     // The columns it gives are of this press's kinds, which no build would change.
     let given: Vec<&str> = match &judged {
-        Judged::Columns(reused, _) => recipe
-            .columns
-            .iter()
-            .zip(reused)
-            .filter(|(_, r)| **r)
-            .map(|((n, _), _)| n.as_str())
-            .collect(),
+        Judged::Columns(reused, _) => copied(recipe, reused, true),
         Judged::Samples(..) => recipe.columns.iter().map(|(n, _)| n.as_str()).collect(),
     };
     crate::plan::same_kinds(&file, recipe, kinds, &given).map_err(Unbuilt::Why)?;
@@ -225,31 +213,29 @@ pub fn read(
     filled(file, judged).map_err(Unbuilt::Why)
 }
 
+/// The names of the recipe's columns that are copied (`reused`), or, not `alike`, that are not.
+fn copied<'a>(recipe: &'a Recipe, reused: &[bool], alike: bool) -> Vec<&'a str> {
+    let columns = recipe.columns.iter().zip(reused);
+    let columns = columns.filter(|(_, reused)| **reused == alike);
+    columns.map(|((name, _), _)| name.as_str()).collect()
+}
+
 /// `FILE was made by BUILD; this is BUILD.`, each build named for what differs, or what keeps
 /// this build from building on any file (SPEC §8.6).
 fn builds(path: &str, made: &Value, this: &Value) -> String {
-    let text = |build: &Value, key: &str| build[key].as_str().unwrap_or("?").to_owned();
-    let named = |build: &Value, more: bool| match more {
-        true => format!(
-            "{} {} (commit {}, {}, {})",
-            text(build, "program"),
-            text(build, "version"),
-            text(build, "commit"),
-            text(build, "compiler"),
-            text(build, "target")
-        ),
-        false => format!(
-            "{} {} (commit {})",
-            text(build, "program"),
-            text(build, "version"),
-            text(build, "commit")
-        ),
+    let named = |build: &Value, more: bool| {
+        let text = |key: &str| build[key].as_str().unwrap_or("?");
+        let (program, version, commit) = (text("program"), text("version"), text("commit"));
+        let more = match more {
+            true => format!(", {}, {}", text("compiler"), text("target")),
+            false => String::new(),
+        };
+        format!("{program} {version} (commit {commit}{more})")
     };
-    let commit = text(this, "commit");
     let alike = ["program", "version", "commit"]
         .iter()
         .all(|key| made[key] == this[key]);
-    match commit.as_str() {
+    match this["commit"].as_str().unwrap_or("?") {
         "unknown" => format!("{path} was made by {}; this rvr's commit is unknown (it was not built from a git checkout), and such a build builds on no file.", named(made, false)),
         dirty if dirty.ends_with("-dirty") => format!("{path} was made by {}; this rvr has uncommitted changes (its commit is {dirty}), and such a build builds on no file.", named(made, false)),
         _ => format!("{path} was made by {}; this is {}.", named(made, alike), named(this, alike)),
@@ -323,19 +309,13 @@ fn filled(file: Reader, judged: Judged) -> Result<Base, String> {
         Judged::Columns(reused, in_place) => {
             let rows = crate::fill::rows(file, &[], &HashSet::new())
                 .map_err(|e| format!("it could not be read ({e})"))?;
-            let kept = rows
-                .files
-                .iter()
-                .map(|(key, plan)| {
-                    (
-                        key.clone(),
-                        rows.entries[plan.rows.clone()]
-                            .iter()
-                            .map(|&e| e as u64)
-                            .collect(),
-                    )
-                })
-                .collect();
+            let entries = |rows_of: &Plan| {
+                let entries = rows.entries[rows_of.rows.clone()].iter();
+                entries.map(|entry| *entry as u64).collect()
+            };
+            let files = rows.files.iter();
+            let kept = files.map(|(key, plan)| (key.clone(), entries(plan)));
+            let kept = kept.collect();
             Ok(Base::Columns(Earlier {
                 file: rows.file,
                 reused,
@@ -356,32 +336,15 @@ fn filled(file: Reader, judged: Judged) -> Result<Base, String> {
 /// it has kept as it is (`reused`) and in its order, every derived column with its expression, and
 /// one more at least.
 fn only_added(header: &Value, recipe: &Recipe, reused: &[bool]) -> bool {
-    let names = |list: &Value| -> Vec<String> {
-        list.as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c["name"].as_str().map(str::to_owned))
-            .collect()
-    };
-    let kept: Vec<String> = recipe
-        .columns
-        .iter()
-        .zip(reused)
-        .filter(|(_, same)| **same)
-        .map(|((name, _), _)| name.clone())
-        .collect();
-    let derived = header["derived"]["columns"]
-        .as_array()
-        .into_iter()
-        .flatten();
-    let derived_kept = derived.into_iter().all(|record| {
+    let kept = copied(recipe, reused, true);
+    let derived = items(&header["derived"]["columns"]);
+    let derived_kept = derived.iter().all(|record| {
         recipe.derived.iter().any(|(name, expression)| {
             record["name"] == name.as_str() && record["expression"] == expression.as_str()
         })
     });
-    let more = kept.len() < recipe.columns.len()
-        || header["derived"]["columns"].as_array().map_or(0, Vec::len) < recipe.derived.len();
-    names(&header["data"]["cols"]) == kept && derived_kept && more
+    let more = kept.len() < recipe.columns.len() || derived.len() < recipe.derived.len();
+    names(&header["data"]["cols"]).eq(kept) && derived_kept && more
 }
 
 /// When the lock's samples changed since the file was pressed, its rows of the samples the lock
@@ -394,44 +357,24 @@ fn samples(
     lock: &Lock,
     asked: &[Events],
 ) -> Result<Judged, String> {
-    let changed: Vec<&str> = recipe
-        .columns
-        .iter()
-        .zip(reused)
-        .filter(|(_, same)| !**same)
-        .map(|((n, _), _)| n.as_str())
-        .collect();
+    let changed = copied(recipe, reused, false);
     if !changed.is_empty() {
         return Err(format!("samples.lock has changed since, and so have the columns ({} new or changed): a press builds on a file for a change of either, not of both", changed.join(", ")));
     }
     let made = &file.header()["made"];
     let old = Lock::read(made["lock"]["text"].as_str().unwrap_or_default())
         .map_err(|p| format!("its samples.lock does not check out ({p})"))?;
-    let names = |samples: &Value| -> Vec<String> {
-        samples
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| s["name"].as_str().map(str::to_owned))
-            .collect()
-    };
-    if names(&file.header()["data"]["samples"])
-        != old
-            .samples
-            .iter()
-            .map(|s| s.name.clone())
-            .collect::<Vec<_>>()
-    {
+    let own = old.samples.iter().map(|s| s.name.as_str());
+    if !names(&file.header()["data"]["samples"]).eq(own) {
         return Err("its samples are not its own lock's".into());
     }
     let (mut added, mut plans) = (Vec::new(), Vec::new());
     for (sample, want) in lock.samples.iter().zip(asked) {
         let Some(was) = old.samples.iter().find(|s| s.name == sample.name) else {
             for f in &sample.files {
-                let read = vec![(0, f.stop.unwrap_or(f.entries))];
                 let plan = Plan {
                     rows: 0..0,
-                    read,
+                    read: vec![(0, f.stop.unwrap_or(f.entries))],
                     kept: Vec::new(),
                     record: Value::Null,
                     unread: true,
@@ -441,10 +384,9 @@ fn samples(
             added.push(sample.name.clone());
             continue;
         };
-        let files =
-            |s: &rowver::study::lock::Sample| s.files.iter().map(unplanned).collect::<Vec<_>>();
-        if was.tree != sample.tree || was.metadata != sample.metadata || files(was) != files(sample)
-        {
+        let same_files = was.files.iter().map(unplanned);
+        let same_files = same_files.eq(sample.files.iter().map(unplanned));
+        if was.tree != sample.tree || was.metadata != sample.metadata || !same_files {
             return Err(format!(
                 "{} is another sample in samples.lock now (its files, tree or metadata)",
                 sample.name

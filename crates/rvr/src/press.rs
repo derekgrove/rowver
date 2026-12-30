@@ -3,10 +3,10 @@
 //! `crate::core`; reading a file is `crate::take`.
 
 use crate::options::Options;
-use crate::plan::{Asked, Base, Choose, On, Place};
+use crate::plan::{Asked, At, Base, Choose, On, Place, Plan};
 use crate::samples::{some, Choice};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// How `rvr press` is used.
 pub const USAGE: &str = "usage:
@@ -103,19 +103,15 @@ fn run(pressing: Pressing) -> Result<u8, String> {
         _ => None,
     };
     crate::hold();
-    // Refused before its staging folder is made beside the file.
-    let unwritable = || {
-        locked.as_ref().map_or_else(
-            || rowver::change::probe(&target).0,
-            rowver::change::Locked::unwritable,
-        )
-    };
-    if let Some(why) = pressing
-        .restart
-        .then(|| crate::plan::read_only(&target, unwritable()))
-        .flatten()
-    {
-        return Err(why);
+    if pressing.restart {
+        // Refused before its staging folder is made beside the file.
+        let unwritable = match &locked {
+            Some(locked) => locked.unwritable(),
+            None => rowver::change::probe(&target).0,
+        };
+        if let Some(why) = crate::plan::read_only(&target, unwritable) {
+            return Err(why);
+        }
     }
     crate::journal::tidy(&target, None);
     if pressing.restart {
@@ -128,15 +124,14 @@ fn run(pressing: Pressing) -> Result<u8, String> {
         }
         stopped.keep.set(false);
     }
-    let at = locked
-        .as_ref()
-        .map_or_else(|| crate::plan::At::open(&target), crate::plan::At::held);
-    // The entries the file there read, when it opens: a press that reads fewer asks first.
+    let at = match &locked {
+        Some(locked) => At::held(locked),
+        None => At::open(&target),
+    };
+    // The entries the file there read, when it opens.
     let held = match &at {
-        crate::plan::At::Opened(file, Ok(())) => {
-            Some(crate::entries_read(&file.header()["made"]).0)
-        }
-        _ => None,
+        At::Opened(file, Ok(())) => crate::entries_read(&file.header()["made"]).0,
+        _ => 0,
     };
     let place = Place {
         base: dir,
@@ -156,44 +151,8 @@ fn run(pressing: Pressing) -> Result<u8, String> {
     if let Some(why) = &plan.refused {
         return Err(why.clone());
     }
-    match (&plan.why, plan.other_build) {
-        // Only another build made it: pressing every column again is asked first (SPEC §8.6).
-        (Some(both), true) => {
-            println!("{both}\nA file is built on only by the build that made it, so pressing with this build presses every column again.");
-            if !crate::at_terminal() {
-                eprintln!("rvr press: nothing was pressed: no one is at a terminal to answer whether to press every column. Give --full to press every column without asking.");
-                return Ok(2);
-            }
-            if !crate::yes("Press every column? [y/N] ")? {
-                return Err(format!(
-                    "{} is as it was: nothing was pressed.",
-                    target.display()
-                ));
-            }
-        }
-        (Some(why), false) => {
-            println!(
-                "Pressing every column: {} cannot be built on, as {why}.",
-                target.display()
-            );
-            // A file of fewer events in place of a fuller one is asked first (SPEC §8.5).
-            let read: u64 = plan.lock.samples.iter().map(|s| s.events_read).sum();
-            if let Some(held) = held.filter(|held| *held > read) {
-                let (held, read) = (rowver::rvr::grouped(held), rowver::rvr::grouped(read));
-                println!("It read {held} entries, and this press reads {read}: the file it writes takes its place.");
-                if !crate::at_terminal() {
-                    eprintln!("rvr press: nothing was pressed: no one is at a terminal to answer whether to replace a file of more events. Give --full to replace it without asking, or --out FILE to press into another file.");
-                    return Ok(2);
-                }
-                if !crate::yes("Replace it? [y/N] ")? {
-                    return Err(format!(
-                        "{} is as it was: nothing was pressed.",
-                        target.display()
-                    ));
-                }
-            }
-        }
-        (None, _) => {}
+    if !agreed(&plan, held)? {
+        return Ok(2);
     }
     let holes = match plan.from {
         Base::Current(0) => {
@@ -219,8 +178,54 @@ fn run(pressing: Pressing) -> Result<u8, String> {
     Ok(if holes == 0 { 0 } else { 3 })
 }
 
+/// Whether a press that builds on no part of the file at its target may go on: one that only
+/// another build's file stops, or that puts a file of fewer events in place of a fuller one
+/// (`held`, the entries it read), is asked first. `false`, once said, when no one is there to answer.
+fn agreed(plan: &Plan, held: u64) -> Result<bool, String> {
+    let Some(why) = &plan.why else {
+        return Ok(true);
+    };
+    let (what, or, question) = if plan.other_build {
+        // Only another build made it: pressing every column again is asked first (SPEC §8.6).
+        println!("{why}\nA file is built on only by the build that made it, so pressing with this build presses every column again.");
+        (
+            "press every column",
+            "Give --full to press every column without asking.",
+            "Press every column? [y/N] ",
+        )
+    } else {
+        println!(
+            "Pressing every column: {} cannot be built on, as {why}.",
+            plan.target.display()
+        );
+        // A file of fewer events in place of a fuller one is asked first (SPEC §8.5).
+        let read: u64 = plan.lock.samples.iter().map(|s| s.events_read).sum();
+        if held <= read {
+            return Ok(true);
+        }
+        let (held, read) = (rowver::rvr::grouped(held), rowver::rvr::grouped(read));
+        println!("It read {held} entries, and this press reads {read}: the file it writes takes its place.");
+        (
+            "replace a file of more events",
+            "Give --full to replace it without asking, or --out FILE to press into another file.",
+            "Replace it? [y/N] ",
+        )
+    };
+    if !crate::at_terminal() {
+        eprintln!("rvr press: nothing was pressed: no one is at a terminal to answer whether to {what}. {or}");
+        return Ok(false);
+    }
+    match crate::yes(question)? {
+        true => Ok(true),
+        false => Err(format!(
+            "{} is as it was: nothing was pressed.",
+            plan.target.display()
+        )),
+    }
+}
+
 /// The press's target locked: one it may not open stops the press, for what it holds is carried over.
-fn target_locked(target: &std::path::Path) -> Result<rowver::change::Locked, String> {
+fn target_locked(target: &Path) -> Result<rowver::change::Locked, String> {
     let locked = rowver::change::Locked::take(target).map_err(|e| match &e {
         rowver::Error::Io(io) | rowver::Error::File(_, io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
             let shown = target.display();

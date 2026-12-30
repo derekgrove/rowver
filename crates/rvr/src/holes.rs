@@ -1,6 +1,7 @@
 //! What a press does with what it cannot read (SPEC §7.3, §7.4): a hole of one kind, or the end of
 //! the press, for a data error or a failure that is not the file's own.
 
+use rowver::parallel::lock;
 use std::sync::Mutex;
 
 /// Why an input, or a run of its entries, was not read.
@@ -80,17 +81,17 @@ pub struct Seen(Mutex<Option<Fault>>);
 impl Seen {
     /// Note a failed request.
     pub fn note(&self, fault: Fault) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(fault);
+        *lock(&self.0) = Some(fault);
     }
 
     /// A request succeeded: what failed before it says nothing of what fails next.
     pub fn clear(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.0) = None;
     }
 
     /// The last failed request's fault, if one failed since the last that succeeded.
     pub fn last(&self) -> Option<Fault> {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *lock(&self.0)
     }
 }
 

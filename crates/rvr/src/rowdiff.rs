@@ -7,9 +7,10 @@
 //! one worked out alone, a chunk of its inputs at a time).
 
 use crate::samples::some;
-use rowver::rvr::{derived, grouped as count, Held, Reader};
+use rowver::rvr::{derived, grouped as count, items, Held, Reader};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 /// A column read, with the width of its values.
 struct Col {
@@ -25,11 +26,10 @@ impl Col {
 
     /// The bytes of row `r`: its value, or its list's values.
     fn value(&self, r: usize) -> &[u8] {
-        let (from, to) = self
-            .held
-            .offsets
-            .as_ref()
-            .map_or((r, r + 1), |o| (o[r], o[r + 1]));
+        let (from, to) = match &self.held.offsets {
+            Some(offsets) => (offsets[r], offsets[r + 1]),
+            None => (r, r + 1),
+        };
         &self.held.bytes[from * self.w..to * self.w]
     }
 
@@ -42,15 +42,11 @@ impl Col {
 
     /// Row `r`'s values as the hex of their bits, for two whose words are alike (as `b1` bytes past 1).
     fn bits(&self, r: usize) -> String {
-        let hex: Vec<String> = self
-            .value(r)
-            .chunks(self.w)
-            .map(|b| {
-                b.iter()
-                    .rev()
-                    .fold("0x".to_owned(), |t, x| t + &format!("{x:02x}"))
-            })
-            .collect();
+        let hex = |value: &[u8]| {
+            let bytes: Vec<u8> = value.iter().rev().copied().collect();
+            format!("0x{}", rowver::rvr::hex(&bytes))
+        };
+        let hex: Vec<String> = self.value(r).chunks(self.w).map(hex).collect();
         match self.held.offsets {
             Some(_) => format!("[{}]", hex.join(", ")),
             None => hex.concat(),
@@ -88,8 +84,8 @@ impl Keys {
             Keys::Entry { entry, .. } => {
                 let path = files
                     .iter()
-                    .find(|(from, to, _, _)| (*from..*to).contains(&r))
-                    .map_or("?", |(_, _, path, _)| path);
+                    .find(|file| file.rows.contains(&r))
+                    .map_or("?", |file| &file.path);
                 format!("entry {} of {path}", entry[r])
             }
             Keys::Columns(columns) => names
@@ -102,112 +98,179 @@ impl Keys {
     }
 }
 
-/// One file read: its rows (from, to), path, and identity: its sample, ROOT UUID, and which of its
-/// sample's files with that UUID it is (copies of one file share a UUID).
-type Read = (usize, usize, String, (String, String, usize));
+/// What a file read is known by in both: its sample, its ROOT UUID, and which of its sample's files
+/// with that UUID it is (copies of one file share a UUID).
+type Identity = (String, String, usize);
 
-/// One file, opened, with each sample's rows and each file read.
-struct Side {
+/// One file read.
+struct Read {
+    rows: Range<usize>,
+    path: String,
+    identity: Identity,
+}
+
+/// One of the two files, opened, with each sample's rows and each file read.
+struct Side<'a> {
+    path: &'a str,
     reader: Reader,
-    samples: Vec<(String, usize, usize)>,
+    samples: Vec<(String, Range<usize>)>,
     files: Vec<Read>,
 }
 
-fn side(path: &str) -> Result<Side, String> {
-    let reader = Reader::open(path).map_err(|e| rowver::plain(path, &e))?;
-    if reader.empty() {
-        return Err(format!("{path} is empty: its arrays are gone, so its events cannot be compared; rvr refill {path} presses them again"));
+impl<'a> Side<'a> {
+    fn open(path: &'a str) -> Result<Self, String> {
+        let reader = Reader::open(path).map_err(|e| rowver::plain(path, &e))?;
+        if reader.empty() {
+            return Err(format!("{path} is empty: its arrays are gone, so its events cannot be compared; rvr refill {path} presses them again"));
+        }
+        let header = reader.header();
+        let text = |value: &serde_json::Value| value.as_str().unwrap_or("").to_owned();
+        let (mut samples, mut at) = (Vec::new(), 0);
+        for sample in items(&header["data"]["samples"]) {
+            let rows = at..at + sample["rows"].as_u64().unwrap_or(0) as usize;
+            at = rows.end;
+            samples.push((text(&sample["name"]), rows));
+        }
+        let (mut files, mut at) = (Vec::new(), 0);
+        let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for file in items(&header["data"]["files"]) {
+            let rows = at..at + file["rows"].as_u64().unwrap_or(0) as usize;
+            at = rows.end;
+            let (sample, path) = (text(&file["sample"]), text(&file["path"]));
+            let uuid = text(&header["made"]["files"][&sample]["files"][&path]["uuid"]);
+            let copies = seen.entry((sample.clone(), uuid.clone())).or_default();
+            files.push(Read {
+                rows,
+                path,
+                identity: (sample, uuid, *copies),
+            });
+            *copies += 1;
+        }
+        if at > u32::MAX as usize {
+            return Err(format!("{path} holds {} rows, more than the 4,294,967,295 (2^32 − 1) rvr diff --rows compares: rvr diff without --rows compares their headers", count(at as u64)));
+        }
+        Ok(Side {
+            path,
+            reader,
+            samples,
+            files,
+        })
     }
-    let data = &reader.header()["data"];
-    let (mut samples, mut at) = (Vec::new(), 0);
-    for s in data["samples"].as_array().into_iter().flatten() {
-        let rows = s["rows"].as_u64().unwrap_or(0) as usize;
-        samples.push((s["name"].as_str().unwrap_or("").to_owned(), at, at + rows));
-        at += rows;
+
+    /// The rows of the sample of this name.
+    fn sample(&self, name: &str) -> Option<&Range<usize>> {
+        let mut samples = self.samples.iter();
+        samples.find(|(n, _)| n == name).map(|(_, rows)| rows)
     }
-    let (mut files, mut at) = (Vec::new(), 0);
-    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for f in data["files"].as_array().into_iter().flatten() {
-        let rows = f["rows"].as_u64().unwrap_or(0) as usize;
-        let (sample, file) = (
-            f["sample"].as_str().unwrap_or(""),
-            f["path"].as_str().unwrap_or(""),
-        );
-        let uuid = reader.header()["made"]["files"][sample]["files"][file]["uuid"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        let copy = seen.entry((sample.to_owned(), uuid.clone())).or_default();
-        files.push((
-            at,
-            at + rows,
-            file.to_owned(),
-            (sample.to_owned(), uuid, *copy),
-        ));
-        *copy += 1;
-        at += rows;
+
+    /// The names of its columns: the stored ones, then the derived ones.
+    fn columns(&self) -> Vec<String> {
+        let header = self.reader.header();
+        let stored = items(&header["data"]["cols"]).iter();
+        let stored = stored.filter_map(|c| c["name"].as_str().map(str::to_owned));
+        let derived = derived::listed(header).into_iter().map(|(name, _)| name);
+        stored.chain(derived).collect()
     }
-    if at > u32::MAX as usize {
-        return Err(format!("{path} holds {} rows, more than the 4,294,967,295 (2^32 − 1) rvr diff --rows compares: rvr diff without --rows compares their headers", count(at as u64)));
+
+    /// The column `name`, one it holds.
+    fn column(&self, name: &str) -> Result<Col, String> {
+        let held = self.reader.column(name);
+        let held = held.map_err(|e| rowver::plain(self.path, &e))?;
+        Col::new(held.expect("a listed column reads"), self.path)
     }
-    Ok(Side {
-        reader,
-        samples,
-        files,
-    })
+
+    /// The keys of its events: by default its rows' files (ranked in `ranks`) and entries; else
+    /// the columns named, each a stored flat column.
+    fn keys(&self, names: &[String], ranks: &BTreeMap<&Identity, u32>) -> Result<Keys, String> {
+        let path = self.path;
+        if names.is_empty() {
+            let entry = self.reader.entry().map_err(|e| rowver::plain(path, &e))?;
+            let mut file = vec![0; entry.len()];
+            for read in &self.files {
+                file[read.rows.clone()].fill(ranks[&read.identity]);
+            }
+            return Ok(Keys::Entry { file, entry });
+        }
+        let header = self.reader.header();
+        let mut columns = Vec::new();
+        for name in names {
+            let mut stored = items(&header["data"]["cols"]).iter();
+            match stored.find(|c| c["name"] == name.as_str()) {
+                None if derived::listed(header).iter().any(|(n, _)| n == name) => return Err(format!("--key {name}: {name} is a derived column of {path}, worked out when read, and a key is stored columns: name the stored columns it is worked out from, or others")),
+                None => return Err(format!("{path} stores no column {name}, so --key cannot match events by it: name stored columns both files hold")),
+                Some(c) if c["kind"] == "jagged" => return Err(format!("--key {name}: {name} is a list column in {path}, and a key is flat columns, one value per event")),
+                Some(_) => columns.push(self.column(name)?),
+            }
+        }
+        Ok(Keys::Columns(columns))
+    }
 }
 
-/// The keys of a file: by default its rows' files (their sample, UUID and copy, ranked in `uuids`)
-/// and entries; else the columns named, each a stored flat column.
-fn keys(
-    side: &Side,
-    path: &str,
-    names: &[String],
-    uuids: &BTreeMap<(String, String, usize), u32>,
-) -> Result<Keys, String> {
-    let read = |e: rowver::Error| rowver::plain(path, &e);
-    if names.is_empty() {
-        let entry = side.reader.entry().map_err(read)?;
-        let mut file = vec![0; entry.len()];
-        for (from, to, _, uuid) in &side.files {
-            file[*from..*to].fill(uuids[uuid]);
-        }
-        return Ok(Keys::Entry { file, entry });
-    }
-    let header = side.reader.header();
-    let mut columns = Vec::new();
-    for name in names {
-        match header["data"]["cols"].as_array().into_iter().flatten().find(|c| c["name"] == name.as_str()) {
-            None if derived::listed(header).iter().any(|(n, _)| n == name) => return Err(format!("--key {name}: {name} is a derived column of {path}, worked out when read, and a key is stored columns: name the stored columns it is worked out from, or others")),
-            None => return Err(format!("{path} stores no column {name}, so --key cannot match events by it: name stored columns both files hold")),
-            Some(c) if c["kind"] == "jagged" => return Err(format!("--key {name}: {name} is a list column in {path}, and a key is flat columns, one value per event")),
-            Some(_) => columns.push(Col::new(side.reader.column(name).map_err(read)?.expect("a stored column reads"), path)?),
-        }
-    }
-    Ok(Keys::Columns(columns))
-}
-
-/// The rows of one sample, ordered by key, or the two rows that share a key.
-fn ordered(keys: &Keys, from: usize, to: usize) -> Result<Vec<u32>, (usize, usize)> {
-    let mut rows: Vec<u32> = (from as u32..to as u32).collect();
+/// The rows of one sample, ordered by key, or a row that shares its key with another.
+fn ordered(keys: &Keys, rows: &Range<usize>) -> Result<Vec<u32>, usize> {
+    let mut rows: Vec<u32> = (rows.start as u32..rows.end as u32).collect();
     rows.sort_by(|&r, &s| keys.cmp(r as usize, keys, s as usize));
-    match rows
-        .windows(2)
-        .find(|w| keys.cmp(w[0] as usize, keys, w[1] as usize).is_eq())
-    {
-        Some(w) => Err((w[0] as usize, w[1] as usize)),
+    let mut pairs = rows.windows(2);
+    match pairs.find(|w| keys.cmp(w[0] as usize, keys, w[1] as usize).is_eq()) {
+        Some(pair) => Err(pair[0] as usize),
         None => Ok(rows),
     }
 }
 
-/// A sample both files hold: the events both hold (row in A, row in B, in A's row order), and how
-/// many only one holds.
+/// A sample both files hold.
 struct Joined {
     name: String,
+    /// The events both hold: the row in A and the row in B, in A's row order.
     pairs: Vec<(u32, u32)>,
+    /// How many events only A holds, and only B.
     only: [usize; 2],
-    first: Option<(usize, String, String, String)>,
-    differ: usize,
+    /// Whether each of `pairs` differs in some column.
+    differs: Vec<bool>,
+    first: Option<Difference>,
+}
+
+/// The first value found that differs in a sample.
+struct Difference {
+    /// Which of the sample's pairs it is in.
+    pair: usize,
+    column: String,
+    /// Its value in A and in B, in words.
+    values: (String, String),
+}
+
+/// Join the rows `a` and `b` that A and B hold of the sample `name`, by key.
+fn join(name: &str, keys: &[Keys; 2], a: &[u32], b: &[u32]) -> Joined {
+    let (mut pairs, mut only, (mut i, mut j)) = (Vec::new(), [0, 0], (0, 0));
+    while i < a.len() || j < b.len() {
+        let order = match (a.get(i), b.get(j)) {
+            (Some(&r), Some(&s)) => keys[0].cmp(r as usize, &keys[1], s as usize),
+            (Some(_), None) => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        match order {
+            Ordering::Less => {
+                only[0] += 1;
+                i += 1;
+            }
+            Ordering::Greater => {
+                only[1] += 1;
+                j += 1;
+            }
+            Ordering::Equal => {
+                pairs.push((a[i], b[j]));
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    pairs.sort_unstable();
+    Joined {
+        name: name.to_owned(),
+        differs: vec![false; pairs.len()],
+        pairs,
+        only,
+        first: None,
+    }
 }
 
 /// Compare two files' events; the exit status (SPEC §9.4.1).
@@ -221,122 +284,60 @@ pub fn main(a: &str, b: &str, key: Option<&str>, sample: Option<&str>) -> u8 {
     }
 }
 
+/// Whether the two files hold the same events with the same values, said event by event: those of
+/// the sample `only`, when it is given.
 fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bool, String> {
-    let sides = [side(a)?, side(b)?];
-    let names: Vec<String> = key
-        .map(|k| k.split(',').map(str::trim).map(str::to_owned).collect())
-        .unwrap_or_default();
+    let sides = [Side::open(a)?, Side::open(b)?];
+    let names: Vec<String> = match key {
+        Some(key) => key.split(',').map(|name| name.trim().to_owned()).collect(),
+        None => Vec::new(),
+    };
     if names.iter().any(String::is_empty) {
         return Err(format!("--key {:?} names an empty column (two commas together, or one at an end): name the key columns with a comma between each two, as --key run,luminosityBlock,event", key.unwrap_or_default()));
     }
-    let uuids: BTreeMap<(String, String, usize), u32> = sides
-        .iter()
-        .flat_map(|s| s.files.iter().map(|f| f.3.clone()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .zip(0..)
-        .collect();
-    let keyed = [
-        keys(&sides[0], a, &names, &uuids)?,
-        keys(&sides[1], b, &names, &uuids)?,
-    ];
-    if let (Keys::Columns(x), Keys::Columns(y)) = (&keyed[0], &keyed[1]) {
-        for ((name, x), y) in names.iter().zip(x).zip(y) {
-            if x.held.kind != y.held.kind {
-                return Err(format!("--key {name}: {name} is {} in {a} and {} in {b}, and a key is a column both hold with one kind", x.held.kind, y.held.kind));
-            }
+    let keys = keyed(&sides, &names)?;
+    if let Some(name) = only {
+        if sides.iter().all(|side| side.sample(name).is_none()) {
+            let samples = sides.iter().flat_map(|side| &side.samples);
+            let held: BTreeSet<&str> = samples.map(|(name, _)| name.as_str()).collect();
+            return Err(format!(
+                "neither {a} nor {b} holds a sample {name}: the samples they hold are {}",
+                Vec::from_iter(held).join(", ")
+            ));
         }
     }
-    if let Some(name) = only.filter(|n| {
-        !sides
-            .iter()
-            .any(|s| s.samples.iter().any(|(m, _, _)| m == n))
-    }) {
-        let held: BTreeSet<&str> = sides
-            .iter()
-            .flat_map(|s| s.samples.iter().map(|(m, _, _)| m.as_str()))
-            .collect();
-        return Err(format!(
-            "neither {a} nor {b} holds a sample {name}: the samples they hold are {}",
-            held.into_iter().collect::<Vec<_>>().join(", ")
-        ));
-    }
-    let wanted = |name: &str| only.is_none_or(|o| o == name);
+    // What is said of the two after the events of each sample.
     let mut said = Vec::new();
-    let mut joined = Vec::new();
-    for (path, one, other) in [(a, 0, 1), (b, 1, 0)] {
-        for (name, from, to) in sides[one].samples.iter().filter(|(n, _, _)| wanted(n)) {
-            if !sides[other].samples.iter().any(|(m, _, _)| m == name) {
+    let wanted = |(name, _): &&(String, Range<usize>)| only.is_none_or(|only| only == name);
+    let [first, second] = &sides;
+    for (side, other) in [(first, second), (second, first)] {
+        for (name, rows) in side.samples.iter().filter(wanted) {
+            if other.sample(name).is_none() {
                 said.push(format!(
-                    "sample {name}: only {path} holds it ({})",
-                    some(to - from, "event", "events")
+                    "sample {name}: only {} holds it ({})",
+                    side.path,
+                    some(rows.len(), "event", "events")
                 ));
             }
         }
     }
-    let describe = |side: usize, r: usize| keyed[side].said(r, &names, &sides[side].files);
-    for (name, from, to) in sides[0].samples.iter().filter(|(n, _, _)| wanted(n)) {
-        let Some((_, f2, t2)) = sides[1].samples.iter().find(|(m, _, _)| m == name) else {
+    let describe = |side: usize, r: usize| keys[side].said(r, &names, &sides[side].files);
+    let mut joined = Vec::new();
+    for (name, rows) in first.samples.iter().filter(wanted) {
+        let Some(theirs) = second.sample(name) else {
             continue;
         };
-        let twice = |path: &str, side: usize, r: usize| {
-            format!("sample {name} of {path} holds two events of one key ({}): name key columns that tell its events apart", describe(side, r))
+        let ordered = |side: usize, rows: &Range<usize>| {
+            ordered(&keys[side], rows).map_err(|r| format!("sample {name} of {} holds two events of one key ({}): name key columns that tell its events apart", sides[side].path, describe(side, r)))
         };
-        let rows_a = ordered(&keyed[0], *from, *to).map_err(|(r, _)| twice(a, 0, r))?;
-        let rows_b = ordered(&keyed[1], *f2, *t2).map_err(|(r, _)| twice(b, 1, r))?;
-        let (mut pairs, mut only, (mut i, mut j)) = (Vec::new(), [0, 0], (0, 0));
-        while i < rows_a.len() || j < rows_b.len() {
-            let order = match (rows_a.get(i), rows_b.get(j)) {
-                (Some(&r), Some(&s)) => keyed[0].cmp(r as usize, &keyed[1], s as usize),
-                (Some(_), None) => Ordering::Less,
-                _ => Ordering::Greater,
-            };
-            match order {
-                Ordering::Less => (only[0], i) = (only[0] + 1, i + 1),
-                Ordering::Greater => (only[1], j) = (only[1] + 1, j + 1),
-                Ordering::Equal => {
-                    pairs.push((rows_a[i], rows_b[j]));
-                    (i, j) = (i + 1, j + 1);
-                }
-            }
-        }
-        pairs.sort_unstable();
-        joined.push(Joined {
-            name: name.clone(),
-            pairs,
-            only,
-            first: None,
-            differ: 0,
-        });
+        let (rows, theirs) = (ordered(0, rows)?, ordered(1, theirs)?);
+        joined.push(join(name, &keys, &rows, &theirs));
     }
     // Every column both hold, one at a time: a derived one worked out alone, a chunk of its inputs at a time.
-    let listed = |side: &Side| -> (Vec<String>, Vec<String>) {
-        let h = side.reader.header();
-        let stored = h["data"]["cols"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c["name"].as_str().map(str::to_owned))
-            .collect();
-        (
-            stored,
-            derived::listed(h)
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect(),
-        )
-    };
-    let ((stored_a, derived_a), (stored_b, derived_b)) = (listed(&sides[0]), listed(&sides[1]));
-    let (in_a, in_b): (Vec<&String>, Vec<&String>) = (
-        stored_a.iter().chain(&derived_a).collect(),
-        stored_b.iter().chain(&derived_b).collect(),
-    );
+    let (in_a, in_b) = (first.columns(), second.columns());
     for (path, mine, theirs) in [(a, &in_a, &in_b), (b, &in_b, &in_a)] {
-        let alone: Vec<&str> = mine
-            .iter()
-            .filter(|c| !theirs.contains(c))
-            .map(|c| c.as_str())
-            .collect();
+        let alone = mine.iter().filter(|name| !theirs.contains(name));
+        let alone: Vec<&str> = alone.map(String::as_str).collect();
         if !alone.is_empty() {
             said.push(format!(
                 "columns only {path} holds, not compared: {}",
@@ -344,51 +345,37 @@ fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bo
             ));
         }
     }
-    let mut differs: Vec<Vec<bool>> = joined.iter().map(|j| vec![false; j.pairs.len()]).collect();
-    for name in in_a.iter().filter(|c| in_b.contains(c)) {
-        let read = |side: usize, path: &str| {
-            sides[side]
-                .reader
-                .column(name)
-                .map_err(|e| rowver::plain(path, &e))
-                .and_then(|c| Col::new(c.expect("a listed column reads"), path))
-        };
-        compared(
-            name,
-            &read(0, a)?,
-            &read(1, b)?,
-            &mut joined,
-            &mut differs,
-            &mut said,
-        );
+    for name in in_a.iter().filter(|name| in_b.contains(name)) {
+        let (x, y) = (first.column(name)?, second.column(name)?);
+        said.extend(compared(name, &x, &y, &mut joined));
     }
-    let by = if names.is_empty() {
-        "their file (its ROOT UUID, and which of the sample's files with it) and entry".to_owned()
-    } else {
-        names.join(", ")
+    let by = match names.is_empty() {
+        true => {
+            "their file (its ROOT UUID, and which of the sample's files with it) and entry".into()
+        }
+        false => names.join(", "),
     };
     println!("Comparing the events of {a} (A) and {b} (B) by {by}:");
     let mut same = said.is_empty();
-    for (join, flags) in joined.iter_mut().zip(&differs) {
-        join.differ = flags.iter().filter(|f| **f).count();
-        let n = |n: usize| count(n as u64);
+    for sample in &joined {
+        let differ = sample.differs.iter().filter(|differs| **differs).count();
         println!(
             "sample {}: {} in both, {} only in A, {} only in B",
-            join.name,
-            some(join.pairs.len(), "event", "events"),
-            n(join.only[0]),
-            n(join.only[1])
+            sample.name,
+            some(sample.pairs.len(), "event", "events"),
+            count(sample.only[0] as u64),
+            count(sample.only[1] as u64)
         );
-        if let Some((k, column, x, y)) = &join.first {
-            let event = describe(0, join.pairs[*k].0 as usize);
-            let differ = if join.differ == 1 {
-                "1 event differs".to_owned()
-            } else {
-                format!("{} events differ", count(join.differ as u64))
+        if let Some(first) = &sample.first {
+            let event = describe(0, sample.pairs[first.pair].0 as usize);
+            let (column, (x, y)) = (&first.column, &first.values);
+            let differ = match differ {
+                1 => "1 event differs".to_owned(),
+                n => format!("{} events differ", count(n as u64)),
             };
             println!("  first difference: {event}, column {column}: {x} in A, {y} in B; {differ}");
         }
-        same &= join.only == [0, 0] && join.differ == 0;
+        same &= sample.only == [0, 0] && differ == 0;
     }
     for line in &said {
         println!("{line}");
@@ -399,48 +386,55 @@ fn compare(a: &str, b: &str, key: Option<&str>, only: Option<&str>) -> Result<bo
     Ok(same)
 }
 
-/// Compare column `name` of A (`x`) and B (`y`) over the events both hold, flagging each that differs
-/// and keeping each sample's first; a column of another kind in each is said, and not compared.
-fn compared(
-    name: &str,
-    x: &Col,
-    y: &Col,
-    joined: &mut [Joined],
-    differs: &mut [Vec<bool>],
-    said: &mut Vec<String>,
-) {
-    let kind = |c: &Col| {
-        if c.held.offsets.is_some() {
-            format!("a list of {}", c.held.kind)
-        } else {
-            c.held.kind.clone()
+/// The keys of the events of both files, alike in both.
+fn keyed(sides: &[Side; 2], names: &[String]) -> Result<[Keys; 2], String> {
+    let files = sides.iter().flat_map(|side| &side.files);
+    let identities: BTreeSet<&Identity> = files.map(|file| &file.identity).collect();
+    let ranks = identities.into_iter().zip(0..).collect();
+    let keys = [sides[0].keys(names, &ranks)?, sides[1].keys(names, &ranks)?];
+    if let [Keys::Columns(x), Keys::Columns(y)] = &keys {
+        for ((name, x), y) in names.iter().zip(x).zip(y) {
+            if x.held.kind != y.held.kind {
+                return Err(format!("--key {name}: {name} is {} in {} and {} in {}, and a key is a column both hold with one kind", x.held.kind, sides[0].path, y.held.kind, sides[1].path));
+            }
         }
-    };
-    if kind(x) != kind(y) {
-        said.push(format!(
-            "column {name} is {} in A and {} in B: not compared",
-            kind(x),
-            kind(y)
-        ));
-        return;
     }
-    for (join, flags) in joined.iter_mut().zip(differs) {
-        for (k, &(r, s)) in join.pairs.iter().enumerate() {
+    Ok(keys)
+}
+
+/// Compare column `name` of A (`x`) and B (`y`) over the events both hold, flagging each that differs
+/// and keeping each sample's first; of another kind in each, it is not compared, which is said.
+fn compared(name: &str, x: &Col, y: &Col, joined: &mut [Joined]) -> Option<String> {
+    let kind = |c: &Col| match c.held.offsets {
+        Some(_) => format!("a list of {}", c.held.kind),
+        None => c.held.kind.clone(),
+    };
+    let (in_a, in_b) = (kind(x), kind(y));
+    if in_a != in_b {
+        return Some(format!(
+            "column {name} is {in_a} in A and {in_b} in B: not compared"
+        ));
+    }
+    for sample in joined {
+        for (pair, &(r, s)) in sample.pairs.iter().enumerate() {
             let (r, s) = (r as usize, s as usize);
             if x.value(r) == y.value(s) {
                 continue;
             }
-            flags[k] = true;
-            if join.first.as_ref().is_none_or(|(at, ..)| k < *at) {
+            sample.differs[pair] = true;
+            if sample.first.as_ref().is_none_or(|first| pair < first.pair) {
                 let (mut one, mut other) = (x.shown(r), y.shown(s));
                 if one == other {
-                    (one, other) = (
-                        format!("{one} (bits {})", x.bits(r)),
-                        format!("{other} (bits {})", y.bits(s)),
-                    );
+                    one = format!("{one} (bits {})", x.bits(r));
+                    other = format!("{other} (bits {})", y.bits(s));
                 }
-                join.first = Some((k, name.to_owned(), one, other));
+                sample.first = Some(Difference {
+                    pair,
+                    column: name.to_owned(),
+                    values: (one, other),
+                });
             }
         }
     }
+    None
 }

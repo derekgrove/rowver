@@ -34,7 +34,7 @@ pub(crate) fn base(file: &Path, study: Option<&Path>, lock: &str) -> Result<Path
     if let Some(folder) = study {
         return Ok(folder.to_path_buf());
     }
-    let own = crate::journal::parent(file)
+    let own = rowver::change::folder(file)
         .canonicalize()
         .map_err(|e| rowver::plain_io(file, &e))?;
     let named = file
@@ -78,7 +78,6 @@ fn run(
     let reader = rowver::rvr::Reader::open(file).map_err(|e| rowver::plain(file, &e))?;
     let made = &reader.header()["made"];
     let (texts, name) = study_texts(reader.header());
-    let name = name.as_str();
     let base = base(file, study.as_deref(), &texts.lock)?;
     let lock = Lock::read(&texts.lock)
         .map_err(|p| format!("{shown}: its samples.lock does not check out: {p}"))?;
@@ -105,8 +104,8 @@ fn run(
         return Err(format!("{} already holds {}, which rvr reproduce would press over: name another folder, or move them away.", dir.display(), there.join(", ")));
     }
     std::fs::create_dir_all(&dir).map_err(|e| rowver::plain_io(&dir, &e))?;
-    for (name, text) in written {
-        std::fs::write(dir.join(name), text).map_err(|e| rowver::plain_io(dir.join(name), &e))?;
+    for (file, text) in written {
+        std::fs::write(dir.join(file), text).map_err(|e| rowver::plain_io(dir.join(file), &e))?;
     }
     println!(
         "Wrote {}/ with the recipe.toml, samples.toml and samples.lock {shown} holds.",
@@ -116,14 +115,7 @@ fn run(
         return Ok(0);
     }
     let target = dir.join(format!("{name}.rvr"));
-    let place = Place {
-        base,
-        study: name.to_owned(),
-        target: target.clone(),
-        at: At::Missing,
-        locked: None,
-        found: None,
-    };
+    let place = Place::unlocked(base, name, target.clone(), At::Missing);
     let asked = Asked {
         choose: Choose::Recorded(made["files"].clone()),
         on: On::Once,

@@ -3,6 +3,7 @@
 //! to once per run of entries, with what was said meanwhile (a wait, a hole) printed above the
 //! bars; elsewhere (a log, a batch job), one line per file read, as it finishes, with its holes.
 
+use rowver::parallel::lock;
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
@@ -72,7 +73,7 @@ pub fn file(counts: &Counts, line: &str) {
 
 /// Print a line above the bars while there are bars, panicking as `println!` does on a closed pipe.
 pub fn say(line: &str) {
-    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut drawn = lock(&DRAWN);
     let mut out = std::io::stdout().lock();
     let written = match drawn.as_mut() {
         Some(drawn) => {
@@ -105,14 +106,10 @@ fn clear(drawn: &Drawn) -> String {
 fn widths(samples: &[(&str, u64)], line: usize) -> (usize, usize) {
     let numbers = samples
         .iter()
-        .map(|(_, chosen)| 2 * rowver::rvr::grouped(*chosen).len() + 3)
-        .max()
-        .unwrap_or(0);
-    let longest = samples
-        .iter()
-        .map(|(name, _)| name.chars().count())
-        .max()
-        .unwrap_or(0);
+        .map(|(_, chosen)| 2 * rowver::rvr::grouped(*chosen).len() + 3);
+    let numbers = numbers.max().unwrap_or(0);
+    let names = samples.iter().map(|(name, _)| name.chars().count());
+    let longest = names.max().unwrap_or(0);
     let room = line.saturating_sub(2 + 2 + 1 + 4 + 2 + numbers);
     let name = longest.min(room.saturating_sub(WIDE.0));
     (name, room.saturating_sub(name).clamp(WIDE.0, WIDE.1))
@@ -120,46 +117,30 @@ fn widths(samples: &[(&str, u64)], line: usize) -> (usize, usize) {
 
 /// `done` of `chosen` as a bar `wide` across and a percent: full, and 100, only when all are done.
 pub fn cells(done: u64, chosen: u64, wide: usize) -> (String, f64) {
-    let done = done.min(chosen);
-    let part = if chosen == 0 {
-        1.0
+    let (full, percent) = if done < chosen {
+        let part = done as f64 / chosen as f64;
+        let full = (part * wide as f64).floor() as usize;
+        (full.min(wide - 1), (part * 100.0).floor().min(99.0))
     } else {
-        done as f64 / chosen as f64
+        (wide, 100.0)
     };
-    let full = ((part * wide as f64).floor() as usize).min(wide);
-    let full = if done < chosen {
-        full.min(wide - 1)
-    } else {
-        full
-    };
-    let percent = if done < chosen {
-        (part * 100.0).floor().min(99.0)
-    } else {
-        100.0
-    };
-    (
-        format!("{}{}", "█".repeat(full), "░".repeat(wide - full)),
-        percent,
-    )
+    let cells = "█".repeat(full) + &"░".repeat(wide - full);
+    (cells, percent)
 }
 
 /// One sample's bar, `wide` across: its name (in `width`), the percent, its entries done of chosen.
 fn bar(name: &str, done: u64, chosen: u64, (width, wide): (usize, usize)) -> String {
     let (cells, percent) = cells(done, chosen, wide);
-    let name: String = match name.chars().count() > width {
-        true => name
-            .chars()
-            .take(width.saturating_sub(1))
-            .chain(['…'])
-            .collect(),
-        false => name.to_string(),
-    };
-    let shown = format!(
-        "{} / {}",
+    let mut name = name.to_string();
+    if name.chars().count() > width {
+        name = name.chars().take(width.saturating_sub(1)).collect();
+        name.push('…');
+    }
+    let (done, chosen) = (
         rowver::rvr::grouped(done.min(chosen)),
-        rowver::rvr::grouped(chosen)
+        rowver::rvr::grouped(chosen),
     );
-    format!("  {name:width$}  {cells} {percent:>3.0}%  {shown}")
+    format!("  {name:width$}  {cells} {percent:>3.0}%  {done} / {chosen}")
 }
 
 /// The bars and the line under them, each cut to the terminal's width, as many bars as fit in its
@@ -170,6 +151,21 @@ fn draw(drawn: &mut Drawn) -> String {
     frame
 }
 
+/// How far one sample is.
+struct Sample<'a> {
+    name: &'a str,
+    done: u64,
+    chosen: u64,
+    /// Whether a file of it has begun.
+    begun: bool,
+}
+
+impl Sample<'_> {
+    fn under_way(&self) -> bool {
+        self.begun && self.done < self.chosen
+    }
+}
+
 /// The text of the bars and the line under them.
 fn frame(drawn: &Drawn) -> String {
     let counts = &drawn.counts;
@@ -178,62 +174,50 @@ fn frame(drawn: &Drawn) -> String {
     let line = LINE.min(columns.saturating_sub(1));
     let fits = |text: String| -> String { text.chars().take(line).collect() };
     // A sample this press reads nothing of has no bar.
-    let samples: Vec<(&str, u64, u64, bool)> = counts
+    let samples: Vec<Sample> = counts
         .samples
         .iter()
-        .zip(&counts.done)
-        .zip(&counts.begun)
-        .filter(|(((_, chosen), _), _)| *chosen > 0)
-        .map(|(((name, chosen), done), begun)| {
+        .zip(counts.done.iter().zip(&counts.begun))
+        .filter(|((_, chosen), _)| *chosen > 0)
+        .map(|((name, chosen), (done, begun))| {
             let done = done.load(Ordering::Relaxed).min(*chosen);
-            (
-                name.as_str(),
+            Sample {
+                name,
                 done,
-                *chosen,
-                begun.load(Ordering::Relaxed) || done > 0,
-            )
+                chosen: *chosen,
+                begun: begun.load(Ordering::Relaxed) || done > 0,
+            }
         })
         .collect();
     // With more samples than fit, those under way get a bar, then the next to come, and the rest
     // a line; the widths are of every sample, so they hold as samples come and go.
     let room = SHOWN.min(rows.saturating_sub(5)).max(1);
-    let under_way = |(_, done, chosen, begun): &&(&str, u64, u64, bool)| *begun && done < chosen;
-    let to_come = |(_, _, _, begun): &&(&str, u64, u64, bool)| !*begun;
-    let shown: Vec<&(&str, u64, u64, bool)> = match samples.len() > room {
-        true => samples
-            .iter()
-            .filter(under_way)
-            .chain(samples.iter().filter(to_come))
-            .take(room - 1)
-            .collect(),
+    let shown: Vec<&Sample> = match samples.len() > room {
+        true => {
+            let under_way = samples.iter().filter(|sample| sample.under_way());
+            let to_come = samples.iter().filter(|sample| !sample.begun);
+            under_way.chain(to_come).take(room - 1).collect()
+        }
         false => samples.iter().collect(),
     };
-    let fit = widths(
-        &samples
-            .iter()
-            .map(|(name, _, chosen, _)| (*name, *chosen))
-            .collect::<Vec<_>>(),
-        line,
-    );
+    let named: Vec<(&str, u64)> = samples.iter().map(|s| (s.name, s.chosen)).collect();
+    let fit = widths(&named, line);
     let mut text = String::from("\n");
-    for (name, done, chosen, _) in &shown {
-        text += &format!("{}\n", fits(bar(name, *done, *chosen, fit)));
+    for sample in &shown {
+        text += &fits(bar(sample.name, sample.done, sample.chosen, fit));
+        text.push('\n');
     }
     if samples.len() > shown.len() {
-        let rest: Vec<_> = samples
-            .iter()
-            .filter(|sample| !shown.iter().any(|shown| std::ptr::eq(*shown, *sample)))
-            .collect();
-        let waiting = rest.iter().copied().filter(to_come).count();
-        let going = rest.iter().copied().filter(under_way).count();
+        let hidden = |sample: &&Sample| !shown.iter().any(|shown| std::ptr::eq(*shown, *sample));
+        let rest: Vec<&Sample> = samples.iter().filter(hidden).collect();
+        let waiting = rest.iter().filter(|sample| !sample.begun).count();
+        let going = rest.iter().filter(|sample| sample.under_way()).count();
         let more = rest.len();
-        text += &format!(
-            "{}\n",
-            fits(format!(
-                "  and {more} more: {} done, {waiting} to come, {going} under way",
-                more - waiting - going
-            ))
-        );
+        text += &fits(format!(
+            "  and {more} more: {} done, {waiting} to come, {going} under way",
+            more - waiting - going
+        ));
+        text.push('\n');
     }
     let bytes = counts.bytes.load(Ordering::Relaxed) as f64;
     let rate = match seconds > 1.0 {
@@ -317,7 +301,7 @@ impl Display {
         // below them, and only when the terminal has room for them.
         let quiet = std::env::var_os("RVR_TRACE").is_none()
             && std::env::var("TERM").map_or(true, |t| t != "dumb");
-        let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut drawn = lock(&DRAWN);
         let size = (std::io::stdout().is_terminal() && quiet && drawn.is_none()).then(size);
         let drawer = size
             .filter(|(rows, columns)| *rows > 6 && *columns > 40)
@@ -347,7 +331,7 @@ impl Display {
 /// Draw the bars again in place, in one write, at the terminal's new `size` when it was asked
 /// again (every `RESIZED` times, outside the lock), so a window resized is cleared and drawn to it.
 fn redraw(size: Option<(usize, usize)>) {
-    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut drawn = lock(&DRAWN);
     if let Some(drawn) = drawn.as_mut() {
         if let Some(size) = size {
             drawn.size = size;
@@ -365,7 +349,7 @@ impl Drop for Display {
             drop(stop);
             let _ = drawer.join();
             redraw(None);
-            *DRAWN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *lock(&DRAWN) = None;
         }
     }
 }

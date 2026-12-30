@@ -2,6 +2,8 @@
 //! on (SPEC §7.5): a line for the press, then each input finished, trusted only up to a checkpoint.
 
 use crate::take::Taken;
+use rowver::change::folder as parent;
+use rowver::parallel::lock;
 use rowver::write::Spool;
 use serde_json::{json, Value};
 use std::cell::Cell;
@@ -10,7 +12,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How often finished inputs are made durable (a checkpoint costs two syncs of ~4 ms: too much per file).
@@ -95,14 +97,6 @@ fn own(folder: &Path, target: &Path) -> Result<(), String> {
 /// Why `target` cannot be written when the folder it is in is not there.
 pub fn no_folder(target: &Path) -> String {
     format!("{} cannot be written: directory {} does not exist. Create it or pass --out pointing to an existing directory.", target.display(), parent(target).display())
-}
-
-/// The folder `target` is in.
-pub fn parent(target: &Path) -> &Path {
-    target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."))
 }
 
 /// Remove `path`, a folder or a file, if it is there.
@@ -261,37 +255,36 @@ pub fn pick_up(staged: &Staged, press: &Value, carries: bool) -> Option<Picked> 
             folder.display()
         )
     };
-    match found(unfinished_in(&staged.journal), press) {
-        Found::Nothing => None,
-        Found::Same(done) if done.inputs.is_empty() => None,
+    let done = match found(unfinished_in(&staged.journal), press) {
+        Found::Nothing => return None,
+        Found::Same(done) if done.inputs.is_empty() => return None,
         Found::Same(_) if !carries => {
             over("is not carried on: this press keeps no journal (rvr refill and rvr reproduce keep none, nor does a build of rvr whose commit is unknown or -dirty)");
-            None
+            return None;
         }
-        Found::Same(done) => {
-            let inputs = press["inputs"].as_u64().unwrap_or(0) as usize;
-            let taken: Option<BTreeMap<usize, Taken>> = done
-                .inputs
-                .iter()
-                .map(|(at, line)| Some((*at, taken(line).filter(|_| *at < inputs)?)))
-                .collect();
-            let held: Vec<&Value> = done.inputs.values().map(|line| &line["held"]).collect();
-            match taken.map(|taken| (taken, Spool::reopen(&folder.join(SPOOL), &held))) {
-                Some((taken, Ok(spool))) => Some(Picked { done, taken, spool }),
-                Some((_, Err(why))) => {
-                    over(&format!(
-                        "cannot be picked up: its spool is not as its journal says ({why})"
-                    ));
-                    None
-                }
-                None => {
-                    over("cannot be picked up: its journal and its spool do not agree");
-                    None
-                }
-            }
-        }
+        Found::Same(done) => done,
         Found::Other(why) => {
             over(&format!("was another press: {why}"));
+            return None;
+        }
+    };
+    let inputs = press["inputs"].as_u64().unwrap_or(0) as usize;
+    let taken: Option<BTreeMap<usize, Taken>> = done
+        .inputs
+        .iter()
+        .map(|(at, line)| Some((*at, taken(line).filter(|_| *at < inputs)?)))
+        .collect();
+    let Some(taken) = taken else {
+        over("cannot be picked up: its journal and its spool do not agree");
+        return None;
+    };
+    let held: Vec<&Value> = done.inputs.values().map(|line| &line["held"]).collect();
+    match Spool::reopen(&folder.join(SPOOL), &held) {
+        Ok(spool) => Some(Picked { done, taken, spool }),
+        Err(why) => {
+            over(&format!(
+                "cannot be picked up: its spool is not as its journal says ({why})"
+            ));
             None
         }
     }
@@ -305,29 +298,28 @@ pub fn stage(
     picked: Option<Picked>,
 ) -> Result<(Spool, Journal), String> {
     let folder = &staged.folder;
-    let failed_msg = |msg: String| {
+    let failed = |e: rowver::Error| {
+        let why = match e {
+            rowver::Error::Io(e) => rowver::described(&e),
+            e => e.to_string(),
+        };
         format!(
-            "{} could not be staged in {}: {}. Make it writable, or free disk space there.",
+            "{} could not be staged in {}: {why}. Make it writable, or free disk space there.",
             target.display(),
-            folder.display(),
-            msg
+            folder.display()
         )
     };
-    let failed = |e: &std::io::Error| failed_msg(rowver::described(e));
-    let failed_rvr = |e: &rowver::Error| match e {
-        rowver::Error::Io(io) => failed(io),
-        other => failed_msg(other.to_string()),
-    };
+    let unwritten = |e: std::io::Error| failed(e.into());
     let file = staged.journal.clone();
     // Everything but the journal, held locked, and a spool picked up goes.
     let clear = |keep: &[&str]| -> Result<(), String> {
-        for entry in std::fs::read_dir(folder).map_err(|e| failed(&e))? {
-            let path = entry.map_err(|e| failed(&e))?.path();
+        for entry in std::fs::read_dir(folder).map_err(unwritten)? {
+            let path = entry.map_err(unwritten)?.path();
             if !keep
                 .iter()
                 .any(|name| path.file_name() == Some(name.as_ref()))
             {
-                remove(&path).map_err(|e| failed(&e))?;
+                remove(&path).map_err(unwritten)?;
             }
         }
         Ok(())
@@ -335,7 +327,7 @@ pub fn stage(
     if let Some(Picked { done, spool, .. }) = picked {
         clear(&[JOURNAL, SPOOL])?;
         let journal =
-            Journal::on(file, folder.join(JOURNAL), press, Some(&done)).map_err(|e| failed(&e))?;
+            Journal::on(file, folder.join(JOURNAL), press, Some(&done)).map_err(unwritten)?;
         staged.keep.set(false);
         let inputs = press["inputs"].as_u64().unwrap_or(0) as usize;
         println!(
@@ -352,11 +344,11 @@ pub fn stage(
     if staged.keep.get() {
         file.set_len(0)
             .and_then(|()| file.sync_data())
-            .map_err(|e| failed(&e))?;
+            .map_err(unwritten)?;
     }
     clear(&[JOURNAL])?;
-    let spool = Spool::create(&folder.join(SPOOL)).map_err(|e| failed_rvr(&e))?;
-    let journal = Journal::on(file, folder.join(JOURNAL), press, None).map_err(|e| failed(&e))?;
+    let spool = Spool::create(&folder.join(SPOOL)).map_err(failed)?;
+    let journal = Journal::on(file, folder.join(JOURNAL), press, None).map_err(unwritten)?;
     staged.keep.set(false);
     Ok((spool, journal))
 }
@@ -586,9 +578,10 @@ struct Waiting {
     finished: usize,
 }
 
-/// A lock held, whether or not a thread that held it panicked.
-fn held<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
-    lock.lock().unwrap_or_else(|e| e.into_inner())
+/// Cut `file` off at `end`, to be written on from there.
+fn cut(mut file: &File, end: u64) -> std::io::Result<()> {
+    file.set_len(end)?;
+    file.seek(SeekFrom::Start(end)).map(drop)
 }
 
 impl Journal {
@@ -599,15 +592,10 @@ impl Journal {
         press: &Value,
         done: Option<&Done>,
     ) -> std::io::Result<Self> {
-        match done {
-            Some(done) => file.set_len(done.end)?,
-            None => {
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
-                writeln!(file, "{}", json!({ "press": press }))?;
-            }
+        cut(&file, done.map_or(0, |done| done.end))?;
+        if done.is_none() {
+            writeln!(file, "{}", json!({ "press": press }))?;
         }
-        file.seek(SeekFrom::End(0))?;
         let finished = done.map_or(0, |done| done.inputs.len());
         let waiting = Mutex::new(Waiting {
             lines: Vec::new(),
@@ -622,18 +610,18 @@ impl Journal {
 
     /// An input finished, as `line` says: made durable by the next checkpoint.
     pub fn finished(&self, line: &Value) {
-        let mut waiting = held(&self.waiting);
+        let mut waiting = lock(&self.waiting);
         waiting.lines.push(line.to_string());
         waiting.finished += 1;
     }
 
     /// Make every input finished so far durable: how many there are.
     pub fn checkpoint(&self, spool: &Spool) -> Result<usize, String> {
-        let mut file = held(&self.file);
+        let mut file = lock(&self.file);
         // The lines taken are of inputs whose values are in the spool already, so they are covered
         // by its sync; inputs finishing meanwhile wait for the next checkpoint.
         let (lines, finished) = {
-            let mut waiting = held(&self.waiting);
+            let mut waiting = lock(&self.waiting);
             (std::mem::take(&mut waiting.lines), waiting.finished)
         };
         if lines.is_empty() {
@@ -660,11 +648,9 @@ impl Journal {
                 let why = rowver::plain_io(&self.path, &e);
                 // Left as the last checkpoint left it, its lines wait for the next.
                 if let Ok(start) = start {
-                    let _ = file
-                        .set_len(start)
-                        .and_then(|()| file.seek(SeekFrom::Start(start)).map(drop));
+                    let _ = cut(&file, start);
                 }
-                held(&self.waiting).lines.splice(0..0, lines);
+                lock(&self.waiting).lines.splice(0..0, lines);
                 Err(why)
             }
         }
@@ -673,7 +659,7 @@ impl Journal {
     /// Note that `staged` is about to be moved into place (not made durable): where the note begins.
     pub fn placing(&self, staged: &Path) -> Option<u64> {
         let it = identity(staged)?;
-        let mut file = held(&self.file);
+        let mut file = lock(&self.file);
         let at = file.stream_position().ok()?;
         // Begun, it is taken back if the move fails, written whole or not.
         let _ = writeln!(file, "{}", json!({ "placed": it }));
@@ -682,10 +668,7 @@ impl Journal {
 
     /// Take back the note `placing` began `at`, the move not made (its inode may be another file's).
     pub fn unplaced(&self, at: u64) {
-        let mut file = held(&self.file);
-        let _ = file
-            .set_len(at)
-            .and_then(|()| file.seek(SeekFrom::Start(at)).map(drop));
+        let _ = cut(&lock(&self.file), at);
     }
 
     /// A checkpoint `every` until `ended` closes; one that fails is tried again at the next.

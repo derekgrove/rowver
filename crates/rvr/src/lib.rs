@@ -38,6 +38,7 @@ use options::{
     Command, Options,
     Takes::{Kinds, No, Value},
 };
+use rowver::change::Restored;
 use std::path::Path;
 
 /// The recipe a press runs, read from its text, or what is wrong with it.
@@ -361,12 +362,14 @@ pub(crate) fn out(command: &str, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// The command of this name.
+fn named(name: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.name == name)
+}
+
 /// Wrong use of `command`: what is wrong, its usage, and the exit status 2.
 pub(crate) fn wrong(command: &str, why: &str) -> u8 {
-    let usage = COMMANDS
-        .iter()
-        .find(|c| c.name == command)
-        .map_or(USAGE, |c| c.usage);
+    let usage = named(command).map_or(USAGE, |c| c.usage);
     eprintln!("rvr {command}: {why}\n{usage}");
     2
 }
@@ -410,12 +413,8 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
         );
         return Err(2);
     }
-    let mut rest: Vec<&str> = args
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| *i != at)
-        .map(|(_, a)| *a)
-        .collect();
+    let mut rest = args.to_vec();
+    rest.remove(at);
     if args[at] == "help" && rest.len() == 1 {
         if let Some(cmd) = COMMANDS
             .iter()
@@ -453,7 +452,7 @@ fn read_words(args: &[&str]) -> Result<(&'static Command, Options), u8> {
             }
         }
     }
-    let Some(command) = COMMANDS.iter().find(|c| c.name == name) else {
+    let Some(command) = named(&name) else {
         return Err(wrong(&name, "it is not a command"));
     };
     if command.name != "help" && rest.iter().any(|w| *w == "--help" || *w == "-h") {
@@ -534,16 +533,14 @@ fn bare(args: &[&str]) -> u8 {
     }
 }
 
-/// The words of the command `name` that name files it opens: each put back first when a change to
-/// it was cut short (SPEC §8.12). validate and empty put back each of theirs as they come to it, so
-/// that one that cannot be is one failure among the rest.
-fn opened<'a>(name: &str, words: &[&'a str]) -> Vec<&'a str> {
+/// How many of the first words of the command `name` name files it opens: each put back first when
+/// a change to it was cut short (SPEC §8.12). validate and empty put back each of theirs as they
+/// come to it, so that one that cannot be is one failure among the rest.
+fn opened(name: &str) -> usize {
     match name {
-        "diff" => words.iter().take(2).copied().collect(),
-        "derive" | "dump" | "header" | "reproduce" | "refill" | "tool" => {
-            words.iter().take(1).copied().collect()
-        }
-        _ => Vec::new(),
+        "diff" => 2,
+        "derive" | "dump" | "header" | "reproduce" | "refill" | "tool" => 1,
+        _ => 0,
     }
 }
 
@@ -565,16 +562,16 @@ pub(crate) fn locked(file: &Path) -> Result<rowver::change::Locked, String> {
 
 /// Say on standard error what became of a change to `file` cut short (SPEC §8.12): of the file
 /// it names, through a link, which the journal lies beside.
-fn told(file: &Path, restored: rowver::change::Restored) {
+fn told(file: &Path, restored: Restored) {
     let real = rowver::change::resolved(file);
     let shown = real.display();
     match restored {
-        rowver::change::Restored::PutBack => eprintln!("Reverted {shown}: an incomplete update was rolled back."),
-        rowver::change::Restored::PutBackWithoutLock => eprintln!("Reverted {shown} (without file lock support on this filesystem): an incomplete update was rolled back."),
-        rowver::change::Restored::LetGo => eprintln!("Removed stale journal {shown}-journal: the incomplete update had not modified {shown}, so the file is unchanged."),
-        rowver::change::Restored::Finished => eprintln!("Removed completed journal {shown}-journal: the update to {shown} had already finished."),
-        rowver::change::Restored::NoFile => eprintln!("Removed orphan journal {shown}-journal: {shown} no longer exists."),
-        rowver::change::Restored::Nothing => {}
+        Restored::PutBack => eprintln!("Reverted {shown}: an incomplete update was rolled back."),
+        Restored::PutBackWithoutLock => eprintln!("Reverted {shown} (without file lock support on this filesystem): an incomplete update was rolled back."),
+        Restored::LetGo => eprintln!("Removed stale journal {shown}-journal: the incomplete update had not modified {shown}, so the file is unchanged."),
+        Restored::Finished => eprintln!("Removed completed journal {shown}-journal: the update to {shown} had already finished."),
+        Restored::NoFile => eprintln!("Removed orphan journal {shown}-journal: {shown} no longer exists."),
+        Restored::Nothing => {}
     }
 }
 
@@ -615,7 +612,7 @@ pub(crate) fn hold() {
 /// Run a command whose options are read.
 fn command_run(name: &str, options: &Options) -> u8 {
     let words = options.plain();
-    for file in opened(name, &words) {
+    for file in words.iter().take(opened(name)) {
         if let Err(why) = restored(Path::new(file)) {
             report(name, Err(why));
             // rvr diff's 1 says the files differ: a file it cannot read is 2.
@@ -634,23 +631,13 @@ fn command_run(name: &str, options: &Options) -> u8 {
         "derive" => derive::main(options),
         "validate" => validate(&words, options.has("--complete")),
         "dump" => {
-            let flags: Vec<&str> = options
-                .flags
-                .iter()
-                .map(|(flag, _)| *flag)
-                .filter(|flag| *flag != "--all")
-                .collect();
-            if let Some(part) = flags
-                .iter()
-                .find(|flag| **flag != "--columns")
-                .filter(|_| options.has("--all"))
-            {
-                return wrong("dump", &format!("--all prints every value of the columns, and {part} prints no column: give --all alone or with --columns"));
+            let all = options.has("--all");
+            let mut parts: Vec<&str> = options.flags.iter().map(|(flag, _)| *flag).collect();
+            parts.retain(|part| *part != "--all");
+            match parts.iter().find(|part| **part != "--columns") {
+                Some(part) if all => wrong("dump", &format!("--all prints every value of the columns, and {part} prints no column: give --all alone or with --columns")),
+                _ => report("dump", dump::main(words[0], &parts, all).map(|()| 0)),
             }
-            report(
-                "dump",
-                dump::main(words[0], &flags, options.has("--all")).map(|()| 0),
-            )
         }
         "header" => header(words[0]),
         "diff" if options.has("--rows") => rowdiff::main(
@@ -731,60 +718,68 @@ fn header(file: &str) -> u8 {
 /// checked against what the file records of it, unless the file is empty. With `--complete`, a
 /// valid file with holes, or an empty one, fails too.
 fn validate(words: &[&str], complete: bool) -> u8 {
-    let mut ok = true;
+    let mut status = 0;
     for file in words {
-        let restored =
-            rowver::change::restore(file).map(|restored| told(Path::new(file), restored));
-        let checked = restored
-            .and_then(|()| rowver::rvr::validate_file(file))
-            .map_err(|e| match e {
-                rowver::Error::Io(e) => rowver::plain_it(&e),
-                e => rowver::words(Path::new(file), &e),
-            });
-        let compared = checked.map(|summary| {
-            let derived = match (summary.derived, summary.empty) {
-                (0, _) => String::new(),
-                (n, true) => format!("{n} derived (evaluated once refilled), "),
-                (n, false) => format!("{n} derived, "),
-            };
-            let signed = match summary.header.get("signature") {
-                Some(signature) => key::signer(signature["key"].as_str().unwrap_or_default()),
-                None => "not signed".into(),
-            };
-            let read = match entries_read(&summary.header["made"]) {
-                (1, 1) => "read its 1 entry, ".to_owned(),
-                (read, total) if read == total => {
-                    format!("read all {} entries, ", rowver::rvr::grouped(total))
-                }
-                (read, total) => format!(
-                    "read {} of {}, ",
-                    rowver::rvr::grouped(read),
-                    samples::some(total as usize, "entry", "entries")
-                ),
-            };
-            let holes = rowver::rvr::holes(&summary.header);
-            let empty = match summary.empty {
-                true => "empty (rvr refill presses its columns again), ",
-                false => "",
-            };
-            let said = derived + &read + &holed(&holes) + empty + &signed;
-            (
-                summary.rows,
-                summary.columns,
-                said,
-                holes.is_empty(),
-                summary.empty,
-            )
-        });
-        // With --complete, a file with holes, or an empty one, fails, on its one line.
-        let compared = compared.and_then(|(rows, columns, said, whole, empty)| match complete && (!whole || empty) {
-            true if empty => Err(format!("it is empty, and --complete asks for its columns ({said}): rvr refill presses them again")),
-            true => Err(format!("it has holes, and --complete asks for none ({said}): rvr status lists them, rvr press --fill reads them again")),
-            false => Ok((rows, columns, said)),
-        });
-        ok &= said(file, &compared);
+        match checked(file, complete) {
+            Ok(held) => println!("{file}: valid, {held}"),
+            Err(why) => {
+                eprintln!("{file}: INVALID: {why}");
+                status = 1;
+            }
+        }
     }
-    u8::from(!ok)
+    status
+}
+
+/// What the file at `file` holds, in words, or the first problem found.
+fn checked(file: &str, complete: bool) -> Result<String, String> {
+    let summary = rowver::change::restore(file)
+        .and_then(|restored| {
+            told(Path::new(file), restored);
+            rowver::rvr::validate_file(file)
+        })
+        .map_err(|e| match e {
+            rowver::Error::Io(e) => rowver::plain_it(&e),
+            e => rowver::words(Path::new(file), &e),
+        })?;
+    let derived = match (summary.derived, summary.empty) {
+        (0, _) => String::new(),
+        (n, true) => format!("{n} derived (evaluated once refilled), "),
+        (n, false) => format!("{n} derived, "),
+    };
+    let signed = match summary.header.get("signature") {
+        Some(signature) => key::signer(signature["key"].as_str().unwrap_or_default()),
+        None => "not signed".into(),
+    };
+    let read = match entries_read(&summary.header["made"]) {
+        (1, 1) => "read its 1 entry, ".to_owned(),
+        (read, total) if read == total => {
+            format!("read all {} entries, ", rowver::rvr::grouped(total))
+        }
+        (read, total) => format!(
+            "read {} of {}, ",
+            rowver::rvr::grouped(read),
+            samples::some(total as usize, "entry", "entries")
+        ),
+    };
+    let holes = rowver::rvr::holes(&summary.header);
+    let empty = match summary.empty {
+        true => "empty (rvr refill presses its columns again), ",
+        false => "",
+    };
+    let said = format!("{derived}{read}{}{empty}{signed}", holed(&holes));
+    // With --complete, a file with holes, or an empty one, fails, on its one line.
+    if complete && summary.empty {
+        return Err(format!("it is empty, and --complete asks for its columns ({said}): rvr refill presses them again"));
+    }
+    if complete && !holes.is_empty() {
+        return Err(format!("it has holes, and --complete asks for none ({said}): rvr status lists them, rvr press --fill reads them again"));
+    }
+    Ok(format!(
+        "{}, {}, {said}",
+        samples::some(summary.rows, "row", "rows"),
+        samples::some(summary.columns, "column", "columns")
+    ))
 }
 
 /// The entries a press read and the entries its samples hold: the sums of their `events_read` and
@@ -823,19 +818,6 @@ fn holed(holes: &[rowver::rvr::Hole]) -> String {
             format!("{} holes ({}), ", holes.len(), each.join(", "))
         }
     }
-}
-
-/// Print a file's line of `rvr validate`; whether it is valid.
-fn said(file: &str, verdict: &Result<(usize, usize, String), String>) -> bool {
-    match verdict {
-        Ok((rows, columns, summary)) => println!(
-            "{file}: valid, {}, {}, {summary}",
-            samples::some(*rows, "row", "rows"),
-            samples::some(*columns, "column", "columns")
-        ),
-        Err(why) => eprintln!("{file}: INVALID: {why}"),
-    }
-    verdict.is_ok()
 }
 
 #[cfg(test)]
