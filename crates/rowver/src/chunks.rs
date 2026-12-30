@@ -1,7 +1,7 @@
 //! Row-aligned chunks (docs/FORMAT.md §7): every array cut at the same rows, each chunk's byte
 //! lanes one zstd frame each, then the array's chunk table; the checksums from the chunks' (§8).
 
-use crate::rvr::hex;
+use crate::rvr::{hex, items};
 use crate::{invalid, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -12,6 +12,17 @@ pub(crate) const FRAME: usize = 13;
 
 /// One chunk: its sample, first row and end row.
 pub(crate) type Rows = (usize, usize, usize);
+
+/// Where each stretch of these many rows begins, then where the last ends; `None` when they add
+/// up past what a count holds.
+pub(crate) fn edges(rows: impl IntoIterator<Item = u64>) -> Option<Vec<usize>> {
+    let mut edges = vec![0_usize];
+    for rows in rows {
+        let end = edges[edges.len() - 1].checked_add(usize::try_from(rows).ok()?)?;
+        edges.push(end);
+    }
+    Some(edges)
+}
 
 /// The chunks of rows `edges` bounds (each sample's first row, then the end): within each sample,
 /// every `r` rows from its first; a sample of no rows has none.
@@ -40,10 +51,8 @@ fn chunk_rows(data: &Value) -> usize {
 /// its rows add up past what a count holds.
 pub(crate) fn count(data: &Value) -> Option<u64> {
     let r = chunk_rows(data) as u64;
-    data["samples"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    items(&data["samples"])
+        .iter()
         .try_fold(0_u64, |sum, sample| {
             sum.checked_add(sample["rows"].as_u64().unwrap_or(0).div_ceil(r))
         })
@@ -52,13 +61,9 @@ pub(crate) fn count(data: &Value) -> Option<u64> {
 /// The chunks of a `data` section: its samples' rows cut every `chunk_rows`; refused when its
 /// rows add up past what a count holds.
 pub(crate) fn of(data: &Value) -> Result<Vec<Rows>> {
-    let mut edges = vec![0_usize];
-    for sample in data["samples"].as_array().into_iter().flatten() {
-        let end = usize::try_from(sample["rows"].as_u64().unwrap_or(0))
-            .ok()
-            .and_then(|rows| edges[edges.len() - 1].checked_add(rows));
-        edges.push(end.ok_or_else(|| invalid("data.samples row counts overflow 2^64: the file is corrupt; re-copy or re-press it"))?);
-    }
+    let samples = items(&data["samples"]).iter();
+    let edges = edges(samples.map(|sample| sample["rows"].as_u64().unwrap_or(0)))
+        .ok_or_else(|| invalid("data.samples row counts overflow 2^64: the file is corrupt; re-copy or re-press it"))?;
     Ok(rows(&edges, chunk_rows(data)))
 }
 
@@ -221,7 +226,7 @@ pub(crate) fn decode(
     let w = table.w;
     let mut lanes = Vec::with_capacity(w);
     let mut at = 0_usize;
-    for size in &table.lanes[k * w..(k + 1) * w] {
+    for size in table.sizes(k) {
         let size = usize::try_from(*size)
             .map_err(|_| misfit(place, "gives a frame more bytes than this computer holds"))?;
         let frame = frames
@@ -248,7 +253,8 @@ pub(crate) fn decoded(
     n: &dyn Fn(usize) -> usize,
 ) -> usize {
     let most = |k: usize| {
-        table.lanes[k * table.w..(k + 1) * table.w]
+        table
+            .sizes(k)
             .iter()
             .map(|lane| crate::codec::most(*lane as usize))
             .min()

@@ -1,7 +1,7 @@
 //! `samples.toml`, as docs/SPEC.md §3 gives it, read on rails into the samples it makes. Nothing is
 //! looked up: the files a sample asks for are resolved later, into `samples.lock`.
 
-use super::{unknown, Problems};
+use super::{nonempty, nonempty_texts, unknown, Problems};
 use crate::choice::Events;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -229,32 +229,21 @@ fn expand(
     if !is_name(&base) {
         p.say(format!("{place}: a name holds only ASCII letters, digits, _ and -, since tools use it in commands and file names: use name = {:?}, and put the text in label", as_name(&base)));
     }
-    let label = match body.get("label") {
-        None => base.clone(),
-        Some(toml::Value::String(label)) if !label.is_empty() => label.clone(),
-        Some(_) => {
-            p.say(format!("{place}: label must be nonempty text"));
-            base.clone()
-        }
-    };
+    let label = body.get("label").map(nonempty);
+    if label == Some(None) {
+        p.say(format!("{place}: label must be nonempty text"));
+    }
+    let label = label.flatten().unwrap_or(&base).to_owned();
     let setting = |key: &str| body.get(key).or_else(|| defaults.get(key));
     let files: Vec<String> = match body.get("files") {
-        Some(toml::Value::String(f)) if !f.is_empty() => vec![f.clone()],
-        Some(toml::Value::Array(list))
-            if !list.is_empty()
-                && list
-                    .iter()
-                    .all(|f| f.as_str().is_some_and(|f| !f.is_empty())) =>
-        {
-            list.iter()
-                .filter_map(|f| f.as_str().map(str::to_owned))
-                .collect()
-        }
-        Some(_) => {
-            p.say(format!(
-                "{place}: files is a path or URL, or a nonempty list of them"
-            ));
-            Vec::new()
+        Some(files) => {
+            let one = nonempty(files).map(|file| vec![file.to_owned()]);
+            one.or_else(|| nonempty_texts(files)).unwrap_or_else(|| {
+                p.say(format!(
+                    "{place}: files is a path or URL, or a nonempty list of them"
+                ));
+                Vec::new()
+            })
         }
         None => {
             p.say(format!("{place} has no files: say where its events are, files = \"…\" (paths, URLs or patterns)"));
@@ -268,9 +257,9 @@ fn expand(
         }
         (None, Some(toml::Value::Table(points))) if !points.is_empty() => points
             .iter()
-            .filter_map(|(point, tree)| match tree.as_str() {
-                Some(tree) if !tree.is_empty() => Some((Some(point.clone()), tree.to_owned())),
-                _ => {
+            .filter_map(|(point, tree)| match nonempty(tree) {
+                Some(tree) => Some((Some(point.clone()), tree.to_owned())),
+                None => {
                     p.say(format!("{place}: trees maps a label to a tree's name, like trees = {{ \"300/250\" = \"SMS_30000_25000\" }}"));
                     None
                 }
@@ -640,51 +629,40 @@ fn fill(
 ) -> Option<String> {
     let mut out = String::new();
     let mut rest = text;
-    loop {
-        let open = rest.find('{');
-        let close = rest.find('}');
-        match (open, close) {
-            (None, None) => break,
-            (Some(_), None) => {
-                p.say(format!("{place}: a '{{' is never closed in {text:?}"));
+    while let Some(open) = rest.find(['{', '}']) {
+        if rest[open..].starts_with('}') {
+            p.say(format!(
+                "{place}: a '}}' with no '{{' before it in {text:?}"
+            ));
+            return None;
+        }
+        let Some((key, after)) = rest[open + 1..].split_once('}') else {
+            p.say(format!("{place}: a '{{' is never closed in {text:?}"));
+            return None;
+        };
+        out.push_str(&rest[..open]);
+        match vars.get(key) {
+            Some(Value::String(s)) => out.push_str(s),
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => out.push_str(&n.to_string()),
+            Some(_) => {
+                p.say(format!("{place}: {{{key}}} is not text or a whole number, so it cannot be put into {text:?}"));
                 return None;
             }
-            (Some(open), Some(close)) if open < close => {
-                let close = open + rest[open..].find('}').unwrap_or(0);
-                out.push_str(&rest[..open]);
-                let key = &rest[open + 1..close];
-                match vars.get(key) {
-                    Some(Value::String(s)) => out.push_str(s),
-                    Some(Value::Number(n)) if n.is_i64() || n.is_u64() => {
-                        out.push_str(&n.to_string())
-                    }
-                    Some(_) => {
-                        p.say(format!("{place}: {{{key}}} is not text or a whole number, so it cannot be put into {text:?}"));
-                        return None;
-                    }
-                    None if metadata && key == "file" => out.push_str("{file}"),
-                    None => {
-                        let known: Vec<String> = vars.keys().map(|k| format!("{{{k}}}")).collect();
-                        p.say(format!(
-                            "{place}: {{{key}}} is not defined here; defined: {}",
-                            if known.is_empty() {
-                                "nothing".into()
-                            } else {
-                                known.join(", ")
-                            }
-                        ));
-                        return None;
-                    }
-                }
-                rest = &rest[close + 1..];
-            }
-            _ => {
+            None if metadata && key == "file" => out.push_str("{file}"),
+            None => {
+                let known: Vec<String> = vars.keys().map(|k| format!("{{{k}}}")).collect();
                 p.say(format!(
-                    "{place}: a '}}' with no '{{' before it in {text:?}"
+                    "{place}: {{{key}}} is not defined here; defined: {}",
+                    if known.is_empty() {
+                        "nothing".into()
+                    } else {
+                        known.join(", ")
+                    }
                 ));
                 return None;
             }
         }
+        rest = after;
     }
     out.push_str(rest);
     Some(out)

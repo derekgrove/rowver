@@ -64,6 +64,19 @@ impl std::fmt::Display for Problems {
 
 pub(crate) use rvr_recipe::unknown;
 
+/// The text `value` is, when it is a nonempty one.
+fn nonempty(value: &toml::Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.is_empty())
+}
+
+/// The texts `value` lists, when it is a nonempty list of nonempty ones.
+fn nonempty_texts(value: &toml::Value) -> Option<Vec<String>> {
+    let list = value.as_array().filter(|list| !list.is_empty())?;
+    list.iter()
+        .map(|text| nonempty(text).map(str::to_owned))
+        .collect()
+}
+
 /// A local path with its `.` and `..` taken out by its text alone (no link followed), so one file written two ways is one.
 pub fn lexical(path: &std::path::Path) -> std::path::PathBuf {
     use std::path::{Component, Path};
@@ -93,22 +106,12 @@ pub fn lexical(path: &std::path::Path) -> std::path::PathBuf {
 
 /// Whether `text` is `YYYY-MM-DDTHH:MM:SSZ`, a real date and time.
 pub(crate) fn utc(text: &str) -> bool {
-    let b = text.as_bytes();
-    let digits = |r: std::ops::Range<usize>| text[r].bytes().all(|c| c.is_ascii_digit());
-    if b.len() != 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-        || b[19] != b'Z'
-    {
-        return false;
-    }
-    if ![0..4, 5..7, 8..10, 11..13, 14..16, 17..19]
-        .into_iter()
-        .all(digits)
-    {
+    let form = b"0000-00-00T00:00:00Z";
+    let fits = |(c, form): (u8, &u8)| match form {
+        b'0' => c.is_ascii_digit(),
+        mark => c == *mark,
+    };
+    if text.len() != form.len() || !text.bytes().zip(form).all(fits) {
         return false;
     }
     let n = |r: std::ops::Range<usize>| text[r].parse::<u32>().unwrap_or(99);

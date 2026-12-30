@@ -743,18 +743,7 @@ fn file(table: &toml::Table, place: &str, random: bool, p: &mut Problems) -> Opt
         at.text("uuid"),
         at.whole("entries"),
     );
-    let adler32 = table
-        .contains_key("adler32")
-        .then(|| at.text("adler32"))
-        .flatten();
-    let stop = table
-        .contains_key("stop")
-        .then(|| at.whole("stop"))
-        .flatten();
-    let take = table
-        .contains_key("take")
-        .then(|| at.whole("take"))
-        .flatten();
+    let (adler32, stop, take) = (at.text("adler32"), at.whole("stop"), at.whole("take"));
     Some(File {
         at: path?,
         bytes: bytes?,
@@ -861,38 +850,23 @@ impl<'a, 'p> Fields<'a, 'p> {
     }
 
     fn text(&mut self, key: &str) -> Option<String> {
-        match self.table.get(key)? {
-            toml::Value::String(s) if !s.is_empty() => Some(s.clone()),
-            _ => {
-                self.p
-                    .say(format!("{}: {key} must be nonempty text", self.place));
-                None
-            }
+        let text = super::nonempty(self.table.get(key)?);
+        if text.is_none() {
+            self.p
+                .say(format!("{}: {key} must be nonempty text", self.place));
         }
+        text.map(str::to_owned)
     }
 
     fn texts(&mut self, key: &str) -> Option<Vec<String>> {
-        match self.table.get(key)? {
-            toml::Value::Array(list)
-                if !list.is_empty()
-                    && list
-                        .iter()
-                        .all(|v| v.as_str().is_some_and(|s| !s.is_empty())) =>
-            {
-                Some(
-                    list.iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect(),
-                )
-            }
-            _ => {
-                self.p.say(format!(
-                    "{}: {key} must be a nonempty list of nonempty text",
-                    self.place
-                ));
-                None
-            }
+        let texts = super::nonempty_texts(self.table.get(key)?);
+        if texts.is_none() {
+            self.p.say(format!(
+                "{}: {key} must be a nonempty list of nonempty text",
+                self.place
+            ));
         }
+        texts
     }
 
     fn whole(&mut self, key: &str) -> Option<u64> {

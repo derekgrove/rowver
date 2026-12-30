@@ -9,6 +9,7 @@
 use super::{count, text};
 use crate::change::Handle;
 use crate::chunks::{Rows, Table};
+use crate::parallel::lock;
 use crate::{invalid, Result};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -22,8 +23,7 @@ use std::sync::{Arc, Mutex};
 pub struct Reader {
     path: PathBuf,
     header: Value,
-    /// The files that hold the arrays, in order, each read through the handle opened.
-    parts: Vec<Part>,
+    arrays: Arrays,
     /// Whether the file is empty: its arrays let go, as it was when opened.
     empty: bool,
     /// The file's chunks, made when first wanted, or why they cannot be.
@@ -47,48 +47,19 @@ pub(crate) type Whole<'a> = (&'a Value, &'a str, String, std::borrow::Cow<'a, [u
 /// array's first chunk the bytes its chunks decode to.
 pub(crate) type Chunked<'f> = dyn FnMut(usize, usize, Vec<u8>, Option<usize>) -> Result<()> + 'f;
 
-/// Offsets as read, and what a cut to the rows asked for left of them.
-type Cut = (Arc<Vec<usize>>, Option<Arc<Vec<usize>>>);
-
 /// The fewest bytes a chunk takes in the arrays: its `sample` array's table entry and four frames.
 const LEAST: u64 = 64 + 4 * crate::chunks::FRAME as u64;
 
-/// One file of a Reader's arrays: where they begin, how many bytes they take, and how it is read.
+/// Where a Reader's arrays lie, in the file read through the handle it was opened with, whatever
+/// is renamed over it since.
 #[derive(Debug)]
-struct Part {
-    from: Reading,
+struct Arrays {
+    file: Handle,
+    /// The file as it was opened, to tell that it changed in place since; `None` for a file still
+    /// being written, its header to come.
+    seen: Option<Stamp>,
     start: u64,
     length: u64,
-}
-
-/// How a Part is read.
-#[derive(Debug)]
-enum Reading {
-    /// Through the handle opened, whatever is renamed over the file since; and its length and
-    /// time of change as it was opened, to tell it changed in place since.
-    Held(Handle, Stamp),
-    /// Through the handle of a file being written, its header still to come.
-    Laid(Handle),
-}
-
-impl Part {
-    /// The arrays of `file` from `start`, `length` bytes of them, read through its handle, the
-    /// file `seen` as it was when it was opened.
-    fn new(file: Handle, seen: Stamp, start: u64, length: u64) -> Self {
-        Self {
-            from: Reading::Held(file, seen),
-            start,
-            length,
-        }
-    }
-
-    /// Whether the file was changed in place since it was opened (emptied, cut short, written over).
-    fn changed(&self) -> bool {
-        match &self.from {
-            Reading::Held(file, seen) => stamp(file).ok().as_ref() != Some(seen),
-            Reading::Laid(_) => false,
-        }
-    }
 }
 
 /// A file's length and time of change.
@@ -102,6 +73,11 @@ pub(crate) fn stamp(file: &File) -> Result<Stamp> {
 
 /// What a read of the file at `path`, changed in place since it was opened, fails with.
 pub(crate) fn changed(path: &Path) -> crate::Error {
+    changed_while_read(path).into()
+}
+
+/// The same failure, as a read of its bytes gives it.
+fn changed_while_read(path: &Path) -> std::io::Error {
     crate::tagged(
         path,
         std::io::Error::new(
@@ -109,7 +85,6 @@ pub(crate) fn changed(path: &Path) -> crate::Error {
             "the file changed while it was read",
         ),
     )
-    .into()
 }
 
 /// A debug build's note of an array about to be read, `size` bytes of the file at `path` from
@@ -154,16 +129,24 @@ impl Read for Span {
         let read = read.map_err(|e| crate::tagged(&self.path, e))?;
         // Bytes its record lays out that are no longer there: the file was cut short since.
         if read == 0 && room > 0 {
-            return Err(crate::tagged(
-                &self.path,
-                std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "the file changed while it was read",
-                ),
-            ));
+            return Err(changed_while_read(&self.path));
         }
         self.at += read as u64;
         Ok(read)
+    }
+}
+
+impl Span {
+    /// Its bytes `from..to`, counted from its own beginning.
+    fn range(&self, (from, to): (u64, u64)) -> std::io::Result<Vec<u8>> {
+        let mut bytes = vec![0; (to - from) as usize];
+        let mut span = Span {
+            at: self.at + from,
+            end: self.at + to,
+            ..self.clone()
+        };
+        span.read_exact(&mut bytes)?;
+        Ok(bytes)
     }
 }
 
@@ -173,8 +156,7 @@ pub(crate) type ChunkRead = ([u8; 32], crate::chunks::Frames, Vec<u8>);
 /// One array of an open file, read a chunk at a time on any thread.
 #[derive(Clone)]
 pub(crate) struct ArrayChunks<'r> {
-    path: &'r Path,
-    part: &'r Part,
+    reader: &'r Reader,
     span: Span,
     table: Arc<Table>,
     label: String,
@@ -185,14 +167,7 @@ impl ArrayChunks<'_> {
     /// decoded and checked against its SHA-256.
     pub(crate) fn read(&self, k: usize, n: usize) -> Result<ChunkRead> {
         let read = || -> Result<_> {
-            let (from, to) = self.table.span(k);
-            let mut frames = vec![0; (to - from) as usize];
-            Span {
-                at: self.span.at + from,
-                end: self.span.at + to,
-                ..self.span.clone()
-            }
-            .read_exact(&mut frames)?;
+            let frames = self.span.range(self.table.span(k))?;
             let values = crate::chunks::decode(&frames, &self.table, k, n, &self.label, true)?;
             Ok((
                 self.table.sum(k),
@@ -200,13 +175,7 @@ impl ArrayChunks<'_> {
                 values,
             ))
         };
-        read().map_err(|e| {
-            if self.part.changed() {
-                changed(self.path)
-            } else {
-                e
-            }
-        })
+        self.reader.unless_changed(read())
     }
 }
 
@@ -302,6 +271,31 @@ impl Stitched {
     }
 }
 
+/// The place among `arrays` of the array that holds the column `record`, at `place` in the header
+/// and of `kind`, row by row: its values, or a list column's offsets. It is added to them unless
+/// it is an offsets array that an earlier list column shares (docs/FORMAT.md §7). A chunk of
+/// values holds `per` of them, and one of offsets `more`.
+pub(super) fn by_row<'a>(
+    arrays: &mut Vec<Whole<'a>>,
+    (record, place, kind): (&'a Value, &str, &'a str),
+    per: &'a [usize],
+    more: &'a [usize],
+) -> usize {
+    if kind != "jagged" {
+        arrays.push((record, kind, place.to_owned(), per.into()));
+        return arrays.len() - 1;
+    }
+    let offsets = &record["offsets"];
+    let shared = offsets["size"].as_u64() > Some(0);
+    let earlier = arrays
+        .iter()
+        .position(|(held, ..)| shared && *held == offsets);
+    earlier.unwrap_or_else(|| {
+        arrays.push((offsets, "i8", format!("{place}.offsets"), more.into()));
+        arrays.len() - 1
+    })
+}
+
 /// Refuse a list column at `place` whose offsets end at `end`, not at its content's count.
 pub(super) fn ends(end: usize, content: &Value, place: &str) -> Result<()> {
     let values = count(content, place, "count")?;
@@ -361,8 +355,10 @@ impl Reader {
             }
             Err(e) => (serde_json::from_slice(text)?, Err(e)),
         };
-        let parts = vec![Part::new(file, seen, 8, length as u64)];
-        Ok((Self::made(path.to_path_buf(), header, parts), checked))
+        Ok((
+            Self::of(path, file, seen, header, 8, length as u64),
+            checked,
+        ))
     }
 
     /// The file opened at `path` (`seen` as it was opened) whose `header`, already checked, is followed by `length` bytes of arrays from `start`.
@@ -374,11 +370,13 @@ impl Reader {
         start: u64,
         length: u64,
     ) -> Self {
-        Self::made(
-            path.to_path_buf(),
-            header,
-            vec![Part::new(file, seen, start, length)],
-        )
+        let arrays = Arrays {
+            file,
+            seen: Some(seen),
+            start,
+            length,
+        };
+        Self::made(path, header, arrays)
     }
 
     /// Read the arrays of the file at `path` that is being written, through `file`, its `end` bytes
@@ -389,22 +387,23 @@ impl Reader {
             end,
             usize::try_from(written).map_err(|_| invalid(crate::change::LONG))?,
         )?;
-        let parts = vec![Part {
-            from: Reading::Laid(file.into()),
+        let arrays = Arrays {
+            file: file.into(),
+            seen: None,
             start: 8,
             length: written,
-        }];
-        Ok(Self::made(path.to_path_buf(), header, parts))
+        };
+        Ok(Self::made(path, header, arrays))
     }
 
-    /// A reader of `header`'s arrays in `parts`.
-    fn made(path: PathBuf, header: Value, parts: Vec<Part>) -> Self {
-        let empty = parts.iter().all(|part| part.length == 0)
-            && super::arrays::end(&header["data"]).is_none_or(|end| end > 0);
+    /// A reader of the `arrays` that `header` lays out.
+    fn made(path: &Path, header: Value, arrays: Arrays) -> Self {
+        let empty =
+            arrays.length == 0 && super::arrays::end(&header["data"]).is_none_or(|end| end > 0);
         let mut reader = Self {
-            path,
+            path: path.to_path_buf(),
             header,
-            parts,
+            arrays,
             empty,
             chunks: Default::default(),
             places: HashMap::new(),
@@ -436,26 +435,43 @@ impl Reader {
 
     /// The header's text as the file opened holds it, read through the handle it was opened with.
     pub fn header_text(&self) -> Result<Vec<u8>> {
-        let part = &self.parts[0];
-        let Reading::Held(file, (size, _)) = &part.from else {
+        let Some((size, _)) = self.arrays.seen else {
             return Err(invalid(
                 "the file is being written: its header has no text yet",
             ));
         };
         // The header lies after the arrays and before its length and the magic (docs/FORMAT.md §1).
-        let start = part.start + part.length;
-        let mut text = vec![0; size.saturating_sub(12).saturating_sub(start) as usize];
-        let mut span = Span {
-            file: Arc::clone(file),
-            path: self.path.clone(),
-            at: start,
-            end: start + text.len() as u64,
-        };
-        let read = span.read_exact(&mut text);
+        let start = self.arrays.start + self.arrays.length;
+        let length = size.saturating_sub(12).saturating_sub(start);
+        let read = self.span(start, length).range((0, length));
         // A change in place since it was opened leaves other bytes there, which read without error.
-        match part.changed() {
+        match self.changed() {
             true => Err(changed(&self.path)),
-            false => read.map(|()| text).map_err(Into::into),
+            false => read.map_err(Into::into),
+        }
+    }
+
+    /// Whether the file was changed in place since it was opened (emptied, cut short, written over).
+    fn changed(&self) -> bool {
+        let seen = &self.arrays.seen;
+        seen.is_some() && stamp(&self.arrays.file).ok() != *seen
+    }
+
+    /// What was `read`, a failure being that the file changed in place while it was read, if it did.
+    fn unless_changed<T>(&self, read: Result<T>) -> Result<T> {
+        read.map_err(|e| match self.changed() {
+            true => changed(&self.path),
+            false => e,
+        })
+    }
+
+    /// `size` bytes of the file from byte `at`.
+    fn span(&self, at: u64, size: u64) -> Span {
+        Span {
+            file: Arc::clone(&self.arrays.file),
+            path: self.path.clone(),
+            at,
+            end: at + size,
         }
     }
 
@@ -481,48 +497,32 @@ impl Reader {
 
     /// The record of a row column, when the file itself holds one of that name.
     pub fn record(&self, name: &str) -> Option<&Value> {
-        let columns = self.data()["cols"].as_array()?;
-        columns.iter().find(|column| column["name"] == name)
+        super::items(&self.data()["cols"])
+            .iter()
+            .find(|column| column["name"] == name)
     }
 
-    /// Where one array's compressed bytes lie: the part that holds them, and they from there.
-    fn part(&self, record: &Value, label: &str) -> Result<(&Part, Span)> {
+    /// Where one array's compressed bytes lie.
+    fn placed(&self, record: &Value, label: &str) -> Result<Span> {
         if self.empty() {
             return Err(invalid(super::EMPTY));
         }
-        let (mut at, size) = (
+        let (at, size) = (
             count(record, label, "at")? as u64,
             count(record, label, "size")? as u64,
         );
-        for part in &self.parts {
-            if at.checked_add(size).is_some_and(|end| end <= part.length) {
-                let at = part.start + at;
-                #[cfg(debug_assertions)]
-                logged(&self.path, at, size);
-                let (file, path) = match &part.from {
-                    Reading::Held(file, _) | Reading::Laid(file) => {
-                        (Arc::clone(file), self.path.clone())
-                    }
-                };
-                return Ok((
-                    part,
-                    Span {
-                        file,
-                        path,
-                        at,
-                        end: at + size,
-                    },
-                ));
-            }
-            // An array lies whole in one part: one past this part's end is in a later one.
-            match at.checked_sub(part.length) {
-                Some(rest) => at = rest,
-                None => break,
-            }
+        if at
+            .checked_add(size)
+            .is_none_or(|end| end > self.arrays.length)
+        {
+            return Err(invalid(format!(
+                "{label}: its array lies past the end of the file: the file is damaged; copy it again"
+            )));
         }
-        Err(invalid(format!(
-            "{label}: its array lies past the end of the file: the file is damaged; copy it again"
-        )))
+        let at = self.arrays.start + at;
+        #[cfg(debug_assertions)]
+        logged(&self.path, at, size);
+        Ok(self.span(at, size))
     }
 
     /// The file's chunks: each one's sample, first row and end row; refused for an empty file, and
@@ -532,7 +532,7 @@ impl Reader {
             return Err(invalid(super::EMPTY));
         }
         let made = self.chunks.get_or_init(|| {
-            let length: u64 = self.parts.iter().map(|part| part.length).sum();
+            let length = self.arrays.length;
             match crate::chunks::count(self.data()) {
                 Some(n) if n <= length / LEAST => crate::chunks::of(self.data()).map(Arc::new).map_err(|e| e.to_string()),
                 Some(n) => Err(format!("header row counts imply {n} chunks, exceeding {length} array bytes (docs/FORMAT.md §7): the file is corrupt; re-copy or re-press it")),
@@ -570,7 +570,7 @@ impl Reader {
 
     /// Whether derived column `name` was checked against its record; with `now`, that it is.
     pub(super) fn checked(&self, name: &str, now: bool) -> bool {
-        let mut checked = self.checked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut checked = lock(&self.checked);
         if now {
             checked.insert(name.to_owned());
         }
@@ -587,38 +587,24 @@ impl Reader {
         span: &Span,
         keep: bool,
     ) -> Result<Arc<Table>> {
-        // By the array's place among the arrays, as `at` is not one place: a laid file's arrays
-        // each begin a part of their own, and a file of no rows has every array at 0.
+        // By the array's place among the arrays, as `at` is not one place: a file of no rows has
+        // every array at 0.
         let place = self.places.get(&(record as *const Value as usize)).copied();
-        if let Some(held) = place.and_then(|place| {
-            self.tables
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&place)
-                .cloned()
-        }) {
-            return Ok(held);
+        let known = place.and_then(|place| lock(&self.tables).get(&place).cloned());
+        if let Some(known) = known {
+            return Ok(known);
         }
         let rows = self.chunks()?;
-        let samples = self.data()["samples"].as_array().map_or(0, Vec::len);
+        let samples = super::items(&self.data()["samples"]).len();
         let w = crate::numeric::width(kind)?;
         let size = span.end - span.at;
         let table_bytes = (rows.len() as u64).saturating_mul(crate::chunks::entry(w) as u64);
         let start = size.checked_sub(table_bytes).ok_or_else(|| invalid(format!("{label}: {size} bytes is smaller than its {table_bytes}-byte chunk table (docs/FORMAT.md §7): the file is corrupt; re-copy or re-press it")))?;
-        let mut held = vec![0; table_bytes as usize];
-        Span {
-            at: span.at + start,
-            ..span.clone()
-        }
-        .read_exact(&mut held)?;
-        let table = crate::chunks::table(&held, size, w, rows.len(), label)?;
+        let table = crate::chunks::table(&span.range((start, size))?, size, w, rows.len(), label)?;
         crate::chunks::agree(record, &table, &rows, samples, label)?;
         let table = Arc::new(table);
         if let Some(place) = place.filter(|_| keep) {
-            self.tables
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(place, table.clone());
+            lock(&self.tables).insert(place, table.clone());
         }
         Ok(table)
     }
@@ -631,17 +617,10 @@ impl Reader {
         kind: &str,
         label: &str,
     ) -> Result<ArrayChunks<'_>> {
-        let (part, span) = self.part(record, label)?;
-        let table = self.table(record, kind, label, &span, false).map_err(|e| {
-            if part.changed() {
-                changed(&self.path)
-            } else {
-                e
-            }
-        })?;
+        let span = self.placed(record, label)?;
+        let table = self.unless_changed(self.table(record, kind, label, &span, false))?;
         Ok(ArrayChunks {
-            path: &self.path,
-            part,
+            reader: self,
             span,
             table,
             label: label.into(),
@@ -663,28 +642,22 @@ impl Reader {
         let (first, chunks) = (wanted.start, wanted.len());
         let placed = arrays
             .iter()
-            .map(|(record, _, label, _)| self.part(record, label))
+            .map(|(record, _, label, _)| self.placed(record, label))
             .collect::<Result<Vec<_>>>()?;
         // With no chunk to read a table with (a file of no rows, or no rows wanted), each is checked all the same.
-        for ((record, kind, label, _), (part, span)) in
-            arrays.iter().zip(&placed).filter(|_| chunks == 0)
-        {
-            self.table(record, kind, label, span, keep).map_err(|e| {
-                if part.changed() {
-                    changed(&self.path)
-                } else {
-                    e
-                }
-            })?;
+        if chunks == 0 {
+            for ((record, kind, label, _), span) in arrays.iter().zip(&placed) {
+                self.unless_changed(self.table(record, kind, label, span, keep))?;
+            }
         }
         let tables: Vec<Mutex<Option<Arc<Table>>>> =
             arrays.iter().map(|_| Mutex::new(None)).collect();
         let work = |at: usize| {
             let (a, k) = (at / chunks, first + at % chunks);
-            let ((record, kind, label, n), (part, span)) = (&arrays[a], &placed[a]);
+            let ((record, kind, label, n), span) = (&arrays[a], &placed[a]);
             let read = || -> Result<(usize, usize, Vec<u8>, Option<usize>)> {
                 let table = {
-                    let mut held = tables[a].lock().unwrap_or_else(|e| e.into_inner());
+                    let mut held = lock(&tables[a]);
                     match held.as_ref() {
                         Some(table) => table.clone(),
                         None => held
@@ -692,14 +665,7 @@ impl Reader {
                             .clone(),
                     }
                 };
-                let (from, to) = table.span(k);
-                let mut frames = vec![0; (to - from) as usize];
-                Span {
-                    at: span.at + from,
-                    end: span.at + to,
-                    ..span.clone()
-                }
-                .read_exact(&mut frames)?;
+                let frames = span.range(table.span(k))?;
                 let count = |k: usize| {
                     k.checked_sub(first)
                         .and_then(|at| n.get(at))
@@ -715,13 +681,7 @@ impl Reader {
                     (k == first).then(|| crate::chunks::decoded(&table, wanted.clone(), &count)),
                 ))
             };
-            read().map_err(|e| {
-                if part.changed() {
-                    changed(&self.path)
-                } else {
-                    e
-                }
-            })
+            self.unless_changed(read())
         };
         crate::parallel::ordered(
             arrays.len() * chunks,
@@ -730,7 +690,7 @@ impl Reader {
             |(a, k, values, bytes)| {
                 // Every chunk wanted of the array is read: none needs its table again.
                 if k + 1 == wanted.end {
-                    *tables[a].lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    *lock(&tables[a]) = None;
                 }
                 each(a, k, values, bytes)
             },
@@ -794,33 +754,9 @@ impl Reader {
         names: &[String],
         rows: Option<(usize, usize)>,
     ) -> Result<Vec<Option<Held>>> {
-        // `sample` and `entry` are arrays of every file, of a kind the format gives (docs/FORMAT.md §3).
-        let row = |name: &str| {
-            [("sample", "i4"), ("entry", "i8")]
-                .into_iter()
-                .find(|(which, _)| *which == name)
-        };
-        let places: Vec<String> = names
-            .iter()
-            .map(|name| {
-                if row(name).is_some() {
-                    format!("data.{name}")
-                } else {
-                    format!("data.cols[{name:?}]")
-                }
-            })
-            .collect();
-        let records: Vec<Option<&Value>> = names
-            .iter()
-            .map(|name| {
-                if row(name).is_some() {
-                    Some(&self.data()[name.as_str()])
-                } else {
-                    self.record(name)
-                }
-            })
-            .collect();
-        if records.iter().all(Option::is_none) {
+        let stored: Vec<Option<(&Value, String)>> =
+            names.iter().map(|name| self.stored(name)).collect();
+        if stored.iter().all(Option::is_none) {
             return Ok(vec![None; names.len()]);
         }
         if let Some((from, to)) = rows {
@@ -839,52 +775,27 @@ impl Reader {
             Self::rows_of(read),
             read.iter().map(|c| c.2 - c.1 + 1).collect::<Vec<_>>(),
         );
-        // The flat columns' arrays and the list columns' offsets, then the list columns' content.
-        // Each column asked for, and its array among `arrays`: list columns that share one offsets
-        // array (docs/FORMAT.md §7) read it once.
+        // The flat columns' arrays and the list columns' offsets first, then the list columns'
+        // content. `owner` is each column asked for and its array among `arrays`: list columns that
+        // share one offsets array (docs/FORMAT.md §7) read it once.
         let (mut arrays, mut owner): (Vec<Whole>, Vec<(usize, usize)>) = (Vec::new(), Vec::new());
-        for (index, (record, place)) in records
-            .iter()
-            .zip(&places)
-            .enumerate()
-            .filter_map(|(i, (r, p))| Some((i, (r.as_ref()?, p))))
-        {
-            let jagged = record["kind"] == "jagged";
-            let offsets = &record["offsets"];
-            let shared = jagged && offsets["size"].as_u64() > Some(0);
-            if let Some(a) = arrays
-                .iter()
-                .position(|(held, ..)| shared && *held == offsets)
-            {
-                owner.push((index, a));
+        let mut stitched: Vec<Option<Stitched>> = Vec::new();
+        for (index, stored) in stored.iter().enumerate() {
+            let Some((record, place)) = stored else {
                 continue;
+            };
+            let kind = match names[index].as_str() {
+                "sample" => "i4",
+                "entry" => "i8",
+                _ => text(record, place, "kind")?,
+            };
+            let array = by_row(&mut arrays, (record, place, kind), &per, &more);
+            owner.push((index, array));
+            if array == stitched.len() {
+                stitched.push((kind == "jagged").then(|| Stitched::new(true)));
             }
-            owner.push((index, arrays.len()));
-            arrays.push(match jagged {
-                true => (
-                    offsets,
-                    "i8",
-                    format!("{place}.offsets"),
-                    (&more[..]).into(),
-                ),
-                false => (
-                    *record,
-                    match row(&names[index]) {
-                        Some((_, kind)) => kind,
-                        None => text(record, place, "kind")?,
-                    },
-                    place.clone(),
-                    (&per[..]).into(),
-                ),
-            });
         }
         let mut held: Vec<Option<Held>> = vec![None; names.len()];
-        let mut stitched: Vec<Option<Stitched>> = arrays
-            .iter()
-            .map(|(_, kind, label, _)| {
-                (label.ends_with(".offsets") && *kind == "i8").then(|| Stitched::new(true))
-            })
-            .collect();
         let mut bytes: Vec<Vec<u8>> = arrays.iter().map(|_| Vec::new()).collect();
         self.each_chunks(&arrays, wanted.clone(), &mut |a, _, values, whole| {
             match &mut stitched[a] {
@@ -903,7 +814,9 @@ impl Reader {
             .map(|s| s.as_mut().and_then(|s| s.kept.take()).map(Arc::new))
             .collect();
         for (index, a) in &owner {
-            let (record, place) = (records[*index].unwrap_or(&Value::Null), &places[*index]);
+            let Some((record, place)) = &stored[*index] else {
+                continue;
+            };
             let Some(offsets) = &stitched[*a] else {
                 held[*index] = Some(Held {
                     kind: arrays[*a].1.to_owned(),
@@ -940,15 +853,15 @@ impl Reader {
         })?;
         // Rows that end within a chunk are cut from the chunks read: whole chunks are handed on as read.
         if let Some((from, to)) = rows.filter(|rows| *rows != (first, end)) {
-            // Offsets shared as read stay one allocation, cut once.
-            let mut cut: Vec<Cut> = Vec::new();
+            // Offsets shared as read stay one allocation, cut once: each as read, and as cut.
+            let mut cut: Vec<[Arc<Vec<usize>>; 2]> = Vec::new();
             for column in held.iter_mut().flatten() {
                 let read = column.offsets.clone();
                 *column = column.rows(from - first, to - first)?;
-                if let Some(read) = read {
-                    match cut.iter().find(|(known, _)| Arc::ptr_eq(known, &read)) {
-                        Some((_, shared)) => column.offsets = shared.clone(),
-                        None => cut.push((read, column.offsets.clone())),
+                if let (Some(read), Some(offsets)) = (read, &mut column.offsets) {
+                    match cut.iter().find(|[known, _]| Arc::ptr_eq(known, &read)) {
+                        Some([_, shared]) => *offsets = shared.clone(),
+                        None => cut.push([read, offsets.clone()]),
                     }
                 }
             }
@@ -956,25 +869,13 @@ impl Reader {
         Ok(held)
     }
 
-    /// One array of `kind`, whole: its chunks' values, in order.
-    pub(super) fn array(
-        &self,
-        record: &Value,
-        kind: &str,
-        label: &str,
-        n: &[usize],
-    ) -> Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        self.each_chunks(
-            &[(record, kind, label.to_owned(), n.into())],
-            None,
-            &mut |_, _, values, whole| {
-                bytes.reserve(whole.unwrap_or(0));
-                bytes.extend_from_slice(&values);
-                Ok(())
-            },
-        )?;
-        Ok(bytes)
+    /// The record of column `name` where the file stores it, and its place in the header;
+    /// `sample` and `entry` are arrays of every file (docs/FORMAT.md §3).
+    fn stored(&self, name: &str) -> Option<(&Value, String)> {
+        match name {
+            "sample" | "entry" => Some((&self.data()[name], format!("data.{name}"))),
+            _ => Some((self.record(name)?, format!("data.cols[{name:?}]"))),
+        }
     }
 
     /// Each chunk's rows.
@@ -1005,66 +906,35 @@ impl Reader {
 
     /// Rows `from..to`'s indices into `data.samples`.
     pub fn sample_slice(&self, from: usize, to: usize) -> Result<Vec<i32>> {
-        let bytes = self
-            .together(&["sample".into()], Some((from, to)))?
-            .pop()
-            .flatten()
-            .map(|held| held.bytes)
-            .unwrap_or_default();
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|v| i32::from_le_bytes(*v))
-            .collect())
+        self.numbers("sample", Some((from, to)), i32::from_le_bytes)
     }
 
     /// Rows `from..to`'s entry numbers in their source trees.
     pub fn entry_slice(&self, from: usize, to: usize) -> Result<Vec<i64>> {
-        let bytes = self
-            .together(&["entry".into()], Some((from, to)))?
-            .pop()
-            .flatten()
-            .map(|held| held.bytes)
-            .unwrap_or_default();
-        Ok(bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|v| i64::from_le_bytes(*v))
-            .collect())
+        self.numbers("entry", Some((from, to)), i64::from_le_bytes)
     }
 
     /// Each row's index into `data.samples`.
     pub fn sample(&self) -> Result<Vec<i32>> {
-        let bytes = self.array(
-            &self.data()["sample"],
-            "i4",
-            "data.sample",
-            &Self::rows_of(&self.chunks()?),
-        )?;
-        Ok(bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|v| i32::from_le_bytes(*v))
-            .collect())
+        self.numbers("sample", None, i32::from_le_bytes)
     }
 
     /// Each row's entry number in its source tree.
     pub fn entry(&self) -> Result<Vec<i64>> {
-        let bytes = self.array(
-            &self.data()["entry"],
-            "i8",
-            "data.entry",
-            &Self::rows_of(&self.chunks()?),
-        )?;
-        Ok(bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|v| i64::from_le_bytes(*v))
-            .collect())
+        self.numbers("entry", None, i64::from_le_bytes)
+    }
+
+    /// The values of `sample` or `entry`, all of them or those of `rows`, each of `W` bytes that
+    /// `value` reads.
+    fn numbers<T, const W: usize>(
+        &self,
+        name: &str,
+        rows: Option<(usize, usize)>,
+        value: fn([u8; W]) -> T,
+    ) -> Result<Vec<T>> {
+        let held = self.together(&[name.to_owned()], rows)?.pop().flatten();
+        let bytes = held.map(|held| held.bytes).unwrap_or_default();
+        Ok(bytes.as_chunks().0.iter().map(|v| value(*v)).collect())
     }
 
     /// Read one row column, stored or derived (worked out and checked), or `sample` or `entry`; `None` when there is none.

@@ -391,7 +391,7 @@ type Held = (u64, (u64, u64), std::thread::ThreadId, Vec<File>);
 /// The files this program holds locked (see `Locked`).
 fn held() -> std::sync::MutexGuard<'static, Vec<Held>> {
     static HELD: std::sync::Mutex<Vec<Held>> = std::sync::Mutex::new(Vec::new());
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    crate::parallel::lock(&HELD)
 }
 
 /// Take the lock `token` out of the files this program holds, closing the descriptors it kept.
@@ -576,18 +576,12 @@ fn opens(header: &Value, path: &Path, advice: &str, given: Option<&str>) -> Resu
     }
 }
 
-/// The text `header` is written as, and its length, refused unless every reader opens it, with `advice` when it is too long.
-fn checked_text(header: &Value, advice: &str) -> Result<(Vec<u8>, u32)> {
-    let text = serde_json::to_vec(header)?;
-    let length = crate::write::length(text.len(), advice)?;
-    crate::rvr::checked_to_write(&text)?;
-    Ok((text, length))
-}
-
 /// The tail `header` is written as (its text, length and magic), refused unless every reader opens
 /// it, with `advice` when it is too long.
 fn opening(header: &Value, advice: &str) -> Result<Vec<u8>> {
-    let (mut bytes, length) = checked_text(header, advice)?;
+    let mut bytes = serde_json::to_vec(header)?;
+    let length = crate::write::length(bytes.len(), advice)?;
+    crate::rvr::checked_to_write(&bytes)?;
     bytes.reserve_exact(12);
     bytes.extend_from_slice(&length.to_le_bytes());
     bytes.extend_from_slice(crate::rvr::MAGIC);
@@ -639,52 +633,38 @@ fn without<'k>(text: &[u8], keys: &[&'k str]) -> std::result::Result<Without, Op
         .iter()
         .map(|m| crate::json::name(&text[m.name.clone()]))
         .collect();
-    let held = |key: &str| {
-        members
-            .iter()
-            .zip(&names)
-            .filter(|(_, name)| *name == key)
-            .map(|(m, _)| m.value.clone())
-            .collect::<Vec<_>>()
-    };
-    let cuts: Cuts = keys
-        .iter()
-        .map(|&key| {
-            Some(held(key))
-                .filter(|cut| !cut.is_empty())
-                .ok_or(Some(key))
-        })
-        .collect::<std::result::Result<_, _>>()?;
-    let at = keys
-        .first()
-        .and_then(|key| names.iter().position(|name| name == key))
-        .unwrap_or_default();
-    let named: Vec<bool> = names
-        .iter()
-        .map(|name| keys.contains(&name.as_str()))
-        .collect();
-    let mut out = text.to_vec();
-    for (m, _) in members.iter().zip(&named).filter(|(_, named)| **named) {
-        out[m.name.start..m.value.end]
-            .iter_mut()
-            .filter(|b| **b != b'\n')
-            .for_each(|b| *b = b' ');
+    let mut cuts = Cuts::new();
+    for &key in keys {
+        let held = members.iter().zip(&names).filter(|(_, name)| *name == key);
+        let cut: Vec<_> = held.map(|(member, _)| member.value.clone()).collect();
+        if cut.is_empty() {
+            return Err(Some(key));
+        }
+        cuts.push(cut);
     }
+    let place = |key: &&str| names.iter().position(|name| name == key);
+    let at = keys.first().and_then(place).unwrap_or_default();
+    let mut out = text.to_vec();
     // Every comma goes, and one comes back after each member kept but the last.
-    members
-        .iter()
-        .filter_map(|m| m.comma)
-        .for_each(|at| out[at] = b' ');
-    let kept: Vec<&crate::json::Member> = members
-        .iter()
-        .zip(&named)
-        .filter(|(_, named)| !**named)
-        .map(|(m, _)| m)
-        .collect();
-    kept.iter()
-        .take(kept.len().saturating_sub(1))
-        .filter_map(|m| m.comma)
-        .for_each(|at| out[at] = b',');
+    let mut commas = Vec::new();
+    for (member, name) in members.iter().zip(&names) {
+        if let Some(comma) = member.comma {
+            out[comma] = b' ';
+        }
+        if !keys.contains(&name.as_str()) {
+            commas.push(member.comma);
+            continue;
+        }
+        for byte in &mut out[member.name.start..member.value.end] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    commas.pop();
+    for comma in commas.into_iter().flatten() {
+        out[comma] = b',';
+    }
     Ok((out, cuts, at))
 }
 
@@ -891,9 +871,7 @@ impl<'a> Change<'a> {
 
     /// The records of `derived` under `header`, from the arrays packed so far (one the file has is kept).
     pub fn derived(&self, header: &Value, derived: &[(String, String)]) -> Result<Vec<Value>> {
-        let before = self.header["derived"]["columns"]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice);
+        let before = crate::rvr::items(&self.header["derived"]["columns"]);
         let file = crate::rvr::Reader::laid(
             &self.locked.path,
             self.file().clone(),
@@ -1040,11 +1018,7 @@ pub(crate) fn staged(locked: &Locked, suffix: &str) -> Result<(PathBuf, File)> {
 
 /// Why the file at `path` cannot be changed when its folder may not be written, where `what` goes first.
 fn shut(path: &Path, what: &str) -> String {
-    let folder = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    format!("{} cannot be changed: its folder may not be written, and {what} is written there first: give yourself the right to write it (chmod u+w {}, if it is yours), or copy the file to a folder you may write, and change the copy", path.display(), folder.display())
+    format!("{} cannot be changed: its folder may not be written, and {what} is written there first: give yourself the right to write it (chmod u+w {}, if it is yours), or copy the file to a folder you may write, and change the copy", path.display(), folder(path).display())
 }
 
 impl Drop for Change<'_> {
@@ -1127,21 +1101,18 @@ fn put_back(
     };
     let restored = match parsed(&kept) {
         Some(journaled) => {
-            let restored = match settled(file, path, &journaled, &can)? {
-                Restored::Finished if unfinished => can().map(|()| Restored::PutBack)?,
-                restored => restored,
-            };
-            if restored == Restored::Finished {
-                file.sync_all().map_err(|e| crate::about(path, e.into()))?;
+            let finished = finished(file, path, &journaled)? && !unfinished;
+            if !finished {
+                can()?;
+                write_at(file, journaled.tail, journaled.start)
+                    .and_then(|()| file.set_len(journaled.size))
+                    .map_err(|e| crate::about(path, e.into()))?;
             }
-            if restored == Restored::PutBack {
-                let (_, size, start, _, tail, _) = journaled;
-                let put = write_at(file, tail, start)
-                    .and_then(|()| file.set_len(size))
-                    .and_then(|()| file.sync_all());
-                put.map_err(|e| crate::about(path, e.into()))?;
+            file.sync_all().map_err(|e| crate::about(path, e.into()))?;
+            match finished {
+                true => Restored::Finished,
+                false => Restored::PutBack,
             }
-            restored
         }
         None => Restored::LetGo,
     };
@@ -1150,93 +1121,91 @@ fn put_back(
     Ok(restored)
 }
 
-/// Whether the file at `path` (`file`) is the one `journaled` is of, a change to it cut short, to
-/// be put back once `can` lets it be written (`PutBack`), or finished (`Finished`); else refused.
-fn settled(
-    file: &File,
-    path: &Path,
-    (name, size, start, after, tail, new): &Kept,
-    can: impl Fn() -> Result<()>,
-) -> Result<Restored> {
+/// Whether the change `journaled` is of had finished, all but letting its journal go, rather than
+/// been cut short; refused when the file at `path` (`file`) is not the one it is of.
+fn finished(file: &File, path: &Path, journaled: &Journaled) -> Result<bool> {
+    let Journaled {
+        name,
+        size,
+        start,
+        after,
+        tail,
+        new,
+    } = *journaled;
     let (shown, beside) = (path.display(), journal(path));
     let refused = || {
         invalid(format!("{} is not of this {shown} ({shown} was replaced since a change to it was cut short): remove {} if {shown} is the file you want", beside.display(), beside.display()))
     };
-    let length = file.metadata()?.len();
-    let Some(new) = new else {
-        // A change that adds arrays is named by the bytes before its tail (its length after, 2^64 - 1, bounds nothing).
-        if length < *start
-            || length > (*size).max(*after)
-            || named(file, *start)?.as_slice() != *name
-        {
-            return Err(refused());
-        }
-        can()?;
-        return Ok(Restored::PutBack);
+    // A change that writes only a header leaves the file between its two lengths; one that adds
+    // arrays leaves the bytes before its tail at least, and its length after, 2^64 - 1, bounds nothing.
+    let shortest = if new.is_some() {
+        size.min(after)
+    } else {
+        start
     };
-    // A change that writes only a header leaves the file between its two lengths, each byte of its
-    // tail the old tail's, the new one's, or 0 past the shorter length (a page a crash did not keep,
-    // as the change or its putting back grew the file).
-    if length < (*size).min(*after)
-        || length > (*size).max(*after)
-        || named(file, *start)?.as_slice() != *name
-    {
+    let length = file.metadata()?.len();
+    if length < shortest || length > size.max(after) || named(file, start)?.as_slice() != name {
         return Err(refused());
     }
+    let Some(new) = new else {
+        return Ok(false);
+    };
     let mut now = vec![0; (length - start) as usize];
-    read_at(file, &mut now, *start).map_err(|e| crate::about(path, e.into()))?;
-    if now == *new {
-        return Ok(Restored::Finished);
-    }
+    read_at(file, &mut now, start).map_err(|e| crate::about(path, e.into()))?;
+    // Cut short, each byte of its tail is the old tail's, the new one's, or 0 past the shorter
+    // length (a page a crash did not keep, as the change or its putting back grew the file).
     let torn = now.iter().enumerate().all(|(at, byte)| {
         tail.get(at) == Some(byte)
             || new.get(at) == Some(byte)
-            || (*byte == 0 && start + at as u64 >= (*size).min(*after))
+            || (*byte == 0 && start + at as u64 >= shortest)
     });
-    if !torn {
-        return Err(refused());
+    match torn {
+        true => Ok(now == new),
+        false => Err(refused()),
     }
-    can()?;
-    Ok(Restored::PutBack)
 }
 
-/// A journal read: the SHA-256 of the bytes before its file's tail, the file's old length, where
-/// its tail began, its length after the change (2^64 - 1 when it adds arrays), the old tail, and
-/// the new one when it writes only a header.
-type Kept<'a> = (&'a [u8], u64, u64, u64, &'a [u8], Option<&'a [u8]>);
+/// A journal read.
+struct Journaled<'a> {
+    /// The SHA-256 of the bytes before its file's tail, which name the file.
+    name: &'a [u8],
+    /// The file's length before the change, and where its tail began.
+    size: u64,
+    start: u64,
+    /// Its length after the change: 2^64 - 1 when the change adds arrays.
+    after: u64,
+    /// The tail before the change, and the one after it when the change writes only a header.
+    tail: &'a [u8],
+    new: Option<&'a [u8]>,
+}
 
 /// What a journal holds, when it checks out.
-fn parsed(kept: &[u8]) -> Option<Kept<'_>> {
+fn parsed(kept: &[u8]) -> Option<Journaled<'_>> {
     let n = kept.len().checked_sub(32).filter(|n| *n >= 64)?;
     let (body, sum) = kept.split_at(n);
     if &body[..8] != MAGIC || Sha256::digest(body).as_slice() != sum {
         return None;
     }
     let number = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap_or_default());
-    let (size, start, after, name, tails) = (
-        number(8),
-        number(16),
-        number(24),
-        &body[32..64],
-        &body[64..],
-    );
+    let (size, start, after, tails) = (number(8), number(16), number(24), &body[64..]);
+    let only_header = after != u64::MAX;
     let old = usize::try_from(size.checked_sub(start)?).ok()?;
-    let new = match after {
-        u64::MAX => 0,
-        after => usize::try_from(after.checked_sub(start)?).ok()?,
+    let new = match only_header {
+        true => usize::try_from(after.checked_sub(start)?).ok()?,
+        false => 0,
     };
     if tails.len() != old.checked_add(new)? {
         return None;
     }
     let (tail, new) = tails.split_at(old);
-    Some((
-        name,
+    Some(Journaled {
+        name: &body[32..64],
         size,
         start,
         after,
         tail,
-        (after != u64::MAX).then_some(new),
-    ))
+        new: only_header.then_some(new),
+    })
 }
 
 /// The SHA-256 of the up to 65,536 bytes of `file` before `start`, its tail's first byte: bytes a
@@ -1267,13 +1236,16 @@ pub(crate) fn ids(held: &std::fs::Metadata) -> (u64, u64) {
     }
 }
 
+/// The folder `path` is in: `.` for a name alone.
+pub fn folder(path: &Path) -> &Path {
+    path.parent()
+        .filter(|folder| !folder.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
 /// Make the entries of the folder `path` is in durable, as far as the system lets it.
 pub(crate) fn synced(path: &Path) {
-    let folder = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let _ = File::open(folder).and_then(|f| f.sync_all());
+    let _ = File::open(folder(path)).and_then(|f| f.sync_all());
 }
 
 /// In a debug build, stop the process after step `step` of a change when `RVR_STOP_CHANGE` asks,

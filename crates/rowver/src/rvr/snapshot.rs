@@ -159,10 +159,8 @@ pub(super) fn validate(made: &Value) -> Result<()> {
 
 /// The columns the recipe pressed, in order.
 pub(super) fn pressed(made: &Value) -> Vec<&str> {
-    made["recipe"]["columns"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    super::items(&made["recipe"]["columns"])
+        .iter()
         .filter_map(Value::as_str)
         .collect()
 }

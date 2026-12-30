@@ -3,9 +3,10 @@
 //! title and totals; the lock resolved from the samples.toml; the samples, labels, files, trees,
 //! UUIDs, entries and metadata against the lock.
 
+use super::columns::{form, form_shown};
 use super::facts::{same, Numbers};
 use super::identity::Reads;
-use super::MEND;
+use super::{items, MEND};
 use crate::choice::Events;
 use crate::study::lock::{self, Lock};
 use crate::{invalid, Result};
@@ -43,27 +44,28 @@ pub(super) fn validate(header: &Value, reads: &Reads) -> Result<Vec<bool>> {
     if recipe.title.as_deref() != made.get("title").and_then(Value::as_str) {
         return Err(invalid(format!("made.title is {}, and it is the recipe's title, there exactly when the recipe sets one (docs/FORMAT.md §6): {MEND}", made.get("title").unwrap_or(&Value::Null))));
     }
-    let one_line = |p: crate::study::Problems| p.to_string().replace('\n', "; ");
+    let refused = |what: &str, p: crate::study::Problems| {
+        invalid(format!(
+            "{what}: {}. {MEND}",
+            p.to_string().replace('\n', "; ")
+        ))
+    };
     let toml_text = made["samples"]["text"].as_str().unwrap_or_default();
     crate::study::samples::read(toml_text).map_err(|p| {
-        invalid(format!(
-            "made.samples.text is not a samples.toml docs/SPEC.md §3 accepts: {}. {MEND}",
-            one_line(p)
-        ))
+        refused(
+            "made.samples.text is not a samples.toml docs/SPEC.md §3 accepts",
+            p,
+        )
     })?;
     let lock_text = made["lock"]["text"].as_str().unwrap_or_default();
     let lock = Lock::read(lock_text).map_err(|p| {
-        invalid(format!(
-            "made.lock.text is not a samples.lock docs/FORMAT.md §6.3 accepts: {}. {MEND}",
-            one_line(p)
-        ))
+        refused(
+            "made.lock.text is not a samples.lock docs/FORMAT.md §6.3 accepts",
+            p,
+        )
     })?;
-    lock::agree(toml_text, &lock).map_err(|p| {
-        invalid(format!(
-            "made.lock.text was not resolved from made.samples.text: {}. {MEND}",
-            one_line(p)
-        ))
-    })?;
+    lock::agree(toml_text, &lock)
+        .map_err(|p| refused("made.lock.text was not resolved from made.samples.text", p))?;
     samples(header, &lock, &recipe, reads)?;
     columns(data, &lock, &recipe)?;
     Ok(recipe
@@ -76,7 +78,7 @@ pub(super) fn validate(header: &Value, reads: &Reads) -> Result<Vec<bool>> {
 /// Check `data` and `made.files` against the lock, sample by sample.
 fn samples(header: &Value, lock: &Lock, recipe: &Recipe, reads: &Reads) -> Result<()> {
     let (data, made) = (&header["data"], &header["made"]);
-    let held = data["samples"].as_array().map_or(&[][..], Vec::as_slice);
+    let held = items(&data["samples"]);
     let names = |samples: Vec<(&str, &str)>| {
         samples
             .iter()
@@ -102,17 +104,12 @@ fn samples(header: &Value, lock: &Lock, recipe: &Recipe, reads: &Reads) -> Resul
         return Err(invalid(format!("data.samples holds {}, and it holds the lock's samples, in its order, with their names and labels: {} (docs/FORMAT.md §3): {MEND}", names(file_samples), names(lock_samples))));
     }
     let totals: Vec<&str> = recipe.totals.iter().map(|t| t.name.as_str()).collect();
-    let holed = header["made"]["files"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .any(|(_, s)| {
-            s["files"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .any(|(_, f)| f.get("holes").is_some())
-        });
+    let file_has = |sample: &Value, key: &str| {
+        let files = sample["files"].as_object();
+        files.is_some_and(|files| files.values().any(|file| file.get(key).is_some()))
+    };
+    let sources = made["files"].as_object();
+    let holed = sources.is_some_and(|s| s.values().any(|sample| file_has(sample, "holes")));
     for locked in &lock.samples {
         let name = locked.name.as_str();
         if let Some(total) = totals.iter().find(|t| locked.metadata.contains_key(**t)) {
@@ -135,10 +132,8 @@ fn samples(header: &Value, lock: &Lock, recipe: &Recipe, reads: &Reads) -> Resul
             }
             _ => locked.files.iter().collect(),
         };
-        let paths: Vec<&str> = data["files"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let paths: Vec<&str> = items(&data["files"])
+            .iter()
             .filter(|f| f["sample"] == name)
             .filter_map(|f| f["path"].as_str())
             .collect();
@@ -211,11 +206,7 @@ fn samples(header: &Value, lock: &Lock, recipe: &Recipe, reads: &Reads) -> Resul
         if super::whole_count(&metadata["events_total"]) != Some(locked.events_total) {
             return Err(invalid(format!("{place}.metadata.events_total is {}, and it is the entries of all the sample's files in the lock, {} (docs/FORMAT.md §5): {MEND}", metadata["events_total"], locked.events_total)));
         }
-        let read_any = source["files"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .any(|(_, f)| f.get("totals").is_some());
+        let read_any = file_has(source, "totals");
         for total in totals.iter().filter(|_| !read_any) {
             let at = format!("{place}.metadata.{total}");
             if super::identity::total(&metadata[*total], &at)? != 0.0 {
@@ -249,31 +240,80 @@ impl Columns for Branches<'_> {
     }
 }
 
-/// Problems found in several samples alike, each said once with the samples it was found in.
-#[derive(Default)]
-struct Found(Vec<(String, Vec<String>)>);
+/// A kind and shape, with the sample and file it was found in.
+type Where<'a> = ((Kind, bool), &'a str, &'a str);
 
-impl Found {
-    /// `said` of `sample`.
-    fn add(&mut self, said: String, sample: &str) {
-        match self.0.iter_mut().find(|(was, _)| *was == said) {
-            Some((_, samples)) if samples.iter().any(|s| s == sample) => {}
-            Some((_, samples)) => samples.push(sample.to_owned()),
-            None => self.0.push((said, vec![sample.to_owned()])),
+/// What working some columns out over every sample finds: the kind and shape of each, and problems.
+struct Findings<'a> {
+    /// Problems said once, whatever samples they are of.
+    said: Vec<String>,
+    /// Problems found in several samples alike, each said once with the samples it was found in.
+    shared: Vec<(String, Vec<String>)>,
+    /// Each column's kind and shape as first found, and whether another has been found since.
+    seen: Vec<(Option<Where<'a>>, bool)>,
+}
+
+impl<'a> Findings<'a> {
+    /// Nothing found yet of `columns` columns, `said` aside.
+    fn new(columns: usize, said: Vec<String>) -> Self {
+        Findings {
+            said,
+            shared: Vec::new(),
+            seen: vec![(None, false); columns],
         }
     }
 
-    /// One a line, each naming its samples, as `within` says for one sample or for several.
-    fn lines(&self, within: &dyn Fn(&str, bool) -> String) -> Vec<String> {
-        self.0
-            .iter()
-            .map(|(said, samples)| {
-                format!(
-                    "{said} ({})",
-                    within(&samples.join(", "), samples.len() > 1)
-                )
-            })
-            .collect()
+    /// Say `problem` of `sample`.
+    fn say(&mut self, problem: String, sample: &str) {
+        match self.shared.iter_mut().find(|(was, _)| *was == problem) {
+            Some((_, samples)) if samples.iter().any(|s| s == sample) => {}
+            Some((_, samples)) => samples.push(sample.to_owned()),
+            None => self.shared.push((problem, vec![sample.to_owned()])),
+        }
+    }
+
+    /// Column `at` found as `kind` in file `path` of `sample`: where it was found as another, the first time it is.
+    fn found(
+        &mut self,
+        at: usize,
+        kind: (Kind, bool),
+        sample: &'a str,
+        path: &'a str,
+    ) -> Option<Where<'a>> {
+        match &mut self.seen[at] {
+            (held @ None, _) => *held = Some((kind, sample, path)),
+            (Some(first), mixed) if first.0 != kind && !*mixed => {
+                *mixed = true;
+                return Some(*first);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Each column's kind and shape as first found (`f8` for one never found), or every problem,
+    /// one a line; what each was worked out over is `one` for one sample, `many` for several.
+    fn finish(mut self, one: &str, many: &str) -> Result<Vec<(Kind, bool)>> {
+        for (problem, samples) in &self.shared {
+            let names = samples.join(", ");
+            self.said.push(match samples.len() {
+                1 => format!("{problem} (sample {names}, over {one})"),
+                _ => format!("{problem} (samples {names}, over {many})"),
+            });
+        }
+        if !self.said.is_empty() {
+            return Err(invalid(self.said.join("\n")));
+        }
+        let first = |(held, _): (Option<Where>, bool)| held.map_or((Kind::F8, false), |w| w.0);
+        Ok(self.seen.into_iter().map(first).collect())
+    }
+}
+
+/// `text` ended as a sentence is.
+fn sentence(text: &str) -> String {
+    match text.ends_with(['.', '?']) {
+        true => text.to_owned(),
+        false => format!("{text}."),
     }
 }
 
@@ -309,7 +349,7 @@ fn paths(sample: &lock::Sample, every: bool) -> Vec<&str> {
 }
 
 /// A kind and shape in words: `f4`, or `a list of f4`.
-fn shape(kind: Kind, listed: bool) -> String {
+fn shape((kind, listed): (Kind, bool)) -> String {
     if listed {
         format!("a list of {}", kind.name())
     } else {
@@ -317,56 +357,15 @@ fn shape(kind: Kind, listed: bool) -> String {
     }
 }
 
-/// A kind and shape, with the sample and file it was found in.
-type Where<'a> = (Kind, bool, &'a str, &'a str);
-
-/// Each column's kind and shape as first found, and whether another has been found since.
-struct Seen<'a>(Vec<(Option<Where<'a>>, bool)>);
-
-impl<'a> Seen<'a> {
-    /// Nothing found yet of `columns` columns.
-    fn new(columns: usize) -> Self {
-        Seen(vec![(None, false); columns])
-    }
-
-    /// Column `at` found as `kind` in file `path` of `sample`: where it was found as another, the first time it is.
-    fn found(
-        &mut self,
-        at: usize,
-        kind: (Kind, bool),
-        sample: &'a str,
-        path: &'a str,
-    ) -> Option<Where<'a>> {
-        match &mut self.0[at] {
-            (held @ None, _) => *held = Some((kind.0, kind.1, sample, path)),
-            (Some(first), mixed) if (first.0, first.1) != kind && !*mixed => {
-                *mixed = true;
-                return Some(*first);
-            }
-            _ => {}
-        }
-        None
-    }
-
-    /// Each column's kind and shape as first found (`f8` for one never found).
-    fn kinds(self) -> Vec<(Kind, bool)> {
-        self.0
-            .into_iter()
-            .map(|(held, _)| held.map_or((Kind::F8, false), |(kind, listed, _, _)| (kind, listed)))
-            .collect()
-    }
-}
-
 /// Each `[columns]` column's kind and whether it is a list per row over every sample's branch list; every problem, one a line.
 pub fn kinds(recipe: &Recipe, lock: &Lock) -> Result<Vec<(Kind, bool)>> {
-    let mut said = defines_apart(recipe, lock);
-    let clashes = !said.is_empty();
+    let clashing = defines_apart(recipe, lock);
+    let clashes = !clashing.is_empty();
     let every = reads_file(recipe);
-    let mut found = Found::default();
-    let mut seen = Seen::new(recipe.columns.len());
+    let mut findings = Findings::new(recipe.columns.len(), clashing);
     for sample in &lock.samples {
         let Some(list) = lock.branches_of(sample) else {
-            said.push(format!(
+            findings.said.push(format!(
                 "samples.lock sample {:?} names a branch list it does not hold: resolve again",
                 sample.name
             ));
@@ -387,6 +386,7 @@ pub fn kinds(recipe: &Recipe, lock: &Lock) -> Result<Vec<(Kind, bool)>> {
             let mut metadata: BTreeMap<String, Constant> = super::derived::fields(&sample.metadata);
             metadata.insert("file".into(), Constant::Text(path.to_owned()));
             let scope = Scope::new(&branches, &metadata, &recipe.defines);
+            let mut problems = Vec::new();
             let mut fails = |what: String, e: rvr_recipe::Error| {
                 // A defined name a branch has too is said once, above, not again where it is used.
                 if clashes && e.clash() {
@@ -398,7 +398,7 @@ pub fn kinds(recipe: &Recipe, lock: &Lock) -> Result<Vec<(Kind, bool)>> {
                     .and_then(|name| list.list.iter().find(|b| b.name == name && b.why.is_some()))
                 {
                     let why = b.why.as_deref().unwrap_or_default();
-                    return found.add(format!("{what}: {} is a branch of a type rvr cannot read ({why}): leave it out of the recipe.", b.name), &sample.name);
+                    return problems.push(format!("{what}: {} is a branch of a type rvr cannot read ({why}): leave it out of the recipe.", b.name));
                 }
                 let near = e.missing().map(|name| {
                     rvr_recipe::meant(
@@ -409,15 +409,8 @@ pub fn kinds(recipe: &Recipe, lock: &Lock) -> Result<Vec<(Kind, bool)>> {
                             .map(|b| b.name.as_str()),
                     )
                 });
-                let text = if e.0.ends_with(['.', '?']) {
-                    e.0
-                } else {
-                    format!("{}.", e.0)
-                };
-                found.add(
-                    format!("{what}: {text}{}", near.unwrap_or_default()),
-                    &sample.name,
-                );
+                let (text, near) = (sentence(&e.0), near.unwrap_or_default());
+                problems.push(format!("{what}: {text}{near}"));
             };
             for cut in &recipe.keep {
                 let place = format!("[keep] {}", cut.name);
@@ -430,15 +423,13 @@ pub fn kinds(recipe: &Recipe, lock: &Lock) -> Result<Vec<(Kind, bool)>> {
                     Some(Ok(value)) => Scope::condition(value, 0).map(|_| true),
                     Some(Err(e)) => Err(e),
                 };
-                match applies.and_then(|applies| {
-                    if applies {
-                        scope.mask(&cut.pass, 0).map(drop)
-                    } else {
-                        Ok(())
-                    }
-                }) {
-                    Ok(()) => {}
-                    Err(e) => fails(place, e),
+                let passes = match applies {
+                    Ok(true) => scope.mask(&cut.pass, 0).map(drop),
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = passes {
+                    fails(place, e);
                 }
             }
             for total in recipe.totals.iter().filter(|total| total.tree.is_none()) {
@@ -464,27 +455,24 @@ pub fn kinds(recipe: &Recipe, lock: &Lock) -> Result<Vec<(Kind, bool)>> {
                     }
                 };
                 let (kind, listed) = array.shape().expect("per_event gives one value per event");
-                let kind = recipe.stored.get(name).copied().unwrap_or(kind);
-                if let Some((first, was, before, there)) =
-                    seen.found(at, (kind, listed), &sample.name, path)
-                {
-                    said.push(match before == sample.name {
+                let now = (recipe.stored.get(name).copied().unwrap_or(kind), listed);
+                if let Some((was, before, there)) = findings.found(at, now, &sample.name, path) {
+                    findings.said.push(match before == sample.name {
                         // Within one sample, it is sample.file that tells its files apart.
-                        true => format!("[columns] {name} is {} in file {there} and {} in file {path} of sample {before}, as sample.file gives them, and a column has one kind in every file: give each value it takes there one kind, or store it as one, as {name} = {{ value = \"…\", stored = \"f8\" }}", shape(first, was), shape(kind, listed)),
-                        false => format!("[columns] {name} is {} in sample {before} and {} in sample {}, as their branch lists in samples.lock give, and a column has one kind in every file: name the samples' branches apart, or convert it in the recipe, as {name} = {{ value = \"…\", stored = \"f8\" }}", shape(first, was), shape(kind, listed), sample.name),
+                        true => format!("[columns] {name} is {} in file {there} and {} in file {path} of sample {before}, as sample.file gives them, and a column has one kind in every file: give each value it takes there one kind, or store it as one, as {name} = {{ value = \"…\", stored = \"f8\" }}", shape(was), shape(now)),
+                        false => format!("[columns] {name} is {} in sample {before} and {} in sample {}, as their branch lists in samples.lock give, and a column has one kind in every file: name the samples' branches apart, or convert it in the recipe, as {name} = {{ value = \"…\", stored = \"f8\" }}", shape(was), shape(now), sample.name),
                     });
                 }
             }
+            for problem in problems {
+                findings.say(problem, &sample.name);
+            }
         }
     }
-    said.extend(found.lines(&|samples, many| match many {
-        false => format!("sample {samples}, over the branches samples.lock lists for it"),
-        true => format!("samples {samples}, over the branches samples.lock lists for each"),
-    }));
-    match said.is_empty() {
-        true => Ok(seen.kinds()),
-        false => Err(invalid(said.join("\n"))),
-    }
+    findings.finish(
+        "the branches samples.lock lists for it",
+        "the branches samples.lock lists for each",
+    )
 }
 
 /// Each `[derived]` column's kind and shape over every sample's stored columns (`kinds`) and metadata; every problem, one a line.
@@ -493,9 +481,7 @@ pub fn derived_kinds(
     lock: &Lock,
     kinds: &[(Kind, bool)],
 ) -> Result<Vec<(Kind, bool)>> {
-    let mut said = Vec::new();
-    let mut found = Found::default();
-    let mut seen = Seen::new(recipe.derived.len());
+    let mut findings = Findings::new(recipe.derived.len(), Vec::new());
     let parsed: Vec<Option<rvr_recipe::Expression>> = recipe
         .derived
         .iter()
@@ -529,39 +515,29 @@ pub fn derived_kinds(
                 let array = Scope::new(&columns, &metadata, &defines)
                     .evaluate(expression)
                     .and_then(|v| per_event(v, 0));
-                let (kind, listed) = match &array {
+                let now = match &array {
                     Ok(array) => array.shape().expect("per_event gives one value per row"),
                     Err(e) => {
-                        let text = if e.0.ends_with(['.', '?']) {
-                            e.0.clone()
-                        } else {
-                            format!("{}.", e.0)
-                        };
-                        found.add(format!("[derived] {name}: {text}"), &sample.name);
+                        let problem = format!("[derived] {name}: {}", sentence(&e.0));
+                        findings.say(problem, &sample.name);
                         failed.insert(name.clone());
                         continue;
                     }
                 };
-                columns.0.insert(name.as_str(), (kind, listed));
-                if let Some((first, was, before, there)) =
-                    seen.found(at, (kind, listed), &sample.name, path)
-                {
-                    said.push(match before == sample.name {
-                        true => format!("[derived] {name} is {} in file {there} and {} in file {path} of sample {before}, as sample.file gives them, and a derived column has one kind in every file: give each value it takes there one kind, as stored(…, \"f8\")", shape(first, was), shape(kind, listed)),
-                        false => format!("[derived] {name} is {} in sample {before} and {} in sample {}, and a derived column has one kind in every sample: give each sample's value the same kind, as stored(…, \"f8\")", shape(first, was), shape(kind, listed), sample.name),
+                columns.0.insert(name.as_str(), now);
+                if let Some((was, before, there)) = findings.found(at, now, &sample.name, path) {
+                    findings.said.push(match before == sample.name {
+                        true => format!("[derived] {name} is {} in file {there} and {} in file {path} of sample {before}, as sample.file gives them, and a derived column has one kind in every file: give each value it takes there one kind, as stored(…, \"f8\")", shape(was), shape(now)),
+                        false => format!("[derived] {name} is {} in sample {before} and {} in sample {}, and a derived column has one kind in every sample: give each sample's value the same kind, as stored(…, \"f8\")", shape(was), shape(now), sample.name),
                     });
                 }
             }
         }
     }
-    said.extend(found.lines(&|samples, many| match many {
-        false => format!("sample {samples}, over its stored columns and metadata"),
-        true => format!("samples {samples}, over their stored columns and metadata"),
-    }));
-    match said.is_empty() {
-        true => Ok(seen.kinds()),
-        false => Err(invalid(said.join("\n"))),
-    }
+    findings.finish(
+        "its stored columns and metadata",
+        "their stored columns and metadata",
+    )
 }
 
 /// Each `[define]` named like a branch of a sample's list, with the samples whose lists have it:
@@ -608,21 +584,11 @@ fn columns(data: &Value, lock: &Lock, recipe: &Recipe) -> Result<()> {
             super::DERIVED_MEND
         ))
     })?;
-    let records = data["cols"].as_array().map_or(&[][..], Vec::as_slice);
+    let records = items(&data["cols"]);
     for (((name, _), &(kind, listed)), record) in recipe.columns.iter().zip(&wanted).zip(records) {
-        let (have, have_listed) = match record["kind"].as_str() {
-            Some("jagged") => (record["content"]["kind"].as_str().unwrap_or_default(), true),
-            other => (other.unwrap_or_default(), false),
-        };
-        if (have, have_listed) != (kind.name(), listed) {
-            let shape = |kind: &str, listed: bool| {
-                if listed {
-                    format!("jagged of {kind}")
-                } else {
-                    kind.to_owned()
-                }
-            };
-            return Err(invalid(format!("data.cols[{name:?}] is {}, and the recipe makes it {} from the branches the lock lists: a copied branch keeps its kind, a computed column has its expression's, unless the recipe stores it as another (docs/FORMAT.md §4): {MEND}", shape(have, have_listed), shape(kind.name(), listed))));
+        let (have, want) = (form(record), (kind.name(), listed));
+        if have != want {
+            return Err(invalid(format!("data.cols[{name:?}] is {}, and the recipe makes it {} from the branches the lock lists: a copied branch keeps its kind, a computed column has its expression's, unless the recipe stores it as another (docs/FORMAT.md §4): {MEND}", form_shown(have), form_shown(want))));
         }
     }
     Ok(())

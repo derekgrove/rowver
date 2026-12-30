@@ -2,7 +2,7 @@
 //! exact decimal rule, and for whole-number kinds `vals`.
 
 use crate::decimal::{nice, Decimal};
-use crate::numeric::{each_integer, each_value};
+use crate::numeric::{each_float, each_integer};
 use crate::Result;
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
@@ -54,12 +54,13 @@ impl Facts {
         self.bytes += bytes.len();
         if !self.whole {
             let (low, high) = (&mut self.low, &mut self.high);
-            return each_value(&self.kind, bytes, |value| {
+            each_float(&self.kind, bytes, |value| {
                 if value.is_finite() {
                     *low = if value < *low { value } else { *low };
                     *high = if value > *high { value } else { *high };
                 }
             });
+            return Ok(());
         }
         let (lo, hi, distinct, last) = (
             &mut self.lo,
@@ -98,7 +99,7 @@ impl Facts {
     }
 
     /// The facts: `lim`, `nice`, and `vals` on a whole-number column of at most 64 values.
-    pub(crate) fn finish(self) -> Map<String, Value> {
+    pub(crate) fn finish(&self) -> Map<String, Value> {
         let mut out = Map::new();
         if !self.whole {
             let [lo, hi] = match self.low <= self.high {
@@ -123,10 +124,8 @@ impl Facts {
             "nice".into(),
             ends.iter()
                 .map(|end| {
-                    whole(
-                        end.to_whole()
-                            .expect("a nice end of a whole number is whole"),
-                    )
+                    let end = end.to_whole();
+                    whole(end.expect("a nice end of a whole number is whole"))
                 })
                 .collect(),
         );

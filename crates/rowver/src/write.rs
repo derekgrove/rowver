@@ -1,9 +1,9 @@
 //! Write `.rvr` files (docs/FORMAT.md): pack rows and columns a piece at a time from a spool, a
 //! file or memory (`stream`, `write_laid`), and write a file again, empty it or refill it.
 
-use crate::json::canonical;
-use crate::rvr::digest;
+use crate::json::{canonical, canonical_object};
 use crate::rvr::samples::{kind_of, value_checksum, RESERVED};
+use crate::rvr::{digest, items};
 use crate::{invalid, Result};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
@@ -117,6 +117,34 @@ pub struct Rows<'a> {
     pub chunk_rows: usize,
 }
 
+/// Where each sample's rows begin, then where the last ends.
+fn edges(samples: &[Sample]) -> Result<Vec<usize>> {
+    crate::chunks::edges(samples.iter().map(|sample| sample.rows as u64)).ok_or_else(|| {
+        invalid("the samples' rows add up past what a count holds: give each sample its own rows")
+    })
+}
+
+/// `columns` made ready to pack; one is refused whose name is empty, given twice or one of `taken`, as `wrong` says.
+fn readied<'a>(
+    columns: Vec<(String, Source<'a>)>,
+    taken: &[&str],
+    wrong: &str,
+) -> Result<Vec<(String, column::Ready<'a>)>> {
+    let mut names: HashSet<&str> = taken.iter().copied().collect();
+    if let Some((name, _)) = columns
+        .iter()
+        .find(|(name, _)| name.is_empty() || !names.insert(name))
+    {
+        return Err(invalid(format!(
+            "the column name {name:?} is {wrong}: give each column a name of its own"
+        )));
+    }
+    columns
+        .into_iter()
+        .map(|(name, source)| column::Ready::of(source, &name).map(|ready| (name, ready)))
+        .collect()
+}
+
 /// Pack these rows and columns on `workers` threads into `path`, created or truncated, and removed if packing fails: its data section, and the file.
 // The arrays lie from byte 8 on, one after another in record order; the header is `write_laid`'s.
 pub fn stream(
@@ -125,107 +153,67 @@ pub fn stream(
     workers: usize,
     path: &Path,
 ) -> Result<(Value, Laid)> {
-    let mut opened = false;
-    let streamed = streaming(rows, columns, workers, path, &mut opened);
-    // Only a file it created or cut to nothing goes: one refused before that is as it was.
-    if streamed.is_err() && opened {
-        let _ = std::fs::remove_file(path);
-    }
-    streamed
-}
-
-/// `stream`, its file left as it is when it fails; `opened` once the file is created or cut.
-fn streaming(
-    rows: Rows,
-    columns: Vec<(String, Source)>,
-    workers: usize,
-    path: &Path,
-    opened: &mut bool,
-) -> Result<(Value, Laid)> {
-    let mut edges = vec![0_usize];
     let mut seen = HashSet::new();
-    for Sample { name, rows, .. } in &rows.samples {
+    for Sample { name, .. } in &rows.samples {
         if name.is_empty() || !seen.insert(name) {
             return Err(invalid(format!("the sample name {name:?} is empty or given twice: give each sample a name of its own")));
         }
-        edges.push(edges[edges.len() - 1] + rows);
     }
-    let mut unique = HashSet::new();
-    if let Some((name, _)) = columns
-        .iter()
-        .find(|(name, _)| name.is_empty() || !unique.insert(name))
-    {
-        return Err(invalid(format!(
-            "the column name {name:?} is empty or given twice: give each column a name of its own"
-        )));
-    }
-    let count = edges[edges.len() - 1];
+    let ready = readied(columns, &[], "empty or given twice")?;
+    let edges = edges(&rows.samples)?;
     bounded(rows.chunk_rows)?;
     let cut = crate::chunks::rows(&edges, rows.chunk_rows);
-    let samples = rows.samples.len();
     // Each file's row bounds, within which its entries strictly increase.
-    let mut files = vec![0_usize];
-    for file in &rows.files {
-        let held = file["rows"].as_u64().ok_or_else(|| invalid(format!("the data.files record {file} has no rows: give each file record its rows, a whole number")))?;
-        files.push(files[files.len() - 1] + held as usize);
-    }
+    let held = rows.files.iter().map(|file| {
+        file["rows"].as_u64().ok_or_else(|| invalid(format!("the data.files record {file} has no rows: give each file record its rows, a whole number")))
+    });
+    let files = crate::chunks::edges(held.collect::<Result<Vec<_>>>()?).ok_or_else(|| {
+        invalid("the data.files records' rows add up past what a count holds: give each file record its own rows")
+    })?;
     let entry = column::Ready::of(rows.entry, "entry")?;
     let entry = entry.pieces().ok_or_else(|| invalid("the entry array cannot be copied from another file: give it as values or spooled pieces"))?;
-    let ready = columns
-        .into_iter()
-        .map(|(name, source)| column::Ready::of(source, &name).map(|ready| (name, ready)))
-        .collect::<Result<Vec<_>>>()?;
-    let mut file = std::fs::File::options()
+    let about = |e: std::io::Error| crate::about(path, e.into());
+    let file = std::fs::File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
         .open(path)
-        .map_err(|e| crate::about(path, e.into()))?;
-    *opened = true;
-    file.write_all(crate::rvr::MAGIC)
-        .map_err(|e| crate::about(path, e.into()))?;
-    let file = std::sync::Arc::new(file);
-    let (records, end) = packing(
-        column::Out::new(Some(file.clone()), 0),
+        .map_err(about)?;
+    // From here on a failure drops this, and the file goes.
+    let mut laid = Laid {
+        path: path.to_path_buf(),
+        file: std::sync::Arc::new(file),
+        end: 0,
+        finished: false,
+    };
+    write_at(&laid.file, crate::rvr::MAGIC, 0).map_err(about)?;
+    let (mut records, end) = packing(
+        column::Out::new(Some(laid.file.clone()), 0),
         &cut,
-        samples,
+        rows.samples.len(),
         Some((entry, &files)),
         &ready,
         workers,
         path,
     )?;
-    let mut records = records.into_iter();
-    let (sample, entry) = (
-        records.next().unwrap_or_default(),
-        records.next().unwrap_or_default(),
-    );
-    let cols: Vec<Map<String, Value>> = records.collect();
-    let mut data = Map::new();
-    data.insert("rows".into(), count.into());
-    data.insert("chunk_rows".into(), rows.chunk_rows.into());
+    laid.end = end;
+    let cols = records.split_off(2);
     let samples = rows.samples.iter();
-    data.insert(
-        "samples".into(),
-        samples
-            .map(|s| json!({"name": s.name, "label": s.label, "rows": s.rows}))
-            .collect(),
-    );
-    data.insert("files".into(), Value::Array(rows.files));
-    data.insert("sample".into(), Value::Object(sample));
-    data.insert("entry".into(), Value::Object(entry));
-    data.insert("cols".into(), cols.into_iter().map(Value::Object).collect());
-    let mut data = Value::Object(data);
+    let samples: Vec<Value> = samples
+        .map(|s| json!({"name": s.name, "label": s.label, "rows": s.rows}))
+        .collect();
+    let mut data = json!({
+        "rows": edges[edges.len() - 1],
+        "chunk_rows": rows.chunk_rows,
+        "samples": samples,
+        "files": rows.files,
+        "sample": records[0],
+        "entry": records[1],
+        "cols": cols,
+    });
     data_sealed(&mut data)?;
-    Ok((
-        data,
-        Laid {
-            path: path.to_path_buf(),
-            file,
-            end,
-            finished: false,
-        },
-    ))
+    Ok((data, laid))
 }
 
 /// Pack `ready` on `workers` threads into `out`, after the rows' own `sample` and `entry` arrays
@@ -248,17 +236,16 @@ fn packing<'e>(
         let pool = crate::parallel::Pool::new(scope, workers);
         let mut records = Vec::new();
         if let Some((entry, files)) = own {
-            records.push(column::sample(cut, &mut out, &pool).map_err(written)?);
-            records
-                .push(column::entry(entry, cut, samples, files, &mut out, &pool).map_err(written)?);
+            records.push(column::sample(cut, &mut out, &pool)?);
+            records.push(column::entry(entry, cut, samples, files, &mut out, &pool)?);
         }
         for (name, ready) in ready {
-            records
-                .push(column::packed(name, ready, cut, samples, &mut out, &pool).map_err(written)?);
+            records.push(column::packed(name, ready, cut, samples, &mut out, &pool)?);
         }
-        out.settle().map_err(written)?;
+        out.settle()?;
         Ok(records)
-    })?;
+    })
+    .map_err(written)?;
     for record in &mut records {
         out.placed(record, cut)?;
     }
@@ -278,33 +265,14 @@ pub(crate) fn added(
     workers: usize,
     path: &Path,
 ) -> Result<(Vec<Value>, u64)> {
-    let mut unique = HashSet::new();
-    let taken: Vec<&str> = data["cols"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["name"].as_str())
-        .collect();
-    if let Some((name, _)) = columns
-        .iter()
-        .find(|(name, _)| name.is_empty() || taken.contains(&name.as_str()) || !unique.insert(name))
-    {
-        return Err(invalid(format!("the column name {name:?} is empty, given twice, or one the file has: give each column a name of its own")));
-    }
+    let cols = items(&data["cols"]);
+    let taken: Vec<&str> = cols.iter().filter_map(|c| c["name"].as_str()).collect();
+    let ready = readied(columns, &taken, "empty, given twice, or one the file has")?;
     let cut = crate::chunks::of(data)?;
-    let samples = data["samples"].as_array().map_or(0, Vec::len);
-    let ready = columns
-        .into_iter()
-        .map(|(name, source)| column::Ready::of(source, &name).map(|ready| (name, ready)))
-        .collect::<Result<Vec<_>>>()?;
+    let samples = items(&data["samples"]).len();
     // A new list column whose offsets are those of one the file has shares that array.
     let mut out = column::Out::new(file, at);
-    for held in data["cols"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["offsets"].as_object())
-    {
+    for held in cols.iter().filter_map(|c| c["offsets"].as_object()) {
         out.share(held);
     }
     let (records, end) = packing(out, &cut, samples, None, &ready, workers, path)?;
@@ -317,17 +285,14 @@ pub(crate) fn added(
 // written; the entries are compared with those read; the error says what differs.
 pub fn rows_agree(samples: &[Sample], entry: Source, data: &Value, read: &[&[u64]]) -> Result<()> {
     let cut = crate::chunks::of(data)?;
-    let mut edges = vec![0_usize];
-    for sample in samples {
-        edges.push(edges[edges.len() - 1] + sample.rows);
-    }
+    let edges = edges(samples)?;
     let (rows, held) = (edges[edges.len() - 1], cut.last().map_or(0, |last| last.2));
     if rows != held {
         return Err(invalid(format!(
             "they are {rows} rows, and the file holds {held}"
         )));
     }
-    let files = data["files"].as_array().map_or(&[][..], Vec::as_slice);
+    let files = items(&data["files"]);
     let file = |at: usize| {
         format!(
             "{} of {}",
@@ -453,30 +418,24 @@ pub(crate) fn data_checksum(data: &Value) -> std::result::Result<String, String>
 
 /// The sample columns of the samples named: each metadata key of `made.files` that makes one, in order, but `taken`.
 pub fn sample_cols(samples: &[&str], files: &Value, taken: &[&str]) -> Result<Vec<Value>> {
-    let records: Vec<&Value> = samples
+    let metadata: Vec<Option<&Map<String, Value>>> = samples
         .iter()
-        .map(|name| files.get(name).unwrap_or(&Value::Null))
+        .map(|name| files.get(name)?.get("metadata")?.as_object())
         .collect();
-    let out: HashSet<&str> = taken.iter().copied().chain(RESERVED).collect();
-    let mut keys: Vec<&String> = Vec::new();
-    for record in &records {
-        let metadata = record.get("metadata").and_then(Value::as_object);
-        for key in metadata.into_iter().flat_map(Map::keys) {
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
-        }
-    }
+    let mut seen: HashSet<&str> = taken.iter().copied().chain(RESERVED).collect();
     let mut cols = Vec::new();
-    for key in keys {
-        let values: Vec<&Value> = records
-            .iter()
-            .map(|record| record.get("metadata").and_then(|all| all.get(key)))
-            .map(|value| value.unwrap_or(&Value::Null))
-            .collect();
-        if out.contains(key.as_str()) {
+    for key in metadata
+        .iter()
+        .flatten()
+        .flat_map(|metadata| metadata.keys())
+    {
+        if !seen.insert(key) {
             continue;
         }
+        let values: Vec<&Value> = metadata
+            .iter()
+            .map(|metadata| metadata.and_then(|m| m.get(key)).unwrap_or(&Value::Null))
+            .collect();
         if let Some(kind) = kind_of(&values) {
             let sha256 = value_checksum(kind, &values, key)?;
             cols.push(json!({"name": key, "kind": kind, "values": values, "sha256": sha256}));
@@ -492,11 +451,11 @@ pub fn text_checksum(text: &str) -> String {
 
 /// SHA-256 of the complete `made` section, excluding its own checksum.
 pub fn made_checksum(made: &Value) -> Result<String> {
-    let mut body = made.clone();
-    if let Some(body) = body.as_object_mut() {
-        body.shift_remove("sha256");
-    }
-    Ok(digest(canonical(&body)?.as_bytes()))
+    let text = match made.as_object() {
+        Some(made) => canonical_object(made.iter().filter(|(key, _)| *key != "sha256"))?,
+        None => canonical(made)?,
+    };
+    Ok(digest(text.as_bytes()))
 }
 
 /// Send what follows the arrays (docs/FORMAT.md §1): the header's text, its length and the magic;
@@ -551,10 +510,10 @@ pub fn rewrite(from: impl AsRef<Path>, to: impl AsRef<Path>, header: &Value) -> 
         )));
     }
     crate::change::restored(from)?;
-    let (source, start) = arrays_of(from)?;
+    let (source, _, start) = crate::rvr::framed(from).map_err(|e| about(from, e))?;
     let mut out =
         std::io::BufWriter::new(std::fs::File::create(to).map_err(|e| about(to, e.into()))?);
-    copied(&source, 0, start, from, &mut out, to)?;
+    copied(&source, 0, start as u64, from, &mut out, to)?;
     tail(&mut out, header).map_err(|e| about(to, e))?;
     out.flush().map_err(|e| about(to, e.into()))
 }
@@ -570,12 +529,6 @@ pub fn same_file(a: impl AsRef<Path>, b: impl AsRef<Path>) -> bool {
             matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
         }
     }
-}
-
-/// The file at `path`, opened at its first byte, and where its header starts (its arrays from byte 8 to there).
-fn arrays_of(path: &Path) -> Result<(crate::change::Handle, u64)> {
-    let (file, _, start) = crate::rvr::framed(path).map_err(|e| crate::about(path, e))?;
-    Ok((file, start as u64))
 }
 
 /// Copy the `length` bytes of `source` (the file at `from`) from byte `at` to `out` (at `to`), a

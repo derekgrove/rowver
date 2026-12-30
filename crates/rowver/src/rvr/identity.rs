@@ -2,7 +2,7 @@
 //! on opening; in full validation, the event choice made again with the holes and counts against
 //! it, then each row's sample and entry.
 
-use super::{count, exactly, list, nonempty, object, text, whole_count, MEND};
+use super::{count, exactly, items, list, nonempty, object, text, whole_count, MEND};
 use crate::choice::{per_file, Events};
 use crate::study::lock::{self, uuid};
 use crate::{invalid, Result};
@@ -93,10 +93,9 @@ fn holes(record: &Value, place: &str, limit: u64) -> Result<Vec<(u64, u64)>> {
 }
 
 /// A sample's files in row order, as `data.files` names them, with each one's record.
-fn ordered<'a>(data: &'a Value, made: &'a Value, sample: &str) -> Vec<(&'a str, &'a Value)> {
+fn ordered<'a>(data: &'a Value, made: &'a Value, sample: &'a str) -> Vec<(&'a str, &'a Value)> {
     let records = &made["files"][sample]["files"];
     entries(data, sample)
-        .into_iter()
         .map(|file| {
             let path = file["path"].as_str().unwrap_or_default();
             (path, &records[path])
@@ -105,13 +104,10 @@ fn ordered<'a>(data: &'a Value, made: &'a Value, sample: &str) -> Vec<(&'a str, 
 }
 
 /// The entries of `data.files` of the sample `sample`, in order.
-fn entries<'a>(data: &'a Value, sample: &str) -> Vec<&'a Value> {
-    data["files"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|file| file["sample"] == sample)
-        .collect()
+fn entries<'a>(data: &'a Value, sample: &'a str) -> impl Iterator<Item = &'a Value> {
+    items(&data["files"])
+        .iter()
+        .filter(move |file| file["sample"] == sample)
 }
 
 /// What a sample's event choice says a press read: each file's first entries, or a random choice
@@ -128,15 +124,17 @@ fn wrong(place: &str, path: &str, what: &str) -> crate::Error {
     ))
 }
 
-/// A sample's `events` record checked against each file's entries, stop and take: what it says a press read.
-fn counted(files: &[(&str, &Value)], events: &Value, place: &str) -> Result<Counted> {
+/// The `events` record of `sample` checked against the entries, stop and take of each of its
+/// `files`: what it says a press read.
+fn counted(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Counted> {
+    let place = &events_of(sample);
     let entries: Vec<u64> = files
         .iter()
         .map(|(_, record)| whole_count(&record["entries"]).unwrap_or(0))
         .collect();
     let total = lock::entries_in_all(&entries, "the sample's").map_err(|_| invalid(format!("{place}: the sample's files hold more than 2^40 entries, more than a sample of a .rvr file may (docs/FORMAT.md §6.1): {MEND}")))?;
     let field = |record: &Value, key: &str| record.get(key).and_then(whole_count);
-    let choice = Events::read(events)
+    let choice = Events::read(&made["files"][sample]["events"])
         .map_err(|e| invalid(format!("{place}: {e} (docs/FORMAT.md §6.1): {MEND}")))?;
     match choice {
         Events::All => files.iter().zip(&entries).map(|((path, record), &n)| match (field(record, "stop"), field(record, "take")) {
@@ -168,16 +166,21 @@ fn counted(files: &[(&str, &Value)], events: &Value, place: &str) -> Result<Coun
     }
 }
 
-/// What a press read of each of a sample's files, a random choice made again.
-fn reads(files: &[(&str, &Value)], events: &Value, place: &str) -> Result<Vec<Read>> {
-    let (n, seed, entries, taken) = match counted(files, events, place)? {
+/// Where a sample's event choice is recorded.
+fn events_of(sample: &str) -> String {
+    format!("made.files[{sample:?}].events")
+}
+
+/// What a press read of each of the `files` of `sample`, a random choice made again.
+fn reads(files: &[(&str, &Value)], made: &Value, sample: &str) -> Result<Vec<Read>> {
+    let (n, seed, entries, taken) = match counted(files, made, sample)? {
         Counted::Below(read) => return Ok(read.into_iter().map(Read::Below).collect()),
         Counted::Random(n, seed, entries, taken) => (n, seed, entries, taken),
     };
     let chosen = per_file(&entries, n, seed);
     for ((path, _), (chosen, take)) in files.iter().zip(chosen.iter().zip(&taken)) {
         if chosen.len() as u64 != *take {
-            return Err(wrong(place, path, "take"));
+            return Err(wrong(&events_of(sample), path, "take"));
         }
     }
     Ok(chosen.into_iter().map(Read::Chosen).collect())
@@ -325,11 +328,7 @@ pub(super) fn records(data: &Value, made: &Value) -> Result<()> {
         for (path, record) in records {
             holed |= file_record(record, &format!("{place}.files[{path:?}]"))?;
         }
-        counted(
-            &ordered(data, made, name),
-            &source["events"],
-            &format!("{place}.events"),
-        )?;
+        counted(&ordered(data, made, name), made, name)?;
         sums(records, metadata, &paths, &totals, &place)?;
         for key in ["events_read", "events_total"] {
             if metadata.get(key).and_then(whole_count).is_none() {
@@ -376,25 +375,15 @@ fn sums(
 pub(super) fn choices(header: &Value) -> Result<Reads<'_>> {
     let (data, made) = (&header["data"], &header["made"]);
     let mut out = Reads::new();
-    for sample in data["samples"].as_array().into_iter().flatten() {
+    for sample in items(&data["samples"]) {
         let name = sample["name"].as_str().unwrap_or_default();
         let place = format!("made.files[{name:?}]");
         let files = ordered(data, made, name);
         // Each file's rows, of the entries `ordered` takes: no more than the entries read of it, an empty file's too.
-        let rows: Vec<u64> = entries(data, name)
-            .iter()
-            .map(|file| file["rows"].as_u64().unwrap_or(0))
-            .collect();
+        let rows = entries(data, name).map(|file| file["rows"].as_u64().unwrap_or(0));
         let (mut chosen, mut missing) = (0_u64, 0_u64);
-        for (((path, record), read), rows) in files
-            .iter()
-            .zip(reads(
-                &files,
-                &made["files"][name]["events"],
-                &format!("{place}.events"),
-            )?)
-            .zip(rows)
-        {
+        let read = reads(&files, made, name)?;
+        for (((path, record), read), rows) in files.iter().zip(read).zip(rows) {
             let at = format!("{place}.files[{path:?}]");
             let holes = holes(record, &at, u64::MAX)?;
             let all = read.within(0, u64::MAX);
@@ -431,28 +420,19 @@ pub(super) fn choices(header: &Value) -> Result<Reads<'_>> {
 pub fn chosen_in_holes(header: &Value) -> Result<Vec<u64>> {
     let (data, made) = (&header["data"], &header["made"]);
     let mut out = Vec::new();
-    let samples = data["samples"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let samples = items(&data["samples"])
+        .iter()
         .filter_map(|s| s["name"].as_str());
     for name in samples {
         let files = ordered(data, made, name);
-        if !files
-            .iter()
-            .any(|(_, record)| record.get("holes").is_some())
-        {
+        let holed = |(_, record): &(&str, &Value)| record.get("holes").is_some();
+        if !files.iter().any(holed) {
             continue;
         }
-        let place = format!("made.files[{name:?}]");
-        for ((path, record), read) in files.iter().zip(reads(
-            &files,
-            &made["files"][name]["events"],
-            &format!("{place}.events"),
-        )?) {
-            for (first, last) in holes(record, &format!("{place}.files[{path:?}]"), u64::MAX)? {
-                out.push(read.within(first, last));
-            }
+        for ((path, record), read) in files.iter().zip(reads(&files, made, name)?) {
+            let place = format!("made.files[{name:?}].files[{path:?}]");
+            let holes = holes(record, &place, u64::MAX)?;
+            out.extend(holes.iter().map(|(first, last)| read.within(*first, *last)));
         }
     }
     Ok(out)
@@ -462,33 +442,43 @@ pub fn chosen_in_holes(header: &Value) -> Result<Vec<u64>> {
 /// index running through the samples in order, and each file's entries strictly increasing, each
 /// chosen and in no hole.
 pub(super) struct Rows<'h, 'r> {
-    /// Each file read: its rows, its index and record's sample and path, and the entry last seen of it.
-    files: Vec<(usize, usize, usize, &'h str, &'h str)>,
-    reads: &'r Reads<'h>,
+    /// Each of `data.files`, in order.
+    files: Vec<FileRows<'h, 'r>>,
+    /// The file the rows have come to, and the entry last seen of it.
     file: usize,
     previous: Option<i64>,
+}
+
+/// The rows of one of `data.files`.
+struct FileRows<'h, 'r> {
+    /// The row after its last.
+    end: usize,
+    path: &'h str,
+    /// What the event choice read of it, and its holes.
+    read: &'r Read,
+    holes: &'r [(u64, u64)],
 }
 
 impl<'h, 'r> Rows<'h, 'r> {
     pub(super) fn new(header: &'h Value, reads: &'r Reads<'h>) -> Result<Self> {
         let data = &header["data"];
-        let (mut files, mut start) = (Vec::new(), 0_usize);
-        for (at, record) in data["files"].as_array().into_iter().flatten().enumerate() {
-            let end = start
+        let (mut files, mut end) = (Vec::new(), 0_usize);
+        for record in items(&data["files"]) {
+            end = end
                 .checked_add(whole_count(&record["rows"]).unwrap_or(0) as usize)
                 .ok_or_else(|| past("data.files' rows"))?;
-            files.push((
-                start,
+            let sample = record["sample"].as_str().unwrap_or_default();
+            let path = record["path"].as_str().unwrap_or_default();
+            let (read, holes) = &reads[&(sample, path)];
+            files.push(FileRows {
                 end,
-                at,
-                record["sample"].as_str().unwrap_or_default(),
-                record["path"].as_str().unwrap_or_default(),
-            ));
-            start = end;
+                path,
+                read,
+                holes,
+            });
         }
         Ok(Self {
             files,
-            reads,
             file: 0,
             previous: None,
         })
@@ -512,23 +502,23 @@ impl<'h, 'r> Rows<'h, 'r> {
                 first + offset,
                 i64::from_le_bytes(value.try_into().unwrap_or_default()),
             );
-            while self.files.get(self.file).is_some_and(|f| row >= f.1) {
+            while self.files.get(self.file).is_some_and(|f| row >= f.end) {
                 (self.file, self.previous) = (self.file + 1, None);
             }
-            let Some(&(_, _, at, name, path)) = self.files.get(self.file) else {
+            let at = self.file;
+            let Some(file) = self.files.get(at) else {
                 continue;
             };
             if self.previous.is_some_and(|previous| held <= previous) {
                 return Err(invalid(format!("data.entry: row {row} holds entry {held} of data.files[{at}] after entry {}, and within a file rows are in strictly increasing order of their entries (docs/FORMAT.md §3): {MEND}", self.previous.unwrap_or_default())));
             }
             self.previous = Some(held);
-            let (read, holes) = &self.reads[&(name, path)];
             let inside = u64::try_from(held).is_ok_and(|e| {
-                let hole = holes.partition_point(|(_, last)| *last <= e);
-                read.holds(e) && holes.get(hole).is_none_or(|(first, _)| *first > e)
+                let hole = file.holes.partition_point(|(_, last)| *last <= e);
+                file.read.holds(e) && file.holes.get(hole).is_none_or(|(first, _)| *first > e)
             });
             if !inside {
-                return Err(invalid(format!("data.entry: row {row} holds entry {held} of data.files[{at}] ({path}), which the event choice did not choose or a hole holds (docs/FORMAT.md §3, §6.1, §6.2): {MEND}")));
+                return Err(invalid(format!("data.entry: row {row} holds entry {held} of data.files[{at}] ({}), which the event choice did not choose or a hole holds (docs/FORMAT.md §3, §6.1, §6.2): {MEND}", file.path)));
             }
         }
         Ok(())

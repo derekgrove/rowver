@@ -1,7 +1,7 @@
-use super::{checksum, digest, exactly, list, nonempty, MEND};
+use super::{checksum, digest, exactly, items, list, nonempty, MEND};
 use crate::{invalid, Result};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(crate) use rvr_recipe::RESERVED;
 
@@ -90,41 +90,23 @@ pub(super) fn columns(data: &Value, made: &Value) -> Result<()> {
         }
         held.insert(name, (kind, values));
     }
-    let records: Vec<&Value> = samples
-        .iter()
-        .map(|sample| &made["files"][sample["name"].as_str().unwrap_or_default()])
-        .collect();
-    let out: HashSet<&str> = pressed.into_iter().chain(RESERVED).collect();
-    let mut expected = 0;
-    let keys = records
-        .iter()
-        .filter_map(|record| record["metadata"].as_object())
-        .flat_map(|metadata| metadata.keys());
-    for key in keys.collect::<HashSet<_>>() {
-        let values: Vec<&Value> = records
-            .iter()
-            .map(|record| record["metadata"].get(key).unwrap_or(&Value::Null))
-            .collect();
-        let Some(kind) = (!out.contains(key.as_str()))
-            .then(|| kind_of(&values))
-            .flatten()
-        else {
-            continue;
-        };
-        expected += 1;
+    // Made as a press makes them, in the order of the metadata.
+    let names: Vec<&str> = samples.iter().filter_map(|s| s["name"].as_str()).collect();
+    let expected = crate::write::sample_cols(&names, &made["files"], &pressed)?;
+    for column in &expected {
+        let key = column["name"].as_str().unwrap_or_default();
+        let kind = column["kind"].as_str().unwrap_or_default();
         // Numbers as numbers, whatever their spelling: an f8 column's as doubles, an i8 one's as whole numbers.
         let numbers = super::facts::numbers(kind);
-        let agrees = held.get(key.as_str()).is_some_and(|(k, v)| {
-            *k == kind
-                && v.iter()
-                    .zip(&values)
-                    .all(|(a, b)| super::facts::same(a, b, numbers))
+        let agrees = held.get(key).is_some_and(|(k, values)| {
+            let mut pairs = values.iter().zip(items(&column["values"]));
+            *k == kind && pairs.all(|(a, b)| super::facts::same(a, b, numbers))
         });
         if !agrees {
             return Err(invalid(format!("data.sample_cols has no column {key:?} of kind {kind} holding each sample's metadata value, which the samples' metadata gives (docs/FORMAT.md §5): {MEND}")));
         }
     }
-    if expected != held.len() {
+    if expected.len() != held.len() {
         return Err(invalid(format!("data.sample_cols holds a column no key of the samples' metadata makes (docs/FORMAT.md §5): {MEND}")));
     }
     Ok(())

@@ -4,7 +4,7 @@
 //! one file read, from the chunks of the columns they use (the chunks in one pool of threads, a
 //! few ahead), and measured chunk by chunk, in row order.
 
-use super::{exactly, list, nonempty, text, Held, Reader, MEND};
+use super::{exactly, items, list, nonempty, text, Held, Reader, MEND};
 use crate::chunks::Rows;
 use crate::write::Measuring;
 use crate::{invalid, Result};
@@ -93,35 +93,6 @@ pub fn evaluate(
         .map(Array::settled)
 }
 
-/// Add one run's values, of the kind and shape of those before, to a column over every row.
-fn add(whole: &mut Option<Held>, array: Array) {
-    let (values, offsets) = match array {
-        Array::Event(values) => (values, None),
-        Array::Object { offsets, values } => (values, Some(offsets)),
-        Array::Constant(_) => unreachable!("per_event gives one value per row"),
-    };
-    let held = whole.get_or_insert_with(|| Held {
-        kind: values.kind.name().into(),
-        bytes: Vec::new(),
-        offsets: offsets.as_ref().map(|_| Arc::new(vec![0])),
-    });
-    let bytes = values.to_bytes();
-    match (held.offsets.as_mut().map(Arc::make_mut), &offsets) {
-        // A run's lists need not begin at its first value: only the values they hold are kept.
-        (Some(all), Some(run)) => {
-            let (from, to) = (
-                run.first().copied().unwrap_or(0),
-                run.last().copied().unwrap_or(0),
-            );
-            let w = values.kind.width();
-            held.bytes.extend_from_slice(&bytes[from * w..to * w]);
-            let base = all[all.len() - 1];
-            all.extend(run.iter().skip(1).map(|offset| base + offset - from));
-        }
-        _ => held.bytes.extend(bytes),
-    }
-}
-
 /// One run of rows a derived column is worked out over: within one chunk (none: no rows) and one file.
 struct Span<'h> {
     chunk: Option<usize>,
@@ -131,13 +102,26 @@ struct Span<'h> {
     path: &'h str,
 }
 
+impl<'h> Span<'h> {
+    /// A run of no rows, in no chunk: it says only what kind each column is.
+    fn of_no_rows(sample: &'h str, path: &'h str) -> Self {
+        Span {
+            chunk: None,
+            first: 0,
+            last: 0,
+            sample,
+            path,
+        }
+    }
+}
+
 /// The runs of a file, in row order: each file's rows cut at the chunks' edges (FORMAT.md §7). Over
 /// no rows (`hollow`, an empty file), one run of no rows a file with rows; for a file of no rows,
 /// one run of no rows of its first sample, which still says what kind of column each is. Refused
 /// when its files hold rows past its chunks', which its samples' rows make.
 fn spans<'h>(header: &'h Value, chunks: &[Rows], hollow: bool) -> Result<Vec<Span<'h>>> {
     let (mut out, mut first, mut k) = (Vec::new(), 0, 0);
-    for read in header["data"]["files"].as_array().into_iter().flatten() {
+    for read in items(&header["data"]["files"]) {
         let rows = super::whole_count(&read["rows"]).unwrap_or(0) as usize;
         let (sample, path) = (
             read["sample"].as_str().unwrap_or_default(),
@@ -145,13 +129,7 @@ fn spans<'h>(header: &'h Value, chunks: &[Rows], hollow: bool) -> Result<Vec<Spa
         );
         if hollow {
             if rows > 0 {
-                out.push(Span {
-                    chunk: None,
-                    first: 0,
-                    last: 0,
-                    sample,
-                    path,
-                });
+                out.push(Span::of_no_rows(sample, path));
             }
             continue;
         }
@@ -176,16 +154,8 @@ fn spans<'h>(header: &'h Value, chunks: &[Rows], hollow: bool) -> Result<Vec<Spa
         first = end;
     }
     if out.is_empty() {
-        let sample = header["data"]["samples"][0]["name"]
-            .as_str()
-            .unwrap_or_default();
-        out.push(Span {
-            chunk: None,
-            first: 0,
-            last: 0,
-            sample,
-            path: "",
-        });
+        let sample = header["data"]["samples"][0]["name"].as_str();
+        out.push(Span::of_no_rows(sample.unwrap_or_default(), ""));
     }
     Ok(out)
 }
@@ -245,16 +215,11 @@ impl<'a> Store<'a> {
 
     /// A stored column of no rows, of the kind its record gives.
     fn none_of(record: &Value) -> Held {
-        let jagged = record["kind"] == "jagged";
-        let kind = if jagged {
-            &record["content"]["kind"]
-        } else {
-            &record["kind"]
-        };
+        let (kind, listed) = super::columns::form(record);
         Held {
-            kind: kind.as_str().unwrap_or_default().into(),
+            kind: kind.into(),
             bytes: Vec::new(),
-            offsets: jagged.then(|| Arc::new(vec![0])),
+            offsets: listed.then(|| Arc::new(vec![0])),
         }
     }
 
@@ -304,24 +269,38 @@ impl<'a> Store<'a> {
 /// One run's rows of a file's columns, as an expression reads them: each read or worked out once.
 struct Run<'s, 'a> {
     store: &'s Store<'a>,
-    chunk: Option<usize>,
-    first: usize,
-    last: usize,
-    sample: String,
+    span: &'s Span<'s>,
     metadata: BTreeMap<String, Constant>,
-    held: RefCell<BTreeMap<String, Option<Array>>>,
+    held: RefCell<BTreeMap<String, Array>>,
 }
 
 impl Columns for Run<'_, '_> {
+    /// The column's rows of the run: a stored one's, from its chunk; a derived one's, worked out.
     fn column(&self, name: &str) -> rvr_recipe::Result<Option<Array>> {
         if let Some(held) = self.held.borrow().get(name) {
-            return Ok(held.clone());
+            return Ok(Some(held.clone()));
         }
-        let array = self.read(name)?;
-        self.held
-            .borrow_mut()
-            .insert(name.to_owned(), array.clone());
-        Ok(array)
+        if let Some(record) = self.store.file.record(name) {
+            let (held, at) = match self.span.chunk {
+                None => (Rc::new(Store::none_of(record)), 0),
+                Some(k) => (
+                    self.store.chunk(name, k).map_err(|e| self.failed(e))?,
+                    self.store.chunks[k].1,
+                ),
+            };
+            let array = array_of(&held, self.span.first - at, self.span.last - at)?;
+            self.held
+                .borrow_mut()
+                .insert(name.to_owned(), array.clone());
+            return Ok(Some(array));
+        }
+        match self.store.derived.iter().find(|(n, _)| n == name) {
+            Some((_, expression)) => self
+                .derived(name, expression)
+                .map(Some)
+                .map_err(|e| self.failed(e)),
+            None => Ok(None),
+        }
     }
 
     fn has(&self, name: &str) -> bool {
@@ -337,31 +316,10 @@ impl Run<'_, '_> {
         said
     }
 
-    /// The column's rows of the run: a stored one's, from its chunk; a derived one's, worked out.
-    fn read(&self, name: &str) -> rvr_recipe::Result<Option<Array>> {
-        if let Some(record) = self.store.file.record(name) {
-            let (held, at) = match self.chunk {
-                None => (Rc::new(Store::none_of(record)), 0),
-                Some(k) => (
-                    self.store.chunk(name, k).map_err(|e| self.failed(e))?,
-                    self.store.chunks[k].1,
-                ),
-            };
-            return array_of(&held, self.first - at, self.last - at).map(Some);
-        }
-        match self.store.derived.iter().find(|(n, _)| n == name) {
-            Some((_, expression)) => self
-                .derived(name, expression)
-                .map(Some)
-                .map_err(|e| self.failed(e)),
-            None => Ok(None),
-        }
-    }
-
     /// Derived column `name` worked out over the run's rows; a column it uses that failed is said
     /// as it failed, and its own expression failing, in a column a newer rvr recorded, says to update.
     fn derived(&self, name: &str, expression: &str) -> Result<Array> {
-        if let Some(Some(held)) = self.held.borrow().get(name) {
+        if let Some(held) = self.held.borrow().get(name) {
             return Ok(held.clone());
         }
         let place = self.store.place(name);
@@ -372,18 +330,19 @@ impl Run<'_, '_> {
             )));
         }
         let worked = self.store.parsed(name, expression).and_then(|parsed| {
-            evaluate(&parsed, self, &self.metadata, self.last - self.first).map_err(|e| {
+            let span = self.span;
+            evaluate(&parsed, self, &self.metadata, span.last - span.first).map_err(|e| {
                 if let Some(failed) = self.store.failed.borrow_mut().take() {
                     return failed;
                 }
                 let said = match e.1 {
                     Some(at) => invalid(format!(
                         "sample {}: {place}, row {}: {}",
-                        self.sample,
-                        self.first + at,
+                        span.sample,
+                        span.first + at,
                         e.0
                     )),
-                    None => invalid(format!("sample {}: {place}: {}", self.sample, e.0)),
+                    None => invalid(format!("sample {}: {place}: {}", span.sample, e.0)),
                 };
                 let header = self.store.file.header();
                 let recorded = listed(header)
@@ -399,7 +358,7 @@ impl Run<'_, '_> {
         let worked = worked?;
         self.held
             .borrow_mut()
-            .insert(name.to_owned(), Some(worked.clone()));
+            .insert(name.to_owned(), worked.clone());
         Ok(worked)
     }
 }
@@ -419,117 +378,79 @@ fn array_of(held: &Held, from: usize, to: usize) -> rvr_recipe::Result<Array> {
     })
 }
 
-/// A run's values as a column measures them: their little-endian bytes, and a list's counts.
-fn parts(array: &Array) -> (Vec<u8>, Option<Vec<usize>>) {
-    match array {
-        Array::Event(values) => (values.to_bytes(), None),
-        Array::Object { offsets, values } => {
-            let (from, to) = (
-                offsets.first().copied().unwrap_or(0),
-                offsets.last().copied().unwrap_or(0),
-            );
-            let w = values.kind.width();
-            (
-                values.to_bytes()[from * w..to * w].to_vec(),
-                Some(offsets.windows(2).map(|p| p[1] - p[0]).collect()),
-            )
-        }
-        Array::Constant(_) => unreachable!("per_event gives one value per row"),
-    }
-}
-
-/// One derived column worked out: its record from its kind on (when measured), and its values (when kept).
-type Done = (Option<Map<String, Value>>, Option<Held>);
-
-/// One derived column being worked out: its record from its kind on (when measured), and its
-/// values over every row (when kept).
-struct Worked {
-    measured: Option<Measuring>,
-    whole: Option<Held>,
-    shape: Option<(Kind, bool)>,
-}
-
-/// What is handed each run's rows `first..last` of the columns asked for.
-type Each<'f> = dyn FnMut(usize, usize, Vec<Held>) -> Result<()> + 'f;
-
-/// How the derived columns are worked out: over no rows (`hollow`), kept whole, over only the
-/// rows `range`, not measured; and, for `each`, each run's rows of the columns `stored` (with
-/// `sample` and `entry`) and of the derived ones.
-#[derive(Default)]
-struct Ask<'f> {
-    hollow: bool,
-    whole: bool,
-    range: Option<(usize, usize)>,
-    unmeasured: bool,
-    stored: &'f [String],
-    each: Option<&'f mut Each<'f>>,
-}
-
-/// The values of a run's array as a column holds them.
+/// A run's values as a column holds them.
 fn held_of(array: &Array) -> Held {
-    let (bytes, counts) = parts(array);
-    let kind = match array {
-        Array::Event(values) | Array::Object { values, .. } => values.kind.name().to_owned(),
+    let (values, offsets) = match array {
+        Array::Event(values) => (values, None),
+        Array::Object { offsets, values } => (values, Some(offsets)),
         Array::Constant(_) => unreachable!("per_event gives one value per row"),
     };
-    let offsets = counts
-        .map(|counts| {
-            std::iter::once(0)
-                .chain(counts.iter().scan(0, |at, n| {
-                    *at += n;
-                    Some(*at)
-                }))
-                .collect::<Vec<_>>()
-        })
-        .map(Arc::new);
+    let mut bytes = values.to_bytes();
+    // A run's lists need not begin at its first value: only the values they hold are kept.
+    let offsets = offsets.map(|offsets| {
+        let (from, to) = (
+            offsets.first().copied().unwrap_or(0),
+            offsets.last().copied().unwrap_or(0),
+        );
+        let w = values.kind.width();
+        bytes.truncate(to * w);
+        bytes.drain(..from * w);
+        Arc::new(offsets.iter().map(|at| at - from).collect())
+    });
     Held {
-        kind,
+        kind: values.kind.name().into(),
         bytes,
         offsets,
     }
 }
 
-/// The derived columns `names` (with their expressions) of the store's file, worked out run by
-/// run, every one over each run: each measured (unless over no rows, or only the rows asked),
-/// and kept whole (over those rows) when asked.
-fn worked(store: &Store, names: &[(String, String)], mut ask: Ask) -> Result<Vec<Done>> {
-    let (hollow, whole, range) = (ask.hollow, ask.whole, ask.range);
+/// Add the next run's rows to a column, of the kind and shape of those before.
+fn append(column: &mut Option<Held>, run: Held) {
+    let Some(column) = column else {
+        *column = Some(run);
+        return;
+    };
+    column.bytes.extend_from_slice(&run.bytes);
+    if let (Some(all), Some(run)) = (&mut column.offsets, &run.offsets) {
+        let all = Arc::make_mut(all);
+        let end = all[all.len() - 1];
+        all.extend(run[1..].iter().map(|at| end + at));
+    }
+}
+
+/// The rows derived columns are worked out over: every row, rows `first..last` alone, or none,
+/// which still says what kind of column each is.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    All,
+    Rows(usize, usize),
+    None,
+}
+
+/// Work the derived columns `names` (with their expressions) of the store's file out over the
+/// rows `over`, every one over each run, and hand `each` every run's rows of them in row order;
+/// before them, when `stored` is given, its rows of `sample`, `entry` and those stored columns.
+fn worked(
+    store: &Store,
+    names: &[(String, String)],
+    over: Over,
+    stored: Option<&[String]>,
+    each: &mut dyn FnMut(&Span, Vec<Held>) -> Result<()>,
+) -> Result<()> {
     // An empty file's rows are let go: its expressions are tried over none, so a function's name
     // is checked first, and then it is refused as empty.
-    if !hollow && store.file.empty() {
-        worked(
-            store,
-            names,
-            Ask {
-                hollow: true,
-                ..Ask::default()
-            },
-        )?;
+    if over != Over::None && store.file.empty() {
+        worked(store, names, Over::None, None, &mut |_, _| Ok(()))?;
         return Err(invalid(super::EMPTY));
     }
     let header = store.file.header();
-    let samples = header["data"]["samples"].as_array().map_or(0, Vec::len);
-    let mut out: Vec<Worked> = names
-        .iter()
-        .map(|_| Worked {
-            measured: None,
-            whole: None,
-            shape: None,
-        })
-        .collect();
-    let measure = !hollow && range.is_none() && !ask.unmeasured;
-    let (from, to) = range.unwrap_or((0, usize::MAX));
-    let cut: Vec<Span> = spans(header, &store.chunks, hollow)?
-        .into_iter()
-        .filter_map(|span| {
-            let (first, last) = (span.first.max(from), span.last.min(to));
-            (first < last || (span.first == span.last && range.is_none())).then_some(Span {
-                first,
-                last,
-                ..span
-            })
-        })
-        .collect();
+    let mut cut = spans(header, &store.chunks, over == Over::None)?;
+    if let Over::Rows(from, to) = over {
+        cut.retain_mut(|span| {
+            (span.first, span.last) = (span.first.max(from), span.last.min(to));
+            span.first < span.last
+        });
+    }
     // The runs of one chunk are worked out together, the chunks in one pool of threads, each
     // with a store of its own, and taken here in row order.
     let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
@@ -541,22 +462,13 @@ fn worked(store: &Store, names: &[(String, String)], mut ask: Ask) -> Result<Vec
             _ => groups.push(at..at + 1),
         }
     }
-    let (file, derived, chunks, stored, handed) = (
-        store.file,
-        store.derived,
-        &store.chunks,
-        ask.stored,
-        ask.each.is_some(),
-    );
-    let work = |group: usize| -> Result<Vec<(Vec<Array>, Vec<Held>)>> {
+    let (file, derived, chunks) = (store.file, store.derived, &store.chunks);
+    let work = |group: usize| -> Result<Vec<Vec<Held>>> {
         let store = Store::over(file, derived, chunks.clone());
         let run = |span: &Span| {
             let run = Run {
                 store: &store,
-                chunk: span.chunk,
-                first: span.first,
-                last: span.last,
-                sample: span.sample.into(),
+                span,
                 metadata: metadata(header, span.sample, span.path),
                 held: RefCell::default(),
             };
@@ -564,73 +476,110 @@ fn worked(store: &Store, names: &[(String, String)], mut ask: Ask) -> Result<Vec
                 .iter()
                 .map(|(name, expression)| run.derived(name, expression))
                 .collect::<Result<Vec<Array>>>()?;
-            // A run of no rows, in no chunk, says only what kind each column is: nothing to hand on.
             let mut held = Vec::new();
-            if let (true, Some(k)) = (handed, span.chunk) {
-                for name in ["sample", "entry"]
-                    .into_iter()
-                    .chain(stored.iter().map(String::as_str))
-                {
-                    let at = store.chunks[k].1;
-                    held.push(
-                        store
-                            .chunk(name, k)?
-                            .rows(span.first - at, span.last - at)?,
-                    );
+            if let (Some(stored), Some(k)) = (stored, span.chunk) {
+                let at = store.chunks[k].1;
+                let rows = ["sample", "entry"].into_iter();
+                for name in rows.chain(stored.iter().map(String::as_str)) {
+                    let chunk = store.chunk(name, k)?;
+                    held.push(chunk.rows(span.first - at, span.last - at)?);
                 }
-                held.extend(values.iter().map(held_of));
             }
-            Ok((values, held))
+            held.extend(values.iter().map(held_of));
+            Ok(held)
         };
         cut[groups[group].clone()].iter().map(run).collect()
     };
+    let mut forms: Vec<Option<(String, bool)>> = vec![None; names.len()];
     let mut spans = cut.iter();
-    // Runs handed on carry every column asked for: those are worked out one chunk at a time.
-    let workers = if handed { 1 } else { crate::parallel::cores() };
+    // Runs handed on with stored columns are worked out one chunk at a time.
+    let workers = match stored {
+        Some(_) => 1,
+        None => crate::parallel::cores(),
+    };
     crate::parallel::ordered(groups.len(), workers, work, |runs| {
-        for ((values, held), span) in runs.into_iter().zip(&mut spans) {
-            for (((name, _), done), values) in names.iter().zip(&mut out).zip(values) {
-                let (kind, listed) = match &values {
-                    Array::Object { values, .. } => (values.kind, true),
-                    Array::Event(values) => (values.kind, false),
-                    Array::Constant(_) => unreachable!("per_event gives one value per row"),
-                };
-                if *done.shape.get_or_insert((kind, listed)) != (kind, listed) {
+        for (held, span) in runs.into_iter().zip(&mut spans) {
+            let derived = &held[held.len() - names.len()..];
+            for (((name, _), known), run) in names.iter().zip(&mut forms).zip(derived) {
+                let form = (run.kind.clone(), run.offsets.is_some());
+                if *known.get_or_insert_with(|| form.clone()) != form {
                     return Err(invalid(format!("sample {}: {} is not the same kind of column for every sample: give each sample's value the same type", span.sample, store.place(name))));
                 }
-                if measure {
-                    let measuring = match &mut done.measured {
-                        Some(measuring) => measuring,
-                        measured => measured.insert(Measuring::new(
-                            name,
-                            kind.name(),
-                            listed,
-                            &store.chunks,
-                        )?),
-                    };
-                    let (bytes, counts) = parts(&values);
-                    measuring
-                        .take(&bytes, counts.as_deref())
-                        .map_err(|e| invalid(format!("derived column {e}")))?;
-                }
-                if whole {
-                    add(&mut done.whole, values);
-                }
             }
-            if let (Some(each), Some(_)) = (ask.each.as_mut(), span.chunk) {
-                each(span.first, span.last, held)?;
+            each(span, held)?;
+        }
+        Ok(())
+    })
+}
+
+/// A derived column measured: its record from its kind on, and its values when they are kept.
+type Measured = (Map<String, Value>, Option<Held>);
+
+/// The derived columns `names` over every row, their values kept when `keep`.
+fn measured(store: &Store, names: &[(String, String)], keep: bool) -> Result<Vec<Measured>> {
+    let samples = items(&store.file.header()["data"]["samples"]).len();
+    let mut columns: Vec<(Option<Measuring>, Option<Held>)> =
+        names.iter().map(|_| (None, None)).collect();
+    worked(store, names, Over::All, None, &mut |_, held| {
+        for (((name, _), (measuring, kept)), run) in names.iter().zip(&mut columns).zip(held) {
+            let measuring = match measuring {
+                Some(measuring) => measuring,
+                None => measuring.insert(Measuring::new(
+                    name,
+                    &run.kind,
+                    run.offsets.is_some(),
+                    &store.chunks,
+                )?),
+            };
+            let counts: Option<Vec<usize>> = run
+                .offsets
+                .as_ref()
+                .map(|offsets| offsets.windows(2).map(|pair| pair[1] - pair[0]).collect());
+            measuring
+                .take(&run.bytes, counts.as_deref())
+                .map_err(|e| invalid(format!("derived column {e}")))?;
+            if keep {
+                append(kept, run);
             }
         }
         Ok(())
     })?;
-    out.into_iter()
-        .map(|done| {
-            Ok((
-                done.measured.map(|m| m.finish(samples)).transpose()?,
-                done.whole,
-            ))
+    columns
+        .into_iter()
+        .map(|(measuring, kept)| {
+            let record = measuring.map(|m| m.finish(samples)).transpose()?;
+            Ok((record.unwrap_or_default(), kept))
         })
         .collect()
+}
+
+/// The derived columns `names` over the rows `over`, not measured.
+fn kept(store: &Store, names: &[(String, String)], over: Over) -> Result<Vec<Held>> {
+    let mut columns: Vec<Option<Held>> = vec![None; names.len()];
+    worked(store, names, over, None, &mut |_, held| {
+        for (column, run) in columns.iter_mut().zip(held) {
+            append(column, run);
+        }
+        Ok(())
+    })?;
+    Ok(columns.into_iter().map(worked_out).collect())
+}
+
+/// A derived column after `worked`, which works each one out over one run or more.
+fn worked_out(column: Option<Held>) -> Held {
+    column.expect("a derived column is worked out over a run at least")
+}
+
+/// The derived columns `names` worked out over every row, each checked against the file's record
+/// of it (and known to be from then on): their values, when `keep`.
+fn agreeing(store: &Store, names: &[(String, String)], keep: bool) -> Result<Vec<Option<Held>>> {
+    let mut out = Vec::new();
+    for ((name, expression), (record, held)) in names.iter().zip(measured(store, names, keep)?) {
+        agrees(store, name, expression, record)?;
+        store.file.checked(name, true);
+        out.push(held);
+    }
+    Ok(out)
 }
 
 /// The records of `derived`: one of `before` with the same name and expression, or worked out.
@@ -640,28 +589,31 @@ pub fn records(
     before: &[Value],
 ) -> Result<Vec<Value>> {
     let store = Store::new(file, derived, false)?;
-    let kept = |name: &str, expression: &str| {
-        before
-            .iter()
-            .find(|r| r["name"] == name && r["expression"] == expression)
-            .cloned()
-    };
+    let kept: Vec<Option<&Value>> = derived
+        .iter()
+        .map(|(name, expression)| {
+            before
+                .iter()
+                .find(|r| r["name"] == name.as_str() && r["expression"] == expression.as_str())
+        })
+        .collect();
     let todo: Vec<(String, String)> = derived
         .iter()
-        .filter(|(n, x)| kept(n, x).is_none())
-        .cloned()
+        .zip(&kept)
+        .filter(|(_, kept)| kept.is_none())
+        .map(|(column, _)| column.clone())
         .collect();
-    let mut measured = worked(&store, &todo, Ask::default())?.into_iter();
+    let mut made = measured(&store, &todo, false)?.into_iter();
     let mut out = Vec::new();
-    for (name, expression) in derived {
-        if let Some(record) = kept(name, expression) {
-            out.push(record);
+    for ((name, expression), kept) in derived.iter().zip(kept) {
+        if let Some(record) = kept {
+            out.push(record.clone());
             continue;
         }
         let mut record = Map::new();
         record.insert("name".into(), name.as_str().into());
         record.insert("expression".into(), expression.as_str().into());
-        record.extend(measured.next().and_then(|(m, _)| m).unwrap_or_default());
+        record.extend(made.next().map(|(record, _)| record).unwrap_or_default());
         out.push(Value::Object(record));
     }
     Ok(out)
@@ -674,22 +626,8 @@ pub fn columns(file: &Reader, names: &[String]) -> Result<Vec<Held>> {
     }
     let derived = listed(file.header());
     let store = Store::new(file, &derived, false)?;
-    let wanted = named(&derived, names)?;
-    let done = worked(
-        &store,
-        &wanted,
-        Ask {
-            whole: true,
-            ..Ask::default()
-        },
-    )?;
-    let mut wholes = Vec::new();
-    for ((name, expression), (measured, whole)) in wanted.iter().zip(done) {
-        agrees(&store, name, expression, &measured.unwrap_or_default())?;
-        file.checked(name, true);
-        wholes.push(whole.expect("a derived column worked out whole"));
-    }
-    Ok(wholes)
+    let held = agreeing(&store, &named(&derived, names)?, true)?;
+    Ok(held.into_iter().map(worked_out).collect())
 }
 
 /// Each derived column `names` asks for, with its expression.
@@ -722,30 +660,26 @@ pub fn walk(
     checked(file)?;
     let derived = listed(file.header());
     let store = Store::new(file, &derived, false)?;
-    worked(
-        &store,
-        &derived,
-        Ask {
-            stored,
-            each: Some(each),
-            unmeasured: true,
-            ..Ask::default()
-        },
-    )?;
-    Ok(())
+    let mut handed = |span: &Span, held| match span.chunk {
+        Some(_) => each(span.first, span.last, held),
+        None => Ok(()),
+    };
+    worked(&store, &derived, Over::All, Some(stored), &mut handed)
 }
 
 /// Require derived column `name`'s record to be what working it out here gave, `again`.
-fn agrees(store: &Store, name: &str, expression: &str, again: &Map<String, Value>) -> Result<()> {
+fn agrees(
+    store: &Store,
+    name: &str,
+    expression: &str,
+    mut again: Map<String, Value>,
+) -> Result<()> {
     let file = store.file;
     let header = file.header();
-    let record = header["derived"]["columns"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let record = items(&header["derived"]["columns"])
+        .iter()
         .find(|r| r["name"] == name)
         .ok_or_else(|| invalid(format!("no derived column named {name}")))?;
-    let mut again = again.clone();
     again.insert("name".into(), name.into());
     again.insert("expression".into(), expression.into());
     // A jagged record's only number is its content's count.
@@ -780,21 +714,8 @@ pub fn slice(file: &Reader, names: &[String], from: usize, to: usize) -> Result<
     let derived = listed(file.header());
     let store = Store::new(file, &derived, from >= to)?;
     let wanted = named(&derived, names)?;
-    // No rows: worked out over none, which still says what kind of column each is.
     if from >= to {
-        let done = worked(
-            &store,
-            &wanted,
-            Ask {
-                hollow: true,
-                whole: true,
-                ..Ask::default()
-            },
-        )?;
-        return Ok(done
-            .into_iter()
-            .map(|(_, whole)| whole.expect("a derived column worked out"))
-            .collect());
+        return kept(&store, &wanted, Over::None);
     }
     // A record is of every row, so each column is worked out over every row once to check it.
     let unchecked: Vec<(String, String)> = wanted
@@ -803,28 +724,9 @@ pub fn slice(file: &Reader, names: &[String], from: usize, to: usize) -> Result<
         .cloned()
         .collect();
     if !unchecked.is_empty() {
-        for ((name, expression), (measured, _)) in
-            unchecked
-                .iter()
-                .zip(worked(&store, &unchecked, Ask::default())?)
-        {
-            agrees(&store, name, expression, &measured.unwrap_or_default())?;
-            file.checked(name, true);
-        }
+        agreeing(&store, &unchecked, false)?;
     }
-    let done = worked(
-        &store,
-        &wanted,
-        Ask {
-            whole: true,
-            range: Some((from, to)),
-            ..Ask::default()
-        },
-    )?;
-    Ok(done
-        .into_iter()
-        .map(|(_, whole)| whole.expect("a derived column worked out"))
-        .collect())
+    kept(&store, &wanted, Over::Rows(from, to))
 }
 
 /// An empty file's derived columns, worked out over no rows: each of its record's kind and shape
@@ -832,30 +734,14 @@ pub fn slice(file: &Reader, names: &[String], from: usize, to: usize) -> Result<
 pub(super) fn checked_empty(file: &Reader) -> Result<usize> {
     let derived = listed(file.header());
     let store = Store::new(file, &derived, true)?;
-    let records = file.header()["derived"]["columns"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    let done = worked(
-        &store,
-        &derived,
-        Ask {
-            hollow: true,
-            whole: true,
-            ..Ask::default()
-        },
-    )?;
-    for (((name, _), record), (_, whole)) in derived.iter().zip(records).zip(done) {
-        let whole = whole.expect("a derived column worked out whole");
-        let want = Store::none_of(record);
-        if (&whole.kind, whole.offsets.is_some()) != (&want.kind, want.offsets.is_some()) {
-            let shape = |held: &Held| {
-                if held.offsets.is_some() {
-                    format!("jagged of {}", held.kind)
-                } else {
-                    held.kind.clone()
-                }
-            };
-            return Err(invalid(format!("derived.columns[{name:?}] declares {}, whereas evaluating the expression over 0 rows yields {} (docs/FORMAT.md §10): {MEND}", shape(&want), shape(&whole))));
+    let records = items(&file.header()["derived"]["columns"]);
+    let done = kept(&store, &derived, Over::None)?;
+    for (((name, _), record), column) in derived.iter().zip(records).zip(&done) {
+        let declared = super::columns::form(record);
+        let given = (column.kind.as_str(), column.offsets.is_some());
+        if given != declared {
+            let shown = super::columns::form_shown;
+            return Err(invalid(format!("derived.columns[{name:?}] declares {}, whereas evaluating the expression over 0 rows yields {} (docs/FORMAT.md §10): {MEND}", shown(declared), shown(given))));
         }
     }
     Ok(derived.len())
@@ -869,14 +755,7 @@ pub fn checked(file: &Reader) -> Result<usize> {
         return Ok(0);
     }
     let store = Store::new(file, &derived, false)?;
-    for ((name, expression), (measured, _)) in
-        derived
-            .iter()
-            .zip(worked(&store, &derived, Ask::default())?)
-    {
-        agrees(&store, name, expression, &measured.unwrap_or_default())?;
-        file.checked(name, true);
-    }
+    agreeing(&store, &derived, false)?;
     Ok(derived.len())
 }
 
@@ -922,12 +801,9 @@ fn later(made: &str, this: &str) -> bool {
 
 /// A file's derived columns, by name and expression, as its header records them.
 pub fn listed(header: &Value) -> Vec<(String, String)> {
-    let records = header["derived"]["columns"]
-        .as_array()
-        .into_iter()
-        .flatten();
     let text = |r: &Value, key: &str| r[key].as_str().unwrap_or_default().to_owned();
-    records
+    items(&header["derived"]["columns"])
+        .iter()
         .map(|r| (text(r, "name"), text(r, "expression")))
         .collect()
 }

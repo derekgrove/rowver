@@ -32,7 +32,7 @@ pub(crate) fn records(data: &Value) -> Vec<(&Value, Place<'_>, &str)> {
         (&data["sample"], Place::Named("data.sample"), "i4"),
         (&data["entry"], Place::Named("data.entry"), "i8"),
     ];
-    for (index, column) in data["cols"].as_array().into_iter().flatten().enumerate() {
+    for (index, column) in super::items(&data["cols"]).iter().enumerate() {
         let name = column["name"].as_str();
         match column["kind"] == "jagged" {
             true => {

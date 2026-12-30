@@ -70,29 +70,20 @@ pub fn push_shown(kind: &str, bytes: &[u8], out: &mut String) -> Result<()> {
     Ok(())
 }
 
-/// Call `each` on every value of `bytes` in order, as a float.
-pub(crate) fn each_value(kind: &str, bytes: &[u8], mut each: impl FnMut(f64)) -> Result<()> {
-    macro_rules! scan {
-        ($t:ty) => {
-            for b in bytes.chunks_exact(std::mem::size_of::<$t>()) {
-                each(<$t>::from_le_bytes(b.try_into().unwrap()) as f64)
-            }
-        };
-    }
+/// Call `each` on every value of the float kind `kind` in little-endian `bytes`, in order.
+pub(crate) fn each_float(kind: &str, bytes: &[u8], mut each: impl FnMut(f64)) {
     match kind {
-        "f8" => scan!(f64),
-        "f4" => scan!(f32),
-        "i8" => scan!(i64),
-        "i4" => scan!(i32),
-        "i2" => scan!(i16),
-        "i1" => scan!(i8),
-        "u8" => scan!(u64),
-        "u4" => scan!(u32),
-        "u2" => scan!(u16),
-        "u1" | "b1" => scan!(u8),
-        kind => return Err(invalid(format!("{kind:?} is not a kind of the format (f8, f4, i8, i4, i2, i1, u8, u4, u2, u1, b1): give values one of those"))),
+        "f8" => {
+            for b in bytes.as_chunks().0 {
+                each(f64::from_le_bytes(*b));
+            }
+        }
+        _ => {
+            for b in bytes.as_chunks().0 {
+                each(f32::from_le_bytes(*b).into());
+            }
+        }
     }
-    Ok(())
 }
 
 /// Call `each` on every value of `bytes` in order, exactly, as a whole number.

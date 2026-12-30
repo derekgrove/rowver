@@ -160,7 +160,7 @@ impl Spool {
     /// Every piece of every column the spool holds of the inputs `inputs`, for `reopen`.
     pub fn held(&self, inputs: &[usize]) -> Value {
         let copied: Vec<((usize, Order), Part)> = {
-            let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            let parts = crate::parallel::lock(&self.parts);
             let columns = parts
                 .last_key_value()
                 .map_or(0, |((column, _), _)| column + 1);
@@ -204,7 +204,7 @@ impl Spool {
             false => Cow::Borrowed(bytes),
         };
         let at = {
-            let mut end = self.end.lock().unwrap_or_else(|e| e.into_inner());
+            let mut end = crate::parallel::lock(&self.end);
             *end += packed.len() as u64;
             *end - packed.len() as u64
         };
@@ -262,7 +262,7 @@ impl Spool {
             lanes,
             counts,
         };
-        let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        let mut parts = crate::parallel::lock(&self.parts);
         match parts.entry((column, order)) {
             std::collections::btree_map::Entry::Vacant(free) => {
                 free.insert(part);
@@ -277,7 +277,7 @@ impl Spool {
     /// Every piece of column `column`, in order, or `None` when it has none; the spool lets them go.
     pub fn take(&self, column: usize) -> Result<Option<Spooled<'_>>> {
         let parts: Vec<Part> = {
-            let mut held = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            let mut held = crate::parallel::lock(&self.parts);
             let mut rest = held.split_off(&(column, (0, 0)));
             let mut after = rest.split_off(&(column + 1, (0, 0)));
             held.append(&mut after);

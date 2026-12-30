@@ -4,6 +4,14 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
+/// What `mutex` guards, a thread that panicked while it held it or not: nothing here is left half
+/// changed by one that did.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Resolve the worker count from an optional `RVR_THREADS` override and machine CPU count.
 fn cores_from(env: Option<&str>, available: usize) -> usize {
     env.and_then(|value| value.trim().parse::<usize>().ok())
@@ -48,7 +56,7 @@ pub fn map<T: Sync, R: Send, E: Send + From<&'static str>>(
                 if result.is_err() {
                     failed.store(true, Ordering::Release);
                 }
-                done.lock().unwrap_or_else(|error| error.into_inner())[at] = Some(result);
+                lock(&done)[at] = Some(result);
             })
         };
         let threads: Vec<_> = (0..workers.min(items.len())).map(|_| run()).collect();
@@ -94,7 +102,7 @@ struct Shared<R, E> {
 
 impl<R, E> Shared<R, E> {
     fn lock(&self) -> MutexGuard<'_, Queue<R, E>> {
-        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.queue)
     }
 }
 
@@ -235,7 +243,7 @@ impl<'env> Pool<'env> {
             scope.spawn(move || {
                 WORKER.set(true);
                 loop {
-                    let job = taken.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                    let job = lock(&taken).recv();
                     // A job that panics loses its result, which is then waited for in vain, and not the thread.
                     match job {
                         Ok(job) => {
@@ -273,6 +281,30 @@ impl<'env> Pool<'env> {
                 Pending::Coming(coming)
             }
         }
+    }
+
+    /// `read` of each of `0..count` on the pool, one for each of its threads begun ahead, and
+    /// each result handed to `each` here, in order.
+    pub(crate) fn read_ahead<T: Send + 'env>(
+        &self,
+        count: usize,
+        read: impl Fn(usize) -> crate::Result<T> + Clone + Send + 'env,
+        mut each: impl FnMut(usize, T) -> crate::Result<()>,
+    ) -> crate::Result<()> {
+        let mut coming = std::collections::VecDeque::new();
+        for at in 0..count {
+            while coming.len() < self.workers && at + coming.len() < count {
+                let (next, read) = (at + coming.len(), read.clone());
+                coming.push_back(self.run(move || read(next)));
+            }
+            let read = coming.pop_front().and_then(Pending::wait).ok_or_else(|| {
+                crate::invalid(
+                    "a bug in rowver: a thread reading a column stopped; please report it",
+                )
+            })?;
+            each(at, read?)?;
+        }
+        Ok(())
     }
 }
 

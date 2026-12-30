@@ -1,21 +1,18 @@
 //! A file's ed25519 signature: who pressed it, and that nothing in its header changed since.
 
-use crate::json::canonical;
+use crate::json::canonical_object;
 use crate::rvr::{digest, hex};
 use crate::{invalid, Result};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 /// The SHA-256 a signature signs: of the canonical JSON of `rowver`, `data`, `made` and
 /// `derived`, the parts every checksum covers.
 pub(crate) fn signed_digest(header: &Value) -> Result<String> {
-    let mut body = Map::new();
-    for key in ["rowver", "data", "made", "derived"] {
-        if let Some(value) = header.get(key) {
-            body.insert(key.into(), value.clone());
-        }
-    }
-    Ok(digest(canonical(&Value::Object(body))?.as_bytes()))
+    let members = header.as_object().into_iter().flatten();
+    let signed =
+        members.filter(|(key, _)| ["rowver", "data", "made", "derived"].contains(&key.as_str()));
+    Ok(digest(canonical_object(signed)?.as_bytes()))
 }
 
 /// The public key of a secret key, as 64 hexadecimal characters.
@@ -26,12 +23,12 @@ pub fn public_key(secret: &[u8; 32]) -> String {
 /// Sign a whole header, putting its `signature` last.
 pub fn sign(header: &mut Value, secret: &[u8; 32]) -> Result<()> {
     let key = SigningKey::from_bytes(secret);
+    let sum = signed_digest(header)?;
     let root = header
         .as_object_mut()
         .ok_or_else(|| invalid("Header must be a JSON object"))?;
-    root.shift_remove("signature");
-    let sum = signed_digest(&Value::Object(root.clone()))?;
     let signature = key.sign(&bytes::<32>(&sum)?);
+    root.shift_remove("signature");
     root.insert(
         "signature".into(),
         json!({"ed25519": hex(&signature.to_bytes()), "key": hex(key.verifying_key().as_bytes()), "sha256": sum}),

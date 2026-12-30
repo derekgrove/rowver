@@ -12,21 +12,32 @@ pub(crate) const DEEPEST: usize = 64;
 /// A rule of docs/FORMAT.md §1 a header breaks: the fact, and the top-level key it lies under.
 type Broken = Option<(String, Option<String>)>;
 
-/// Parse a header's JSON, refusing what a plain parse lets through (docs/FORMAT.md §1): an object
-/// holding a key twice or the key `NUMBER`, arrays and objects nested deeper than 64, or a whole
-/// number written -0.
-pub(crate) fn strict(text: &[u8]) -> Result<Value> {
+/// `text` parsed by the rules of docs/FORMAT.md §1 as the value at `at`, `depth` arrays and objects
+/// deep; or why it does not parse, and the rule it breaks, when it breaks one.
+fn parsed(
+    text: &[u8],
+    depth: usize,
+    at: At,
+) -> std::result::Result<Value, (serde_json::Error, Broken)> {
     let (broken, keyed) = (Cell::new(None), Cell::new(None));
     let mut parsed = serde_json::Deserializer::from_slice(text);
     let value = Strict {
-        depth: 1,
-        at: At::Top,
+        depth,
+        at,
         broken: &broken,
         text,
         keyed: &keyed,
     }
     .deserialize(&mut parsed)
-    .map_err(|e| match broken.take() {
+    .and_then(|value| parsed.end().map(|()| value));
+    value.map_err(|e| (e, broken.take()))
+}
+
+/// Parse a header's JSON, refusing what a plain parse lets through (docs/FORMAT.md §1): an object
+/// holding a key twice or the key `NUMBER`, arrays and objects nested deeper than 64, or a whole
+/// number written -0.
+pub(crate) fn strict(text: &[u8]) -> Result<Value> {
+    parsed(text, 1, At::Top).map_err(|(e, broken)| match broken {
         Some((fact, under)) => Error::Breaks {
             fact,
             under,
@@ -34,27 +45,13 @@ pub(crate) fn strict(text: &[u8]) -> Result<Value> {
             column: e.column(),
         },
         None => e.into(),
-    })?;
-    parsed.end()?;
-    Ok(value)
+    })
 }
 
 /// Parse `text`, the object of the tool key `key`, as a header's own rules parse it (docs/FORMAT.md
 /// §1), nested from where it lies in the header: 2 deep.
 pub(crate) fn strict_tool(text: &[u8], key: &str) -> Result<Value> {
-    let (broken, keyed) = (Cell::new(None), Cell::new(None));
-    let mut parsed = serde_json::Deserializer::from_slice(text);
-    let top = At::Top;
-    let value = Strict {
-        depth: 2,
-        at: At::Key(&top, key),
-        broken: &broken,
-        text,
-        keyed: &keyed,
-    }
-    .deserialize(&mut parsed)
-    .and_then(|value| parsed.end().map(|()| value));
-    value.map_err(|e| match broken.take() {
+    parsed(text, 2, At::Key(&At::Top, key)).map_err(|(e, broken)| match broken {
         Some((fact, _)) => invalid(format!("tool key {key} violates docs/FORMAT.md §1: {fact} (line {}, column {}): format its value per §1", e.line(), e.column())),
         None => invalid(format!("tool key {key} is not valid JSON per docs/FORMAT.md §1 ({e}): write it as a single JSON object")),
     })
@@ -321,24 +318,19 @@ pub(crate) fn members(text: &[u8]) -> Option<Vec<Member>> {
         let start = blank(at + 1);
         let value = start..value_end(text, start)?;
         at = blank(value.end);
-        match text.get(at)? {
-            b',' => {
-                out.push(Member {
-                    name,
-                    value,
-                    comma: Some(at),
-                });
-                at = blank(at + 1);
-            }
-            b'}' => {
-                out.push(Member {
-                    name,
-                    value,
-                    comma: None,
-                });
-                return (blank(at + 1) == text.len()).then_some(out);
-            }
+        let more = match text.get(at)? {
+            b',' => true,
+            b'}' => false,
             _ => return None,
+        };
+        out.push(Member {
+            name,
+            value,
+            comma: more.then_some(at),
+        });
+        at = blank(at + 1);
+        if !more {
+            return (at == text.len()).then_some(out);
         }
     }
 }
@@ -427,6 +419,15 @@ pub(crate) fn canonical(value: &Value) -> Result<String> {
     Ok(out)
 }
 
+/// The canonical text of an object of these members, in any order.
+pub(crate) fn canonical_object<'a>(
+    members: impl Iterator<Item = (&'a String, &'a Value)>,
+) -> Result<String> {
+    let mut out = String::new();
+    write_object(members, &mut out)?;
+    Ok(out)
+}
+
 /// Append one value: objects with their keys sorted, nothing between the parts.
 fn write(value: &Value, out: &mut String) -> Result<()> {
     match value {
@@ -444,21 +445,28 @@ fn write(value: &Value, out: &mut String) -> Result<()> {
             }
             out.push(']');
         }
-        Value::Object(values) => {
-            let mut keys: Vec<_> = values.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (index, key) in keys.into_iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key)?);
-                out.push(':');
-                write(&values[key], out)?;
-            }
-            out.push('}');
-        }
+        Value::Object(members) => write_object(members.iter(), out)?,
     }
+    Ok(())
+}
+
+/// Append an object of these members, its keys sorted.
+fn write_object<'a>(
+    members: impl Iterator<Item = (&'a String, &'a Value)>,
+    out: &mut String,
+) -> Result<()> {
+    let mut members: Vec<_> = members.collect();
+    members.sort_unstable_by_key(|(key, _)| *key);
+    out.push('{');
+    for (index, (key, value)) in members.into_iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(&serde_json::to_string(key)?);
+        out.push(':');
+        write(value, out)?;
+    }
+    out.push('}');
     Ok(())
 }
 

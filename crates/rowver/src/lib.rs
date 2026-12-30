@@ -85,12 +85,14 @@ pub fn shell(word: &str) -> String {
     }
 }
 
+/// The file at `path` as a command names it, or `<file>` when none is given.
+fn in_command(path: Option<&Path>) -> String {
+    path.map_or("<file>".into(), |path| shell(&path.display().to_string()))
+}
+
 /// Format a JSON parse error on the file header for `path`.
 fn unread(error: &serde_json::Error, path: Option<&Path>) -> String {
-    let on = path.map_or_else(
-        || "<file>".to_owned(),
-        |path| shell(&path.display().to_string()),
-    );
+    let on = in_command(path);
     format!("header is not valid JSON per docs/FORMAT.md §1 ({error}): the file may be corrupt or written by an incompatible tool; re-copy or re-press the study (run `rvr tool {on}` to check if dropping a tool key fixes it)")
 }
 
@@ -191,16 +193,16 @@ fn tagged_with(error: &std::io::Error) -> Option<(&Path, &std::io::Error)> {
 
 /// A failed read or write of the file at `path` (or the file it names), in plain words with what to do.
 pub fn plain_io(path: impl AsRef<Path>, error: &std::io::Error) -> String {
-    let (what, fix) = told(Some(path.as_ref()), error);
-    match fix {
-        "" => what,
-        fix => format!("{what}: {fix}"),
-    }
+    with_fix(told(Some(path.as_ref()), error))
 }
 
 /// A failed read or write without a path prefix (for messages that already name the file).
 pub fn plain_it(error: &std::io::Error) -> String {
-    let (what, fix) = told(None, error);
+    with_fix(told(None, error))
+}
+
+/// What went wrong, then what to do about it, when there is something to do.
+fn with_fix((what, fix): (String, &str)) -> String {
     match fix {
         "" => what,
         fix => format!("{what}: {fix}"),

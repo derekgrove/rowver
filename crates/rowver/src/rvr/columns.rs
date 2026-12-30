@@ -12,6 +12,25 @@ pub(super) fn flat(kind: &str) -> bool {
     kind != "jagged" && width(kind).is_ok()
 }
 
+/// The kind of the values of a column's record, and whether it holds a list of them per row.
+pub(super) fn form(record: &Value) -> (&str, bool) {
+    let listed = record["kind"] == "jagged";
+    let kind = if listed {
+        &record["content"]["kind"]
+    } else {
+        &record["kind"]
+    };
+    (kind.as_str().unwrap_or_default(), listed)
+}
+
+/// What `form` gives, in words: `f4`, or `jagged of f4`.
+pub(super) fn form_shown((kind, listed): (&str, bool)) -> String {
+    match listed {
+        true => format!("jagged of {kind}"),
+        false => kind.to_owned(),
+    }
+}
+
 /// What a kind that is none of the format's is told.
 pub(super) fn unknown_kind(place: &str, kind: &str) -> crate::Error {
     invalid(format!("{place}.kind is {kind:?}, and a kind is one of f8, f4, i8, i4, i2, i1, u8, u4, u2, u1, b1 (or jagged, for a column) (docs/FORMAT.md §4): {MEND}"))

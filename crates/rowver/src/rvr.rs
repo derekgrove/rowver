@@ -147,7 +147,7 @@ pub(crate) fn opened(path: &Path) -> Result<(crate::change::Handle, usize, reade
 
 /// How many derived columns a checked header records.
 fn listed_derived(header: &Value) -> usize {
-    header["derived"]["columns"].as_array().map_or(0, Vec::len)
+    items(&header["derived"]["columns"]).len()
 }
 
 /// A file's header as the file holds it: the JSON text between its arrays and its length, unchecked.
@@ -335,9 +335,8 @@ pub fn tool_names(header: &Value) -> impl Iterator<Item = &str> {
 
 /// The tool keys of a header (docs/FORMAT.md §11): every top-level key that is not the format's.
 pub fn tool_keys(header: &Value) -> Map<String, Value> {
-    let root = header.as_object().into_iter().flatten();
-    root.filter(|(key, _)| !TOP.contains(&key.as_str()))
-        .map(|(key, value)| (key.clone(), value.clone()))
+    tool_names(header)
+        .map(|key| (key.to_owned(), header[key].clone()))
         .collect()
 }
 
@@ -432,10 +431,7 @@ fn checked(text: &[u8]) -> Result<(Value, u64)> {
 
 /// How a header error caused by a tool key can be resolved for `path`.
 pub(crate) fn dropping(path: Option<&std::path::Path>) -> String {
-    let on = path.map_or_else(
-        || "<file>".to_owned(),
-        |path| crate::shell(&path.display().to_string()),
-    );
+    let on = crate::in_command(path);
     format!(
         "the writer did not follow the format; inspect or drop the tool key with `rvr tool {on}`"
     )
@@ -509,6 +505,14 @@ fn checks(header: &Value) -> Result<u64> {
     Ok(end)
 }
 
+/// What the chunks of a column's array by row are put into as they are read.
+enum Body {
+    /// A flat column's facts, made again from its values.
+    Flat(crate::write::facts::Facts),
+    /// A list column's offsets, put together but not kept.
+    Lists(reader::Stitched),
+}
+
 /// Check every array of a checked file a chunk at a time (docs/FORMAT.md §12): each chunk against
 /// its table, the sample index and entries against the samples and files, list offsets, `b1`
 /// values, and every flat column's facts made again from its values; every array but the list
@@ -520,72 +524,47 @@ fn read_body(file: &Reader, reads: &identity::Reads, worked: &[bool]) -> Result<
     let per = Reader::rows_of(&rows);
     let more: Vec<usize> = per.iter().map(|n| n + 1).collect();
     let mut check = identity::Rows::new(header, reads)?;
-    let mut first: Vec<reader::Whole> = vec![
-        (
-            &data["sample"],
-            "i4",
-            "data.sample".into(),
-            (&per[..]).into(),
-        ),
-        (&data["entry"], "i8", "data.entry".into(), (&per[..]).into()),
-    ];
+    let row = |key: &str, kind| (&data[key], kind, format!("data.{key}"), (&per[..]).into());
+    let mut arrays: Vec<reader::Whole> = vec![row("sample", "i4"), row("entry", "i8")];
+    // Each column with its place among `arrays`, and what each array after the first two is put
+    // into, with the first column it holds: list columns that share one offsets array
+    // (docs/FORMAT.md §7) check it once.
     let mut columns = Vec::new();
-    // Each flat column's facts made again, each list column's offsets put together (not kept):
-    // one for each array after the first two, `of` its column and `owner` each column's. List
-    // columns that share one offsets array (docs/FORMAT.md §7) check it once.
-    let mut made: Vec<std::result::Result<crate::write::facts::Facts, reader::Stitched>> =
-        Vec::new();
-    let (mut of, mut owner) = (Vec::new(), Vec::new());
-    for record in list(data, "data", "cols")? {
+    let mut bodies: Vec<(usize, Body)> = Vec::new();
+    for (c, record) in list(data, "data", "cols")?.iter().enumerate() {
         let name = text(record, "data.cols", "name")?;
         let place = format!("data.cols[{name:?}]");
         let kind = text(record, &place, "kind")?;
-        let offsets = &record["offsets"];
-        let shared = kind == "jagged" && offsets["size"].as_u64() > Some(0);
-        match first
-            .iter()
-            .position(|(held, ..)| shared && *held == offsets)
-        {
-            Some(a) => owner.push(a - 2),
-            None => {
-                owner.push(made.len());
-                of.push(columns.len());
-                match kind == "jagged" {
-                    true => first.push((
-                        offsets,
-                        "i8",
-                        format!("{place}.offsets"),
-                        (&more[..]).into(),
-                    )),
-                    false => first.push((record, kind, place.clone(), (&per[..]).into())),
-                }
-                made.push(match kind {
-                    "jagged" => Err(reader::Stitched::new(false)),
-                    kind => Ok(crate::write::facts::Facts::new(kind)),
-                });
-            }
+        let array = reader::by_row(&mut arrays, (record, &place, kind), &per, &more);
+        if array == bodies.len() + 2 {
+            let body = match kind {
+                "jagged" => Body::Lists(reader::Stitched::new(false)),
+                kind => Body::Flat(crate::write::facts::Facts::new(kind)),
+            };
+            bodies.push((c, body));
         }
-        columns.push((record, place, kind));
+        columns.push((record, place, kind, array));
     }
-    file.each_chunks(&first, None, &mut |a, k, values, _| match a {
+    file.each_chunks(&arrays, None, &mut |a, k, values, _| match a {
         0 => check.sample(rows[k].0, rows[k].1, &values),
         1 => check.entry(rows[k].1, &values),
-        a => match (&mut made[a - 2], &columns[of[a - 2]]) {
-            (Ok(facts), (_, place, kind)) => {
+        a => match &mut bodies[a - 2] {
+            (c, Body::Flat(facts)) => {
+                let (_, place, kind, _) = &columns[*c];
                 truth(&values, kind, place)?;
-                if worked[of[a - 2]] {
+                if worked[*c] {
                     quiet(&values, kind, place)?;
                 }
                 facts.add(&values)
             }
-            (Err(stitched), _) => stitched.add(&values, &first[a].2),
+            (_, Body::Lists(stitched)) => stitched.add(&values, &arrays[a].2),
         },
     })?;
-    let mut made: Vec<_> = made.into_iter().map(Some).collect();
     let (mut contents, mut quieted): (Vec<reader::Whole>, Vec<bool>) = (Vec::new(), Vec::new());
-    for (c, (record, place, kind)) in columns.iter().enumerate() {
-        match &mut made[owner[c]] {
-            Some(Err(stitched)) => {
+    for (c, (record, place, kind, array)) in columns.iter().enumerate() {
+        match &bodies[array - 2].1 {
+            Body::Flat(facts) => facts::agree(record, &facts.finish(), kind, place)?,
+            Body::Lists(stitched) => {
                 let content = &record["content"];
                 reader::ends(stitched.end, content, place)?;
                 contents.push((
@@ -596,17 +575,13 @@ fn read_body(file: &Reader, reads: &identity::Reads, worked: &[bool]) -> Result<
                 ));
                 quieted.push(worked[c]);
             }
-            flat => {
-                if let Some(Ok(facts)) = flat.take() {
-                    facts::agree(record, &facts.finish(), kind, place)?;
-                }
-            }
         }
     }
     file.each_chunks(&contents, None, &mut |a, _, values, _| {
-        truth(&values, contents[a].1, &contents[a].2)?;
+        let (_, kind, place, _) = &contents[a];
+        truth(&values, kind, place)?;
         match quieted[a] {
-            true => quiet(&values, contents[a].1, &contents[a].2),
+            true => quiet(&values, kind, place),
             false => Ok(()),
         }
     })
@@ -649,12 +624,20 @@ fn truth(values: &[u8], kind: &str, place: &str) -> Result<()> {
 
 /// A record's member `key`, refused when missing; `place` is where the record is.
 fn field<'a>(value: &'a Value, place: &str, key: &str) -> Result<&'a Value> {
-    value.get(key).ok_or_else(|| {
-        invalid(format!(
-            "{} is missing (docs/FORMAT.md): {MEND}",
-            at(place, key)
-        ))
-    })
+    value.get(key).ok_or_else(|| missing(place, key))
+}
+
+/// The refusal of a record at `place` without its member `key`.
+fn missing(place: &str, key: &str) -> Error {
+    invalid(format!(
+        "{} is missing (docs/FORMAT.md): {MEND}",
+        at(place, key)
+    ))
+}
+
+/// The members of a list, or none when `value` is no list.
+pub(crate) fn items(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
 }
 
 /// `place.key`, or `key` at the top level.
@@ -728,8 +711,9 @@ fn checksum<'a>(value: &'a Value, place: &str) -> Result<&'a str> {
 
 /// Require a record to hold exactly these fields, of which `optional` may be left out.
 fn exactly(value: &Value, place: &str, keys: &[&str], optional: &[&str]) -> Result<()> {
-    let held: Option<&Map<String, Value>> = value.as_object();
-    let held = held.ok_or_else(|| invalid(format!("{place} must be an object: {MEND}")))?;
+    let held = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("{place} must be an object: {MEND}")))?;
     if let Some(key) = held.keys().find(|key| !keys.contains(&key.as_str())) {
         return Err(invalid(format!(
             "{place} has a field {key:?}, which the format does not give it ({}): {MEND}",
@@ -740,10 +724,7 @@ fn exactly(value: &Value, place: &str, keys: &[&str], optional: &[&str]) -> Resu
         .iter()
         .find(|key| !held.contains_key(**key) && !optional.contains(key))
     {
-        Some(key) => Err(invalid(format!(
-            "{} is missing (docs/FORMAT.md): {MEND}",
-            at(place, key)
-        ))),
+        Some(key) => Err(missing(place, key)),
         None => Ok(()),
     }
 }
