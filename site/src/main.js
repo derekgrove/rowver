@@ -1,5 +1,5 @@
 // RowVer Official Website entry script:
-// Hydrates verified v15.1.1 content, mounts the live dimuon_spectrum.rvr specimen demo,
+// Hydrates verified v15.1.2 content, mounts the live dimuon_spectrum.rvr specimen demo,
 // wires interactive format/tutorial/benchmark/install widgets, and tracks the left rank rail.
 
 import {
