@@ -10,10 +10,13 @@ Arrow tables, pandas data frames or Parquet. `rvr`, the command that makes them,
     f.show()                 # every name f[name] reads, and its kind
 """
 
+import decimal as _decimal
 import difflib as _difflib
 import json as _json
+import math as _math
 import operator as _operator
 import os as _os
+import uuid as _uuid
 import weakref as _weakref
 
 import numpy as _np
@@ -122,18 +125,17 @@ def _whole(text):
     try:
         return int(text)
     except ValueError:
-        import decimal
-
-        return decimal.Decimal(text)
+        return _decimal.Decimal(text)
 
 
 def _real(text):
-    """A JSON number with a fraction or exponent: a float, or a Decimal where a float would be infinite, or 0 of one that is not."""
+    """A JSON number with a fraction or exponent: a float, or a Decimal where the float would be
+    infinite, or 0 for a number that is not 0."""
     value = float(text)
-    if value in (float("inf"), float("-inf")) or (value == 0 and text.lower().split("e")[0].strip("-0.")):
-        import decimal
-
-        return decimal.Decimal(text)
+    digits = text.lower().split("e")[0]
+    not_zero = digits.strip("-0.") != ""
+    if _math.isinf(value) or (value == 0 and not_zero):
+        return _decimal.Decimal(text)
     return value
 
 
@@ -143,6 +145,32 @@ def _once(pairs):
     if len(held) != len(pairs):
         raise ValueError("a member is held twice")
     return held
+
+
+class _HandedOut:
+    """A column's arrays as `File.read` gave them, held by weak references: they live for as long
+    as someone holds them, or a slice of them."""
+
+    def __init__(self, values, offsets):
+        self.values = _weakref.ref(values)
+        self.owner = _weakref.ref(_owner(values))
+        self.dtype = values.dtype
+        self.offsets = None if offsets is None else _weakref.ref(offsets)
+
+    def arrays(self):
+        """The same (values, offsets) again, or None once their memory is gone."""
+        owner = self.owner()
+        offsets = None if self.offsets is None else self.offsets()
+        offsets_gone = self.offsets is not None and offsets is None
+        if owner is None or offsets_gone:
+            return None
+        values = self.values()
+        if values is None:
+            # Only a slice of the column is still held: the same bytes, seen whole again.
+            values = owner.view(self.dtype)
+            values.flags.writeable = False
+            self.values = _weakref.ref(values)
+        return values, offsets
 
 
 class _Block(dict):
@@ -161,6 +189,7 @@ class File:
         self.header = _json.loads(self._file.header_text, parse_int=_whole, parse_float=_real)
         # What the header says, kept so that it still reads once the file is closed.
         self._empty, self._holes, self._tools = self._file.empty, self._file.holes(), self._file.tools()
+        self._derived = self.header.get("derived", {}).get("columns", [])
         # What never changes, worked out once: the names f[name] reads, and each sample's rows.
         self._keys = dict.fromkeys((*_ROW, *self.columns, *self.derived))
         # The sample columns f[name] gives a value per row of, and with them every name it reads.
@@ -170,8 +199,7 @@ class File:
         for sample in self.header["data"]["samples"]:
             self._slices[sample["name"]] = slice(start, start + sample["rows"])
             start += sample["rows"]
-        # Each column handed out, by name, for as long as its arrays live: weak references to its
-        # values, the array that holds their bytes (which a slice keeps alive), and its offsets.
+        # Each column handed out, by name: a _HandedOut.
         self._held = {}
         # List columns of the same lists share one offsets array in the file (docs/FORMAT.md §4),
         # and here: each such array by where it lies, while a column read still holds it.
@@ -220,7 +248,7 @@ class File:
     @property
     def derived(self):
         """Names of the derived columns: evaluated lazily on first access and cached like stored columns."""
-        return [c["name"] for c in self.header.get("derived", {}).get("columns", [])]
+        return [c["name"] for c in self._derived]
 
     @property
     def sample_columns(self):
@@ -288,15 +316,14 @@ class File:
     def kinds(self):
         """The kind of each name `f[name]` reads, as `rvr dump` says it: `f4`, `jagged f4`, `text`."""
         kinds = {"sample": "i4", "entry": "i8"}
-        kinds.update((c["name"], _kind(c)) for c in self.header["data"]["cols"])
-        kinds.update((c["name"], _kind(c)) for c in self.header.get("derived", {}).get("columns", []))
+        kinds.update((c["name"], _kind(c)) for c in [*self.header["data"]["cols"], *self._derived])
         kinds.update((name, c["kind"]) for name, c in self._per_sample.items())
         return kinds
 
     def show(self):
         """Print every name `f[name]` reads: its kind, and what it is."""
         what = {"sample": "each row's index into samples", "entry": "each row's entry in its file's tree"}
-        what.update((c["name"], f"= {c['expression']}") for c in self.header.get("derived", {}).get("columns", []))
+        what.update((c["name"], f"= {c['expression']}") for c in self._derived)
         what.update(dict.fromkeys(self._per_sample, "one value per sample"))
         kinds = self.kinds
         wide = max(map(len, kinds))
@@ -327,7 +354,8 @@ class File:
         return rows
 
     def _known(self, names):
-        """The column names asked for (every stored and derived one when none is), or KeyError naming those it has no column of."""
+        """The column names asked for (every stored and derived one when none is), or KeyError
+        naming those it has no column of."""
         names = _names(names, self.columns + self.derived)
         unknown = [n for n in names if n not in self._keys]
         if unknown:
@@ -335,7 +363,8 @@ class File:
         return names
 
     def _parts(self, names, start, stop):
-        """Rows `start` to `stop` of these columns, read together from the chunks that hold them: name -> (values, offsets)."""
+        """Rows `start` to `stop` of these columns, read together from the chunks that hold them:
+        name -> (values, offsets)."""
         file, asked = self._open(), list(dict.fromkeys(names))
         # A sample column is no column of the file's: asked for by its name all the same, so that rows refused name it.
         got = {n: _read(*column) for n, column in zip(asked, file.rows(asked, start, stop)) if column is not None}
@@ -371,27 +400,12 @@ class File:
             raise TypeError(f"f[...] takes one column's name, not {name!r}: f.read, f.arrays and f.to_pandas take a list of names, and f[name][a:b] or f.slice(name, a, b) gives rows a to b")
         return _listed(*self.read([name])[name])
 
-    def _kept(self, held, name):
-        """The column of this name handed out before, while its arrays live: (values, offsets)."""
-        if name not in held:
-            return None
-        values, owner, kind, offsets = held[name]
-        values, owner, listed = values(), owner(), offsets is not None
-        offsets = offsets() if listed else None
-        if owner is None or (listed and offsets is None):
-            return None
-        if values is None:
-            # Only a slice of it is still held: the same bytes, seen whole again.
-            values = owner.view(kind)
-            values.flags.writeable = False
-            held[name] = (_weakref.ref(values), *held[name][1:])
-        return values, offsets
-
     def read(self, names=None, sample=None):
-        """Columns by name (every one, stored and derived, when not given), the stored ones read at once on every core: name -> (values,
-        offsets), where `offsets` is None for a one-value-per-row column and otherwise says that
-        row r holds values[offsets[r]:offsets[r + 1]]. With `sample`, the rows of the sample of
-        that name alone, only its chunks read. The arrays are read-only: copy one to change it."""
+        """Columns by name (every one, stored and derived, when not given), the stored ones read
+        at once on every core: name -> (values, offsets), where `offsets` is None for a
+        one-value-per-row column and otherwise says that row r holds
+        values[offsets[r]:offsets[r + 1]]. With `sample`, the rows of the sample of that name
+        alone, only its chunks read. The arrays are read-only: copy one to change it."""
         names = self._known(names)
         if sample is not None:
             rows = self.rows_of(sample)
@@ -399,8 +413,11 @@ class File:
         # Another thread's close() or forget() meanwhile changes nothing here: the open file is
         # taken once, and what is handed out is noted in the dict there when this read began.
         held = self._held
-        got = {n: self._kept(held, n) for n in dict.fromkeys(names)}
-        missing = [n for n, kept in got.items() if kept is None]
+        got = {}
+        for name in dict.fromkeys(names):
+            handed_out = held.get(name)
+            got[name] = None if handed_out is None else handed_out.arrays()
+        missing = [n for n, arrays in got.items() if arrays is None]
         if missing:
             file = self._open()
             wanted = [n for n in missing if n not in self._per_sample]
@@ -413,9 +430,7 @@ class File:
                 if name in self._per_sample:
                     codes = got["sample"][0] if got.get("sample") else self.read(["sample"])["sample"][0]
                     got[name] = (self._per_row(name, codes), None)
-                values, offsets = got[name]
-                held[name] = (_weakref.ref(values), _weakref.ref(_owner(values)), values.dtype,
-                              None if offsets is None else _weakref.ref(offsets))
+                held[name] = _HandedOut(*got[name])
         return {n: got[n] for n in names}
 
     def slice(self, name, start=None, stop=None):
@@ -431,22 +446,26 @@ class File:
         if isinstance(start, slice):
             if stop is not None:
                 raise TypeError("f.slice takes a slice, or a first and a last row, not both")
-            rows = range(*start.indices(self.rows))
-            if len(rows) == 0:
-                return _listed(*self._part(name, 0, 0))
-            if abs(rows.step) > 1:
-                return self._stepped(name, rows)
-            first = min(rows[0], rows[-1])
-            part = _listed(*self._part(name, first, max(rows[0], rows[-1]) + 1))
-            return part[::rows.step]
-        start, stop = (0 if start is None else start), (self.rows if stop is None else stop)
+            return self._ranged(name, range(*start.indices(self.rows)))
+        start = 0 if start is None else start
+        stop = self.rows if stop is None else stop
         try:
             asked = _operator.index(start), _operator.index(stop)
         except TypeError:
             raise TypeError(f"rows {start!r} to {stop!r} of {name} are asked for: give whole numbers, or leave one out") from None
         if min(asked) < -self.rows:
             raise Error(f"rows {asked[0]} to {asked[1]} of {name} are asked for, and the file has {self.rows}: a negative row counts from its end, back to -{self.rows}")
-        return _listed(*self._part(name, *(at + self.rows if at < 0 else at for at in asked)))
+        first, last = (at + self.rows if at < 0 else at for at in asked)
+        return _listed(*self._part(name, first, last))
+
+    def _ranged(self, name, rows):
+        """These rows of a column, a range within the file's rows."""
+        if len(rows) == 0:
+            return _listed(*self._part(name, 0, 0))
+        if abs(rows.step) > 1:
+            return self._stepped(name, rows)
+        first, last = min(rows[0], rows[-1]), max(rows[0], rows[-1])
+        return _listed(*self._part(name, first, last + 1))[::rows.step]
 
     def _stepped(self, name, rows, most=1 << 20):
         """These rows of a column, a range of a step past 1: read from the chunks that hold one, no
@@ -515,33 +534,38 @@ class File:
             del block
 
     def forget(self, *names):
-        """Release cached column arrays (the named columns, or all columns if none given) so the next read reloads them."""
+        """Release cached column arrays (the named columns, or all columns if none given) so the
+        next read reloads them."""
         for name in names or list(self._held):
             self._held.pop(name, None)
+
+    def _table(self, columns, sample):
+        """What `arrays`, `to_arrow` and `to_pandas` lay out: each row's index into `samples`, each
+        row's entry, and the columns asked for besides those two, name -> (values, offsets)."""
+        names = [n for n in _names(columns, self.columns + self.derived) if n not in _ROW]
+        read = self.read([*_ROW, *names], sample)
+        return read.pop("sample")[0], read.pop("entry")[0], read
 
     def arrays(self, columns=None, sample=None):
         """The columns (every one, stored and derived, when not given) as one Awkward record
         array, a record per row, with `sample` (its name, a categorical) and `entry` first; with
         `sample`, that sample's rows alone."""
         ak = _needs("awkward", "arrays()")
-        names = [n for n in _names(columns, self.columns + self.derived) if n not in _ROW]
-        read = self.read([*_ROW, *names], sample)
-        codes = ak.index.Index64(read["sample"][0].astype(_np.int64))
-        named = ak.contents.IndexedArray(codes, ak.to_layout(self.samples), parameters={"__array__": "categorical"})
-        return ak.zip({"sample": ak.Array(named), "entry": read["entry"][0], **{n: _records(*read[n]) for n in names}}, depth_limit=1)
+        codes, entry, read = self._table(columns, sample)
+        named = ak.contents.IndexedArray(ak.index.Index64(codes.astype(_np.int64)), ak.to_layout(self.samples),
+                                         parameters={"__array__": "categorical"})
+        fields = {"sample": ak.Array(named), "entry": entry}
+        fields.update((name, _records(*column)) for name, column in read.items())
+        return ak.zip(fields, depth_limit=1)
 
     def to_arrow(self, columns=None, sample=None):
         """The columns (all when not given) as a pyarrow Table, with `sample` (each row's sample
         name) and `entry` first; a list column is an Arrow large list. With `sample`, that
         sample's rows alone."""
         pa = _needs("pyarrow", "to_arrow()")
-        names = [n for n in _names(columns, self.columns + self.derived) if n not in _ROW]
-        read = self.read([*_ROW, *names], sample)
-        table = {
-            "sample": pa.DictionaryArray.from_arrays(read["sample"][0], pa.array(self.samples)),
-            "entry": read["entry"][0],
-        }
-        table.update({n: _arrow(*read[n]) for n in names})
+        codes, entry, read = self._table(columns, sample)
+        table = {"sample": pa.DictionaryArray.from_arrays(codes, pa.array(self.samples)), "entry": entry}
+        table.update((name, _arrow(*column)) for name, column in read.items())
         return pa.table(table)
 
     def to_pandas(self, columns=None, sample=None):
@@ -549,14 +573,9 @@ class File:
         and `entry` first. A flat column keeps its NumPy type; a list column needs pyarrow and is
         held as Arrow lists. With `sample`, that sample's rows alone."""
         pd = _needs("pandas", "to_pandas()")
-        names = [n for n in _names(columns, self.columns + self.derived) if n not in _ROW]
-        read = self.read([*_ROW, *names], sample)
-        frame = {
-            "sample": pd.Categorical.from_codes(read["sample"][0], self.samples),
-            "entry": read["entry"][0],
-        }
-        for name in names:
-            values, offsets = read[name]
+        codes, entry, read = self._table(columns, sample)
+        frame = {"sample": pd.Categorical.from_codes(codes, self.samples), "entry": entry}
+        for name, (values, offsets) in read.items():
             if offsets is None:
                 frame[name] = values
             else:
@@ -579,21 +598,19 @@ def open(path):
 
 def _dumps(value):
     """`value` as JSON text, a Decimal written as its digits, as `open` and `drop_tool` give one."""
-    import decimal
-    import uuid
+    # json.dumps writes no Decimal: each goes in as a marked string, replaced by its digits after.
+    decimals, mark = [], f"rowver-decimal-{_uuid.uuid4()}-"
 
-    held, mark = [], f"rowver-decimal-{uuid.uuid4()}-"
-
-    def number(o):
-        if isinstance(o, decimal.Decimal) and not o.is_finite():
+    def marked(o):
+        if not isinstance(o, _decimal.Decimal):
+            raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+        if not o.is_finite():
             raise ValueError(f"Out of range Decimal values are not JSON compliant: {o}")
-        if isinstance(o, decimal.Decimal):
-            held.append(str(o))
-            return f"{mark}{len(held) - 1}"
-        raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
+        decimals.append(str(o))
+        return f"{mark}{len(decimals) - 1}"
 
-    text = _json.dumps(value, allow_nan=False, default=number)
-    for at, digits in enumerate(held):
+    text = _json.dumps(value, allow_nan=False, default=marked)
+    for at, digits in enumerate(decimals):
         text = text.replace(f'"{mark}{at}"', digits, 1)
     return text
 
@@ -604,24 +621,27 @@ def set_tool(path, key, value):
 
 
 def drop_tool(path, key, *keys):
-    """Drop the tool keys named from the file at `path` in one change: each object (or text), alone or as a tuple."""
-    held = _drop_tool(str(path), [key, *keys])
+    """Drop the tool keys named from the file at `path` in one change: each object (or text), alone
+    or as a tuple."""
+    dropped = []
+    for copies in _drop_tool(str(path), [key, *keys]):
+        loaded = tuple(map(_loaded, copies))
+        # A key held more than once gives a tuple of its copies, which json.loads never makes.
+        dropped.append(loaded[0] if len(loaded) == 1 else loaded)
+    return tuple(dropped) if keys else dropped[0]
 
-    # The file is changed: each copy, its only one, is given back whatever json.loads makes of it,
-    # its text where it reads no object, its bytes where they are not UTF-8.
-    def loaded(data):
-        try:
-            text = data.decode()
-        except UnicodeDecodeError:
-            return data
-        try:
-            return _json.loads(text, parse_int=_whole, parse_float=_real, object_pairs_hook=_once)
-        except Exception:
-            return text
 
-    # A key held more than once gives a tuple of its copies, which json.loads never makes.
-    objects = tuple(loaded(c[0]) if len(c) == 1 else tuple(loaded(each) for each in c) for c in held)
-    return objects if keys else objects[0]
+def _loaded(data):
+    """A dropped tool key's object. The file no longer holds it, so it is given back whatever it
+    is: its text where json.loads reads no object, its bytes where they are not UTF-8."""
+    try:
+        text = data.decode()
+    except UnicodeDecodeError:
+        return data
+    try:
+        return _json.loads(text, parse_int=_whole, parse_float=_real, object_pairs_hook=_once)
+    except Exception:
+        return text
 
 
 def validate(path):

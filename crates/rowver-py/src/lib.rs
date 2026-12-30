@@ -6,8 +6,10 @@ use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use rowver::change::Locked;
 use rowver::rvr::{Held, Reader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pyo3::create_exception!(
     rowver,
@@ -20,47 +22,41 @@ fn failed(error: impl std::fmt::Display) -> PyErr {
     Error::new_err(error.to_string())
 }
 
+/// A problem with the file at `path`, in plain words.
+fn failed_at(path: &Path, error: &rowver::Error) -> PyErr {
+    failed(rowver::plain(path, error))
+}
+
+/// A list column's offsets as NumPy holds them.
+type Offsets<'py> = Bound<'py, PyArray1<i64>>;
+
 /// One column as the file holds it: its kind, its values as little-endian bytes, and for a list
 /// column each row's start in the values, then the end of the last.
-type Column<'py> = (
-    String,
-    Bound<'py, PyArray1<u8>>,
-    Option<Bound<'py, PyArray1<i64>>>,
-);
+type Column<'py> = (String, Bound<'py, PyArray1<u8>>, Option<Offsets<'py>>);
 
 /// Columns read together, handed to NumPy: list columns that share their offsets
 /// (docs/FORMAT.md §7) are handed one array of them.
 fn handed(py: Python<'_>, read: Vec<Option<Held>>) -> Vec<Option<Column<'_>>> {
-    let mut shared: Vec<(std::sync::Arc<Vec<usize>>, Bound<'_, PyArray1<i64>>)> = Vec::new();
-    let mut one = |mut held: Held| {
-        let offsets = held.offsets.take().map(|offsets| {
-            match shared
-                .iter()
-                .find(|(known, _)| std::sync::Arc::ptr_eq(known, &offsets))
-            {
-                Some((_, array)) => array.clone(),
-                None => {
-                    let array = counted(py, &offsets);
-                    shared.push((offsets, array.clone()));
-                    array
-                }
-            }
-        });
+    let mut shared: Vec<(Arc<Vec<usize>>, Offsets<'_>)> = Vec::new();
+    let mut offsets_array = |offsets: Arc<Vec<usize>>| {
+        let known = shared.iter().find(|(held, _)| Arc::ptr_eq(held, &offsets));
+        if let Some((_, array)) = known {
+            return array.clone();
+        }
+        let as_i64: Vec<i64> = offsets.iter().map(|offset| *offset as i64).collect();
+        let array = as_i64.into_pyarray(py);
+        shared.push((offsets, array.clone()));
+        array
+    };
+    let mut one = |held: Held| {
+        let offsets = held.offsets.map(&mut offsets_array);
         (held.kind, held.bytes.into_pyarray(py), offsets)
     };
     read.into_iter().map(|held| held.map(&mut one)).collect()
 }
 
-/// A list column's offsets as NumPy holds them.
-fn counted<'py>(py: Python<'py>, offsets: &[usize]) -> Bound<'py, PyArray1<i64>> {
-    offsets
-        .iter()
-        .map(|o| *o as i64)
-        .collect::<Vec<_>>()
-        .into_pyarray(py)
-}
-
-/// A row number as Python gives it, any whole number: past what an i64 holds, the most one holds of its sign.
+/// A row number as Python gives it, any whole number: one past what an i64 holds becomes the
+/// largest i64, or the smallest for a negative one.
 fn row(at: &Bound<'_, PyAny>) -> PyResult<i64> {
     match at.extract::<i64>() {
         Err(e) if e.is_instance_of::<pyo3::exceptions::PyOverflowError>(at.py()) => {
@@ -79,7 +75,7 @@ struct File {
 impl File {
     /// A problem reading this file, in plain words.
     fn located(&self, error: &rowver::Error) -> PyErr {
-        failed(rowver::plain(self.reader.path(), error))
+        failed_at(self.reader.path(), error)
     }
 }
 
@@ -95,7 +91,7 @@ impl File {
             Err(rowver::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(
                 pyo3::exceptions::PyFileNotFoundError::new_err(rowver::plain_io(&path, &e)),
             ),
-            Err(e) => Err(failed(rowver::plain(&path, &e))),
+            Err(e) => Err(failed_at(&path, &e)),
         }
     }
 
@@ -166,24 +162,25 @@ impl File {
 #[pyfunction]
 fn validate(py: Python<'_>, path: PathBuf) -> PyResult<(usize, usize)> {
     let checked = py.detach(|| rowver::rvr::validate_file(&path));
-    let summary = checked.map_err(|e| failed(rowver::plain(&path, &e)))?;
+    let summary = checked.map_err(|e| failed_at(&path, &e))?;
     Ok((summary.rows, summary.columns))
 }
 
 /// Make the JSON object `text` holds the tool key `key` of the file at `path` (docs/SPEC.md §11.9).
 #[pyfunction]
 fn set_tool(py: Python<'_>, path: PathBuf, key: String, text: Vec<u8>) -> PyResult<()> {
-    // The value's own failures are its, not the file's: "the value given for the tool key k …"; a name refused is the file's.
+    // A refused key is said of the file; a refused value, of the value: "the value given for the tool key k …".
     let value =
         rowver::change::tool_data(&key, &text).map_err(|e| match rowver::rvr::tool_key(&key) {
             Ok(()) => failed(format!("the value given for {e}")),
-            Err(_) => failed(rowver::plain(&path, &e)),
+            Err(_) => failed_at(&path, &e),
         })?;
-    let set = || rowver::change::set_tool(&rowver::change::Locked::take(&path)?, &key, value);
-    py.detach(set).map_err(|e| failed(rowver::plain(&path, &e)))
+    let set = || rowver::change::set_tool(&Locked::take(&path)?, &key, value);
+    py.detach(set).map_err(|e| failed_at(&path, &e))
 }
 
-/// Drop the tool keys `keys` of the file at `path` in one change: each one's bytes as the header held them, every copy of a key held more than once.
+/// Drop the tool keys `keys` of the file at `path` in one change: each one's bytes as the header
+/// held them, every copy of a key held more than once.
 #[pyfunction]
 fn drop_tool<'py>(
     py: Python<'py>,
@@ -191,14 +188,10 @@ fn drop_tool<'py>(
     keys: Vec<String>,
 ) -> PyResult<Vec<Vec<Bound<'py, PyBytes>>>> {
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let dropped = || rowver::change::drop_tool(&rowver::change::Locked::take(&path)?, &keys);
-    let dropped = py
-        .detach(dropped)
-        .map_err(|e| failed(rowver::plain(&path, &e)))?;
-    Ok(dropped
-        .iter()
-        .map(|copies| copies.iter().map(|bytes| PyBytes::new(py, bytes)).collect())
-        .collect())
+    let drop = || rowver::change::drop_tool(&Locked::take(&path)?, &keys);
+    let dropped = py.detach(drop).map_err(|e| failed_at(&path, &e))?;
+    let objects = |copies: &Vec<Vec<u8>>| copies.iter().map(|b| PyBytes::new(py, b)).collect();
+    Ok(dropped.iter().map(objects).collect())
 }
 
 /// One argument to `rvr`: text, or the bytes the system gave (`os.fsencode`).

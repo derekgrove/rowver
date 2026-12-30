@@ -91,11 +91,15 @@ fn fixture() -> Value {
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-/// Evaluate every recorded expression and compare kind, shape, and values.
-// RECIPE values, operators, choosing-members-of-a-list, reducing-a-jagged-list-to-a-flat-value, positions-and-order, joining-lists, math-value-by-value, bits, angles-and-kinematics, pairs-within-a-list, text-branches-and-stored-types, defined-names, kinds-exactly, two-kinds-together, fixed-values-beside-a-column, numbers, conversions, functions-exactly
-#[test]
-fn expressions_give_what_numpy_and_awkward_give() {
-    let fixture = fixture();
+/// Columns, a sample's metadata and defined names: what a scope is made of.
+type Scoped = (
+    Held,
+    BTreeMap<String, Constant>,
+    BTreeMap<String, rvr_recipe::Expression>,
+);
+
+/// The fixture's columns, metadata and defined names.
+fn recorded(fixture: &Value) -> Scoped {
     let columns = fixture["columns"].as_object().unwrap();
     let held = Held(
         columns
@@ -103,7 +107,7 @@ fn expressions_give_what_numpy_and_awkward_give() {
             .map(|(name, record)| (name.clone(), array(record)))
             .collect(),
     );
-    let sample: BTreeMap<String, Constant> = fixture["sample"]
+    let sample = fixture["sample"]
         .as_object()
         .unwrap()
         .iter()
@@ -117,12 +121,21 @@ fn expressions_give_what_numpy_and_awkward_give() {
             (name.clone(), constant)
         })
         .collect();
-    let defines: BTreeMap<String, _> = fixture["defines"]
+    let defines = fixture["defines"]
         .as_object()
         .unwrap()
         .iter()
         .map(|(name, text)| (name.clone(), parse(text.as_str().unwrap()).unwrap()))
         .collect();
+    (held, sample, defines)
+}
+
+/// Evaluate every recorded expression and compare kind, shape, and values.
+// RECIPE values, operators, choosing-members-of-a-list, reducing-a-jagged-list-to-a-flat-value, positions-and-order, joining-lists, math-value-by-value, bits, angles-and-kinematics, pairs-within-a-list, text-branches-and-stored-types, defined-names, kinds-exactly, two-kinds-together, fixed-values-beside-a-column, numbers, conversions, functions-exactly
+#[test]
+fn expressions_give_what_numpy_and_awkward_give() {
+    let fixture = fixture();
+    let (held, sample, defines) = recorded(&fixture);
     let scope = Scope::new(&held, &sample, &defines);
     let mut wrong = Vec::new();
     for case in fixture["cases"].as_array().unwrap() {
@@ -1058,4 +1071,63 @@ fn hep_columns_11_kernels_normalize_sliced_offsets_and_match_scalar_broadcast() 
     };
     assert_eq!(masses.len(), 3);
     assert_eq!(masses.number(1), 0.0);
+}
+
+/// Every whole number and decimal written in `text`, each replaced in turn by `number`.
+fn with_numbers_replaced(text: &str, number: &str) -> Vec<String> {
+    let part_of_a_number = |c: char| c.is_ascii_digit() || c == '.';
+    let mut texts = Vec::new();
+    let mut from = 0;
+    while let Some(start) = text[from..].find(|c: char| c.is_ascii_digit()) {
+        let start = from + start;
+        let length = text[start..].find(|c| !part_of_a_number(c));
+        let end = length.map_or(text.len(), |length| start + length);
+        texts.push(format!("{}{number}{}", &text[..start], &text[end..]));
+        from = end;
+    }
+    texts
+}
+
+// RECIPE mistakes, numbers, conversions; SPEC 1.5, 2.6
+#[test]
+fn a_damaged_expression_is_refused_in_words_or_gives_a_value_per_event() {
+    let fixture = fixture();
+    let (held, sample, defines) = recorded(&fixture);
+    let events = |array: &Array| match array {
+        Array::Event(values) => Some(values.len()),
+        Array::Object { offsets, .. } => Some(offsets.len() - 1),
+        Array::Constant(_) => None,
+    };
+    let rows = held.0.values().find_map(events).unwrap();
+    let scope = Scope::new(&held, &sample, &defines);
+    let mut tried = 0;
+    for case in fixture["cases"].as_array().unwrap() {
+        let text = case["expression"].as_str().unwrap();
+        let mut damaged: Vec<String> = text
+            .char_indices()
+            .map(|(at, gone)| format!("{}{}", &text[..at], &text[at + gone.len_utf8()..]))
+            .collect();
+        for number in [
+            "0",
+            "-1",
+            "9223372036854775807",
+            "1e308",
+            "1e-320",
+            "MET_pt",
+        ] {
+            damaged.extend(with_numbers_replaced(text, number));
+        }
+        for text in damaged {
+            tried += 1;
+            let result = parse(&text).and_then(|expression| scope.evaluate(&expression));
+            match result {
+                Ok(array) => assert!(
+                    events(&array).is_none_or(|events| events == rows),
+                    "{text}: {array:?}"
+                ),
+                Err(error) => assert!(!error.0.trim().is_empty(), "{text}"),
+            }
+        }
+    }
+    assert!(tried > 1000, "only {tried} expressions were tried");
 }
