@@ -60,10 +60,17 @@ struct Drawn {
 /// Global handle to the active terminal progress bars, if any.
 static DRAWN: Mutex<Option<Drawn>> = Mutex::new(None);
 
-/// Prints a per-file completion line when live progress bars are not active.
-pub fn file(counts: &Counts, line: &str) {
-    if !counts.drawn.load(Ordering::Relaxed) {
+/// Prints a completed file's summary line (when live bars are inactive) together with any hole
+/// lines in one atomic write so concurrent workers never interleave between a file and its holes.
+pub fn file(counts: &Counts, line: &str, hole_lines: &str) {
+    if counts.drawn.load(Ordering::Relaxed) {
+        if !hole_lines.is_empty() {
+            say(hole_lines);
+        }
+    } else if hole_lines.is_empty() {
         say(line);
+    } else {
+        say(&format!("{line}\n{hole_lines}"));
     }
 }
 

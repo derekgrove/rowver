@@ -394,15 +394,17 @@ fn finished_one(
         count(taken.rows as u64),
         w = files.to_string().len()
     );
-    crate::progress::file(shared.counts, &line);
+    let mut hole_lines = String::new();
     for hole in holes {
         shared.counts.holed();
-        let (kind, why) = (
-            hole["kind"].as_str().unwrap_or(""),
-            hole["why"].as_str().unwrap_or(""),
-        );
-        crate::progress::say(&format!("    hole ({kind}): {why}"));
+        let kind = hole["kind"].as_str().unwrap_or("");
+        let why = hole["why"].as_str().unwrap_or("");
+        if !hole_lines.is_empty() {
+            hole_lines.push('\n');
+        }
+        hole_lines.push_str(&format!("    hole ({kind}): {why}"));
     }
+    crate::progress::file(shared.counts, &line, &hole_lines);
     #[cfg(debug_assertions)]
     if shared.stop_after == Some(n) {
         crate::progress::say(&match shared.journal.checkpoint(shared.spool) {
